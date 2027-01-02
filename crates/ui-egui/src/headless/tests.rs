@@ -1093,7 +1093,6 @@ fn a_small_or_covered_face_box_can_be_removed() {
 /// A demo loupe of this size on its first photo with one unnamed face box, and recognition's guess of `name` for it, as
 /// the background indexer would leave it (and no pump to turn it off).
 fn loupe_with_a_guess(size: [f32; 2], rect: lightcraft_geom::Rect, name: &str) -> (Headless, lightcraft_catalog::PhotoId) {
-    use crate::dialogs::faces::{Hint, Hints};
     use lightcraft_catalog::Op;
     let mut h = demo(size);
     let t = Duration::from_secs(10);
@@ -1103,14 +1102,25 @@ fn loupe_with_a_guess(size: [f32; 2], rect: lightcraft_geom::Rect, name: &str) -
     h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
     h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
     h.app.ui.face_boxes = true;
-    let guess = Hint { suggestion: Some((name.into(), 0.9)), candidates: vec![(name.into(), 0.9)] };
-    let hints = Hints { by_index: [(0, guess)].into_iter().collect() };
     h.app.caches.faces_next_pump = f64::INFINITY;
     h.app.caches.faces_active = true;
-    let (generation, epoch) = (h.app.session.face_index_generation(), h.app.caches.faces_epoch);
-    h.app.caches.face_hints = Some((id.0, h.app.session.catalog.revision, generation, epoch, std::sync::Arc::new(hints)));
+    set_guess(&mut h, id, Some(name));
     h.settle(SETTLE);
     (h, id)
+}
+
+/// Recognition's guess for the photo's first face is now `name`, or there is none.
+fn set_guess(h: &mut Headless, id: lightcraft_catalog::PhotoId, name: Option<&str>) {
+    use crate::dialogs::faces::{Hint, Hints};
+    let guess = name.map(|n| Hint { suggestion: Some((n.into(), 0.9)), candidates: vec![(n.into(), 0.9)] });
+    let hints = Hints { by_index: guess.map(|g| (0, g)).into_iter().collect() };
+    let (generation, epoch) = (h.app.session.face_index_generation(), h.app.caches.faces_epoch);
+    h.app.caches.face_hints = Some((id.0, h.app.session.catalog.revision, generation, epoch, std::sync::Arc::new(hints)));
+}
+
+/// The ✓ of the first face's guess `who`, as the keyboard focus knows it.
+fn confirm_id(h: &Headless, id: lightcraft_catalog::PhotoId, who: &str) -> egui::Id {
+    crate::panels::detail::confirm_id(h.app.session.catalog.photo(id).unwrap(), 0, who).unwrap()
 }
 
 /// A guessed name ("Ann?") is confirmed in one click on the ✓ beside it, as one undo step.
@@ -1170,7 +1180,7 @@ fn a_confirm_button_hands_its_focus_to_the_label() {
         tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label()).unwrap_or_default().to_string()
     };
     // the keyboard focus is on the ✓ (as a Tab to it would leave it), and Enter presses it
-    let (check, label) = (egui::Id::unique("regionConfirm:0"), egui::Id::unique("regionLabel:0"));
+    let (check, label) = (confirm_id(&h, id, "Ann"), egui::Id::unique("regionLabel:0"));
     craft::ui::runtime::focus::request(&h.view.ctx, craft::ui::runtime::focus::FocusTarget::Id(check));
     h.step();
     h.step();
@@ -1182,6 +1192,74 @@ fn a_confirm_button_hands_its_focus_to_the_label() {
     assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(label), "the label has the focus");
     let name = focused_name(&h);
     assert!(name.starts_with("Ann") && !name.starts_with("Ann?"), "a screen reader hears the name just given: {name:?}");
+}
+
+/// A press on the ✓ gives the face the name it was pressed for, or none: not one that came under the pointer before the
+/// release, nor the same name to another face box that did.
+#[test]
+fn a_guess_that_changes_under_a_press_is_not_confirmed() {
+    use lightcraft_catalog::Op;
+    let t = Duration::from_secs(10);
+    let face = lightcraft_geom::Rect { x0: 0.3, y0: 0.3, x1: 0.5, y1: 0.6 };
+    // the ✓ now, where a press and its release must both be
+    let check = |h: &mut Headless| {
+        let w = h.request("ui.widgets", json!({"filter": "regionConfirm:0"}), t);
+        let v: Vec<f32> = w["result"][0]["rect"].as_array().unwrap().iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect();
+        egui::Rect::from_min_size(egui::pos2(v[0], v[1]), egui::vec2(v[2], v[3]))
+    };
+    for change in ["nothing", "guess", "region"] {
+        let (mut h, id) = loupe_with_a_guess([1400.0, 900.0], face, "Ann");
+        let at = check(&mut h).center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.app.synthetic.push(egui::Event::PointerMoved(at));
+        h.step();
+        h.app.synthetic.push(button(true));
+        h.step();
+        match change {
+            "guess" => set_guess(&mut h, id, Some("Ana")),
+            "region" => {
+                let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+                meta.regions[0].rect.x1 += 0.001;
+                h.app.session.commit("another box", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+                set_guess(&mut h, id, Some("Ann"));
+            }
+            _ => {}
+        }
+        h.step();
+        assert!(check(&mut h).contains(at), "{change}: the ✓ is still under the pointer");
+        h.app.synthetic.push(button(false));
+        h.step();
+        h.step();
+        let name = h.app.session.catalog.photo(id).unwrap().meta.regions[0].name.clone();
+        assert_eq!(name.as_deref(), (change == "nothing").then_some("Ann"), "{change} changed between press and release");
+    }
+}
+
+/// The keyboard focus on a ✓ isn't handed to another guess: it goes to the face's box, where Return opens the name box.
+#[test]
+fn a_guess_that_changes_under_the_focus_is_not_confirmed() {
+    let t = Duration::from_secs(10);
+    // (the new guess, and whether Return comes before it has been drawn)
+    for (guess, at_once) in [(Some("Ana"), false), (Some("Ana"), true), (None, false)] {
+        let (mut h, id) = loupe_with_a_guess([1400.0, 900.0], lightcraft_geom::Rect { x0: 0.3, y0: 0.3, x1: 0.5, y1: 0.6 }, "Ann");
+        let check = confirm_id(&h, id, "Ann");
+        craft::ui::runtime::focus::request(&h.view.ctx, craft::ui::runtime::focus::FocusTarget::Id(check));
+        h.step();
+        h.step();
+        assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(check), "the ✓ has the focus");
+        set_guess(&mut h, id, guess);
+        if !at_once {
+            h.step();
+            h.step();
+            let face = crate::canvas_keys::id(&format!("face:{}:0", id.0));
+            assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(face), "{guess:?}: the face's box has the focus");
+        }
+        h.request("ui.key", json!({"key": "Enter"}), t);
+        h.step();
+        h.step();
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].name, None, "{guess:?}: no name was given");
+        assert!(h.app.ui.name_edit.is_some(), "{guess:?}: Return opens the name box");
+    }
 }
 
 /// A guessed name wider than the loupe is cut short so its ✓ stays in view, and the ✓ still gives the whole name.

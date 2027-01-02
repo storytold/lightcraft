@@ -607,6 +607,7 @@ fn register_face_keys(
     boxes: &[(lightcraft_geom::Rect, Rect)],
     labels: &[Option<Label>],
 ) -> Option<(usize, FaceKeys)> {
+    keep_confirm_focus(ui, regions, boxes, labels, p.clip_rect());
     let all = &regions.photo.meta.regions;
     let mut focused = None;
     for (index, r) in all.iter().enumerate() {
@@ -655,29 +656,76 @@ fn check_face_focus(
     }
 }
 
+/// The ✓ that gives this face the name `who`. It is another button once the photo, the region or the guess is another,
+/// so a press or the keyboard focus on it never confirms a name or a face that came in its place.
+pub(crate) fn confirm_id(photo: &lightcraft_catalog::Photo, index: usize, who: &str) -> Option<egui::Id> {
+    let r = photo.meta.regions.get(index)?.rect;
+    let at = [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits);
+    Some(egui::Id::unique("region-confirm").with((photo.id.0, index, at, who)))
+}
+
+/// The ✓ that had the keyboard focus in the last pass, and the face it is for.
+#[derive(Clone)]
+struct ConfirmFocus {
+    id: egui::Id,
+    face: (u64, usize, lightcraft_geom::Rect),
+}
+
+impl ConfirmFocus {
+    fn key() -> egui::Id {
+        egui::Id::unique("region-confirm-focus")
+    }
+}
+
+/// A ✓ can go while it has the keyboard focus: its guess changed, or its face was replaced or left the view. The focus
+/// then moves to the face's box, where Return opens the name box instead of giving a name the user hasn't read.
+fn keep_confirm_focus(ui: &egui::Ui, regions: &RegionContext, boxes: &[(lightcraft_geom::Rect, Rect)], labels: &[Option<Label>], clip: Rect) {
+    let Some(ConfirmFocus { id, face: (photo, index, face) }) = ui.data_mut(|d| d.remove_temp::<Option<ConfirmFocus>>(ConfirmFocus::key()).flatten())
+    else {
+        return;
+    };
+    let now = regions.photo;
+    let offered = labels.get(index).and_then(|l| l.as_ref()?.confirm.as_deref()).and_then(|who| confirm_id(now, index, who));
+    if !regions.movable || photo != now.id.0 || offered == Some(id) || !ui.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    let same = now.meta.regions.get(index).is_some_and(|r| r.rect == face);
+    if same && boxes.get(index).is_some_and(|(_, b)| b.intersects(clip)) {
+        crate::canvas_keys::focus_box(ui.ctx(), crate::canvas_keys::id(&face_key(photo, index)));
+    } else {
+        crate::canvas_keys::focus_box_overlay(ui.ctx(), face_overlay_id(photo));
+    }
+}
+
 /// The ✓ (its place, and the guessed name it gives the face), if the label has one; the edit a click on it makes.
 /// `label` is the face's label, which takes the keyboard focus from it.
 fn confirm_check(
     ui: &mut egui::Ui,
     p: &egui::Painter,
-    index: usize,
+    (photo, index): (&lightcraft_catalog::Photo, usize),
     check: Option<(Rect, String)>,
     color: Color32,
     label: Option<egui::Id>,
 ) -> Option<RegionEdit> {
     let (r, who) = check?;
     let says = crate::i18n::tr_format!("Name this face {name}", name = who);
-    let resp = Hit::new(&format!("regionConfirm:{index}"), says.clone()).show_at(ui, r);
-    let hot = resp.hovered() || resp.has_focus();
+    let resp = Hit::new(&format!("regionConfirm:{index}"), says.clone()).id(confirm_id(photo, index, &who)?).show_at(ui, r);
+    let (hot, had_focus) = (resp.hovered(), resp.has_focus());
     let t = Tokens::get(ui.ctx());
     // on the label's dark plate (over the photo, the same in every theme), in
-    // the label's colour; lit with the theme's accent
+    // the label's colour; lit with the theme's accent under the pointer
     p.rect_filled(r, 3.0, if hot { t.accent } else { t.mark(28) });
     let mark = Stroke::new(1.8, if hot { t.on_accent } else { color });
     let (m, k) = (r.center(), 4.0);
     p.line_segment([m + vec2(-k, 0.0), m + vec2(-k * 0.3, k * 0.7)], mark);
     p.line_segment([m + vec2(-k * 0.3, k * 0.7), m + vec2(k, -k * 0.8)], mark);
-    let had_focus = resp.has_focus();
+    if had_focus {
+        // over the plate, which covers the framework's ring, and not in the focus colour: in the light themes that is
+        // the accent, which the plate has under the pointer
+        p.rect_stroke(r, 3.0, Stroke::new(1.5, t.photo_mark), StrokeKind::Inside);
+        let face = (photo.id.0, index, photo.meta.regions.get(index)?.rect);
+        ui.data_mut(|d| d.insert_temp(ConfirmFocus::key(), Some(ConfirmFocus { id: resp.id, face })));
+    }
     let clicked = resp.on_hover_text(says).clicked();
     // the ✓ goes with the guess it confirms: a keyboard user's focus moves to the
     // face's label, which now carries the name, instead of being lost
@@ -859,7 +907,7 @@ pub(super) fn region_overlay(
             }
         }
         // a guess is confirmed in one click on its ✓
-        edit = confirm_check(ui, p, index, check, color, label_stop).or(edit);
+        edit = confirm_check(ui, p, (photo, index), check, color, label_stop).or(edit);
         if editing_this && let Some(e) = editing.as_mut() {
             let same_face = e.check_target(Some(photo));
             let candidates = hint.filter(|_| same_face).map(|h| h.candidates.as_slice()).unwrap_or(&[]);
@@ -2654,6 +2702,60 @@ mod region_drag_tests {
             assert!(!label.intersects(canvas), "the name of the face at {b:?} is out of view, at {label:?}");
         }
         assert_eq!(labels[off.len()], alone, "the names out of view take no room from the one in view");
+    }
+
+    /// With the pointer on one ✓ and the keyboard focus on another, it shows which one Return presses: the focused one
+    /// has an outline over its plate, and the other has none.
+    #[test]
+    fn a_focused_confirm_button_is_told_from_a_hovered_one() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        let mut photo = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::Demo { scene: 0 },
+            "a.jpg",
+            "JPEG",
+            100,
+            100,
+            "2026-10-01T00:00:00",
+        );
+        let face = |x0: f64| lightcraft_meta::Region {
+            rect: lightcraft_geom::Rect { x0, y0: 0.1, x1: x0 + 0.1, y1: 0.2 },
+            kind: lightcraft_meta::RegionKind::Face,
+            name: None,
+            description: None,
+        };
+        photo.meta.regions = vec![face(0.1), face(0.5)];
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let checks = [pos2(100.0, 100.0), pos2(200.0, 100.0)].map(|c| Rect::from_center_size(c, vec2(18.0, 18.0)));
+        let frame = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() }, |ui| {
+                for (index, r) in checks.into_iter().enumerate() {
+                    confirm_check(ui, &ui.painter_at(canvas), (&photo, index), Some((r, "Ann".into())), Color32::WHITE, None);
+                }
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+        frame(Vec::new());
+        ctx.memory_mut(|m| m.request_focus(confirm_id(&photo, 1, "Ann").unwrap()));
+        frame(vec![egui::Event::PointerMoved(checks[0].center())]);
+        let shapes = frame(Vec::new());
+        // whether an outline is painted on this ✓ after (so over) its last plate
+        let outlined = |r: Rect| {
+            let on: Vec<&egui::epaint::RectShape> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(s) if r.expand(1.0).contains_rect(s.rect) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            let plate = on.iter().rposition(|s| s.fill != Color32::TRANSPARENT).expect("the plate is painted");
+            on[plate + 1..].iter().any(|s| !s.stroke.is_empty())
+        };
+        assert!(!outlined(checks[0]), "the hovered ✓ has no outline");
+        assert!(outlined(checks[1]), "the focused ✓ has one");
     }
 
     /// A drag left over from another photo doesn't move a box of the one shown now, whether or not that photo has a
