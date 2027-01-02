@@ -3668,3 +3668,75 @@ fn unlinking_one_hard_link_does_not_approve_a_replacement_for_another() {
     assert_eq!(result["changedOriginals"], json!([ids[1]]), "{result}");
     assert!(!exists(&first) && exists(&second) && has(&s, ids[1]));
 }
+
+#[test]
+fn removing_an_original_keeps_a_surviving_copys_drag_out_of_the_journal() {
+    use lightcraft_catalog::{Journal, MemStore};
+
+    for command in ["photo.deletePermanently", "library.emptyRecentlyDeleted", "photo.trashFiles"] {
+        for drag_oldest in [false, true] {
+            let dir = Scratch::new("drag-on-copy");
+            let path = dir.file("shared.jpg", "A");
+            let files = MemStore::new();
+            let mut s = session(&dir);
+            s.open_library_in(
+                crate::library::LibraryStores {
+                    dir: dir.0.clone(),
+                    catalog: Box::new(files.clone()),
+                    files: Box::new(MemStore::new()),
+                    on_disk: false,
+                },
+                false,
+            )
+            .unwrap();
+            let original = add(&mut s, &path);
+            let mut make_copy = |name| {
+                let result = run(&mut s, "photo.virtualCopy", &[original], json!({"name": name})).unwrap();
+                result["ids"][0].as_u64().unwrap()
+            };
+            let oldest = make_copy("First");
+            let younger = make_copy("Second");
+            let dragged = if drag_oldest { oldest } else { younger };
+            if command == "library.emptyRecentlyDeleted" {
+                run(&mut s, "photo.delete", &[original], json!({})).unwrap();
+            }
+            let sidecar = Path::new(&path).with_extension("xmp");
+            s.save_sidecar(PhotoId(original)).unwrap();
+            let packet = std::fs::read(&sidecar).unwrap();
+            s.xmp.auto_write = true;
+            s.compact_library().unwrap();
+            select(&mut s, &[dragged]);
+            let id = PhotoId(dragged);
+            let committed = s.develop_of(id).unwrap();
+            s.begin_interaction("Shadows").unwrap();
+            let mut preview = (*committed).clone();
+            preview.light.shadows += 40.0;
+            s.set_develop(id, preview.clone(), "Shadows").unwrap();
+            let steps = s.undo.len();
+
+            if command == "photo.trashFiles" {
+                assert_eq!(trash(&mut s, &[original])["shared"], 1);
+            } else {
+                let params = if command == "photo.deletePermanently" { json!({"ids": [original]}) } else { json!({}) };
+                s.execute(command, &params).unwrap();
+            }
+            assert_eq!(std::fs::read(&sidecar).unwrap(), packet);
+            assert!(!has(&s, original) && exists(&path));
+            assert_eq!(s.undo.len(), steps + 1);
+            assert!(s.interaction.is_some());
+            assert_eq!(*s.develop_of(id).unwrap(), preview);
+            s.cancel_interaction().unwrap();
+            assert_eq!(s.develop_of(id).unwrap(), committed);
+            s.persist().unwrap();
+            s.flush_log().unwrap();
+
+            let (_, replayed, report) = Journal::open(Box::new(files)).unwrap();
+            assert!(report.replayed > 0 && report.repaired.is_empty());
+            assert!(replayed.photo(PhotoId(original)).is_none());
+            assert_eq!(replayed.photo(PhotoId(oldest)).unwrap().copy_of, None);
+            let second = replayed.photo(PhotoId(younger)).unwrap();
+            assert_eq!((second.copy_of, second.copy_name.as_deref()), (Some(PhotoId(oldest)), Some("Second")));
+            assert_eq!(replayed.photo(id).unwrap().develop, committed);
+        }
+    }
+}

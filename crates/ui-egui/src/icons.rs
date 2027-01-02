@@ -156,6 +156,8 @@ icons! {
     People,
     /// Landscape mask: a snow-capped mountain.
     Landscape,
+    /// Whole Photo mask: a frame, filled.
+    WholePhoto,
     /// Luminance Range mask: a disc, half light and half dark.
     Luminance,
     /// Depth Range mask: stacked layers, near to far.
@@ -967,6 +969,11 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         Landscape => {
             // Lucide `mountain-snow`
             lucide!(pen, ["m8 3 4 8 5-5 5 15H2L8 3z", "M4.14 15.08c2.62-1.57 5.24-1.43 7.86.42 2.74 1.94 5.49 2 8.23.19"]);
+        }
+        WholePhoto => {
+            // our own
+            pen.rect(2.5, 4.0, 17.5, 16.0, 1.5);
+            pen.rect_fill(5.0, 6.5, 15.0, 13.5, 0.5);
         }
         Luminance => {
             // original: a ring with its right half filled (drawn here, not Lucide path data)

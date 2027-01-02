@@ -196,6 +196,67 @@ fn mask_curves_outlive_a_save_by_a_version_without_them() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A LightCraft version without Whole Photo masks couldn't read an `lc:settings` that names one, and would replace all
+/// of it on its next save: the sidecar holds a shape it knows, over the whole photo, which is read back as Whole Photo.
+#[test]
+fn whole_photo_masks_outlive_a_save_by_a_version_without_them() {
+    use lightcraft_develop::MaskShape;
+    let src = temp_dir("whole-photo-older");
+    let xmp = src.join("dune.xmp");
+    write_png(&src.join("dune.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+    s.execute("mask.add", &json!({"kind": "wholePhoto"})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"exposure": 0.5}})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "subtract"})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "wholePhoto", "op": "intersect"})).unwrap();
+    let mask = s.develop_of(id).unwrap().masks[0].id;
+    s.execute("develop.curve", &json!({"channel": "blue", "points": [[0.0, 0.1], [1.0, 1.0]], "mask": mask})).unwrap();
+    // a gradient someone made as large as the one written for Whole Photo, which has to stay a gradient
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "add", "rx": 200_000.0, "ry": 300_000.0, "angle": 17.0})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let edited = s.develop_of(id).unwrap();
+    let large = &edited.masks[0].components.last().unwrap().shape;
+    assert!(matches!(large, MaskShape::Radial { rx, ry, angle, .. } if (*rx, *ry, *angle) == (200_000.0, 300_000.0, 17.0)), "{large:?}");
+    let ours = std::fs::read_to_string(&xmp).unwrap();
+
+    // only shapes that version has, and what was written for Whole Photo covers wide and tall photos
+    let written = lightcraft_meta::parse_xmp(&ours).unwrap().lc_settings.unwrap();
+    assert!(!written.contains("wholePhoto"), "{written}");
+    let older: lightcraft_develop::DevelopSettings = serde_json::from_str(&written).unwrap();
+    for (w, h) in [(600, 100), (100, 600)] {
+        let frame = lightcraft_pipeline::geometry::Frame::new(w, h, &older, true);
+        let shape = &older.masks[0].components[0].shape;
+        let alpha = lightcraft_pipeline::masks::shape_alpha_without_guide(shape, &frame, w, h, 0.0, None).unwrap();
+        assert!(alpha.data.iter().all(|a| *a == 1.0), "{shape:?} on {w}×{h}");
+    }
+
+    // its save of a rating, read here: by this library and by one that imports the folder anew
+    std::fs::write(&xmp, saved_by_a_version_without_mask_curves(&ours, 3, |_| {})).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "{read}");
+    assert_eq!(s.develop_of(id).unwrap(), edited, "{read}");
+    let mut fresh = Session::new().with_fs();
+    fresh.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
+    assert_eq!(fresh.develop_of(only(&fresh)).unwrap(), edited);
+
+    // the gradient moved there still covers the photo; resized, inverted or with another feather it is a gradient
+    let first = |name: &str, value: serde_json::Value| {
+        let text = saved_by_a_version_without_mask_curves(&ours, 3, |v| v["masks"][0]["components"][0]["shape"][name] = value.clone());
+        let sc = crate::sidecar::parse_sidecar(&text, crate::crs::Target::Rendered).unwrap();
+        let Some(crate::sidecar::DevelopPatch::Full(d)) = sc.develop else { panic!("no lc:settings") };
+        d.masks[0].components[0].shape.clone()
+    };
+    assert_eq!(first("center", json!({"x": 0.9, "y": 0.1})), MaskShape::WholePhoto);
+    assert!(matches!(first("rx", json!(0.3)), MaskShape::Radial { .. }));
+    assert!(matches!(first("invert", json!(true)), MaskShape::Radial { .. }));
+    assert!(matches!(first("feather", json!(0.0)), MaskShape::Radial { .. }));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn mask_mixer_survives_an_older_sidecar_save_and_clears_on_reset() {
     use lightcraft_develop::Mixer;
@@ -1822,7 +1883,7 @@ fn jpeg_xmp_packet(rating: i8, title: &str) -> String {
     lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(rating), title: Some(title.into()), ..Default::default() }, None)
 }
 
-fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
+pub(crate) fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
     let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
     let meta = lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() };
     let bytes = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
@@ -4362,4 +4423,86 @@ fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
     assert_eq!(r["failed"][0]["error"], saved["failed"][0]["error"], "{r} / {saved}");
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn undoing_promotion_invalidates_a_completed_metadata_read() {
+    use crate::cmd::xmp::{read_apply, read_files, read_plan, read_probe};
+
+    let src = temp_dir("read-undone-promotion");
+    write_png(&src.join("lone.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let master = only(&s);
+    s.execute("photo.rate", &json!({"ids": [master], "rating": 3})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [master]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [master], "name": "Independent"})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 5})).unwrap();
+    s.execute("photo.deletePermanently", &json!({"ids": [master]})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, None);
+
+    let plan = read_plan(&s, &json!({"ids": [copy]})).unwrap();
+    let files = read_files(read_probe(&s).as_ref(), &plan, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+    s.execute("edit.undo", &json!({})).unwrap();
+    let result = s.execute_fn("photo.readMetadataFromFile", |s| read_apply(s, files)).unwrap();
+    assert_eq!(result["read"], json!([]));
+    assert_eq!(result["failed"][0]["id"], copy.0);
+    assert!(result["failed"][0]["error"].as_str().unwrap().contains("changed while"));
+    let copy = s.catalog.photo(copy).unwrap();
+    assert_eq!((copy.copy_of, copy.copy_name.as_deref(), copy.rating), (Some(master), Some("Independent"), 5));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn undo_and_redo_reconcile_only_unchanged_copy_family_packets() {
+    for packet_state in ["unchanged", "external", "missing"] {
+        let src = temp_dir(&format!("copy-handoff-{packet_state}"));
+        write_png(&src.join("lone.png"), 7);
+        let sidecar = src.join("lone.xmp");
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let original = only(&s);
+        s.execute("photo.rate", &json!({"ids": [original], "rating": 3})).unwrap();
+        s.execute("develop.set", &json!({"ids": [original], "control": "light.exposure", "value": 0.5})).unwrap();
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap()["ids"][0].as_u64().unwrap());
+        s.execute("photo.rate", &json!({"ids": [copy], "rating": 5})).unwrap();
+        s.execute("develop.set", &json!({"ids": [copy], "control": "light.exposure", "value": 1.5})).unwrap();
+        s.xmp.auto_write = true;
+        s.execute("photo.deletePermanently", &json!({"ids": [original]})).unwrap();
+        s.execute("develop.set", &json!({"ids": [copy], "control": "light.exposure", "value": 2.0})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let packet_settings = || {
+            let sc = crate::sidecar::parse_sidecar(&std::fs::read_to_string(&sidecar).unwrap(), crate::crs::Target::Rendered).unwrap();
+            let Some(crate::sidecar::DevelopPatch::Full(d)) = sc.develop else { panic!("no LightCraft settings in the packet") };
+            (sc.rating, d.light.exposure)
+        };
+        assert_eq!(packet_settings(), (Some(5), 1.5));
+        match packet_state {
+            "external" => {
+                let packet = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(2), ..Default::default() }, None);
+                std::fs::write(&sidecar, &packet).unwrap();
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), packet);
+            }
+            "missing" => {
+                std::fs::remove_file(&sidecar).unwrap();
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert!(!sidecar.exists());
+            }
+            _ => {
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(packet_settings(), (Some(3), 0.5));
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!(packet_settings(), (Some(5), 1.5));
+                s.execute("edit.undo", &json!({})).unwrap();
+                let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [original]})).unwrap();
+                assert_eq!(read["read"][0]["id"], original.0);
+                assert_eq!(s.catalog.photo(original).unwrap().rating, 3);
+                assert_eq!(s.develop_of(original).unwrap().light.exposure, 0.5);
+            }
+        }
+        assert_eq!(s.catalog.photo(copy).unwrap().rating, 5);
+        assert_eq!(s.develop_of(copy).unwrap().light.exposure, 1.5);
+        let _ = std::fs::remove_dir_all(src);
+    }
 }

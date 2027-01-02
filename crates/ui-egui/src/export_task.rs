@@ -1,7 +1,7 @@
 //! Background export: the Export dialog, File → Export with Preset and Export with Previous hand
 //! their batch to a worker thread so the window stays responsive. Photos are prepared on the UI
 //! thread ([`lightcraft_engine::export::prepare_export`]: cheap, needs the session) and rendered,
-//! encoded and written on the worker (several side by side: [`run_batch_with_history`]); its row in the
+//! encoded and written on the worker (several side by side: [`run_batch_with_history_cancellable`]); its row in the
 //! activity stack shows the count, the file in progress and ✕ (issue #345).
 //!
 //! Needs [`crate::Services::write_shared`] (a thread-safe writer); without it (web) the batch runs
@@ -12,7 +12,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use lightcraft_engine::activity::{Cancel, MAX_WAITING, TaskGuard};
-use lightcraft_engine::export::{AfterExport, Destination, ExportOptions, HistoryExport, PreparedExport, PublishedBatch, run_batch_with_history};
+use lightcraft_engine::export::{
+    AfterExport, BatchStep, Destination, ExportOptions, HistoryExport, PreparedExport, PublishedBatch, run_batch_with_history_cancellable,
+};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -205,8 +207,10 @@ fn start_now(
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
         let disk = lightcraft_engine::export::Disk { publish_new, ..lightcraft_engine::export::Disk::native() };
-        let PublishedBatch { files, history } = run_batch_with_history(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
-            if let Ok(mut g) = p.lock() {
+        let PublishedBatch { files, history, .. } = run_batch_with_history_cancellable(items, &opts, &to, &mut w, disk, false, &mut |step| {
+            if let BatchStep::Photo { done, name } = step
+                && let Ok(mut g) = p.lock()
+            {
                 *g = (done, name.to_string());
             }
             !c.load(Ordering::Relaxed)
@@ -411,13 +415,29 @@ pub(crate) fn loss_note(files: &[Value]) -> Option<String> {
     transparency.into_iter().chain(exposure).map(str::to_string).reduce(|a, b| format!("{a} · {b}"))
 }
 
+/// The part of [`export_summary`] on the files that were left as they are. Update says why it left one, Skip needn't.
+fn left_summary(files: &[Value]) -> String {
+    let count = |why: &[&str]| files.iter().filter(|f| f.get("skipped").is_some() && why.contains(&f["reason"].as_str().unwrap_or_default())).count();
+    let (up_to_date, kept, skipped) = (count(&["upToDate"]), count(&["changed", "unknown"]), count(&[""]));
+    let mut m = String::new();
+    if up_to_date > 0 {
+        m += &crate::i18n::tr_format!(" · {n} already up to date", n = up_to_date);
+    }
+    if kept > 0 {
+        m += &crate::i18n::tr_format!(" · {n} kept: no record of this library writing the file, or changed since", n = kept);
+    }
+    if skipped > 0 {
+        m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
+    }
+    m
+}
+
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
 /// limit (set with quality `limit_from`) settled on, and any Smart Preview or Apple Photos note.
 pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
     let sheet = files.first().filter(|f| f["contactSheet"] == true);
     let ok = files.iter().filter(|f| f.get("path").is_some()).count();
     let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
-    let skipped = files.iter().filter(|f| f.get("skipped").is_some()).count();
     let mut m = crate::i18n::tr_format!("Exported {ok} of {total} photo{}", if total == 1 { "" } else { "s" }, ok = ok, total = total);
     if let Some(sheet) = sheet {
         m = format!("Exported contact sheet: {} photos, {} pages", sheet["photos"], sheet["pages"]);
@@ -425,9 +445,7 @@ pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usi
     if let Some(pdf) = files.first().filter(|f| f["print"] == true) {
         m = format!("Printed to PDF: {} photos, {} pages", pdf["photos"], pdf["pages"]);
     }
-    if skipped > 0 {
-        m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
-    }
+    m += &left_summary(files);
     if let Some(first) = failed.first() {
         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
     }
@@ -472,7 +490,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             let mut msg = match files {
                 Ok(files) => {
                     let mut m = export_summary(&files, photos.as_ref(), total, cancelled, limit_from);
-                    let mut last = json!({"files": files, "cancelled": cancelled, "applePhotos": photos});
+                    let counts = lightcraft_engine::export::counts(&files);
+                    let mut last = json!({"files": files, "counts": counts, "cancelled": cancelled, "applePhotos": photos});
                     if let Some(w) = &warning {
                         m += " · ";
                         m += crate::i18n::tr(w);
@@ -703,6 +722,64 @@ mod tests {
         assert!(toast.contains(&warning), "{toast}");
     }
 
+    /// The library's disk doesn't answer when its record of exports is opened for the first time: the export has its row and
+    /// its ✕ by then, and the window goes on.
+    #[test]
+    fn an_export_is_a_task_before_the_library_s_record_is_opened() {
+        use lightcraft_catalog::fault;
+        use std::time::{Duration, Instant};
+        // (a hang guard, not a speed check)
+        const LIMIT: Duration = Duration::from_secs(300);
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        // one small procedural photo: a full-size demo makes the wait depend on unrelated renders
+        let demo = lightcraft_engine::Session::with_demo();
+        let id = demo.active().unwrap();
+        let mut photo = (**demo.catalog.photo(id).unwrap()).clone();
+        (photo.width, photo.height) = (96, 64);
+        let mut session = lightcraft_engine::Session::new();
+        session.open_library(&library, false).unwrap();
+        session.commit("Import", lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+        let services = crate::Services { write_shared: Some(Arc::new(|_: &str, _: &[u8]| Ok(()))), ..Default::default() };
+        let mut app = LightcraftApp::new(session, services);
+        let ctx = egui::Context::default();
+
+        let window = std::thread::current().id();
+        let (opens, opened) = channel();
+        let (answer, answered) = channel::<()>();
+        let answered = Mutex::new(answered);
+        let pause = move |step: fault::Step| -> std::io::Result<()> {
+            if step == fault::Step::ExportRecord {
+                let here = std::thread::current().id() == window;
+                let _ = opens.send(here);
+                if !here {
+                    let _ = answered.lock().unwrap().recv_timeout(LIMIT);
+                }
+            }
+            Ok(())
+        };
+        fault::install(&library, Arc::new(pause));
+        let out = dir.path().join("out");
+        app.run("app.export", json!({"dir": out.to_string_lossy(), "longEdge": 32, "format": "png", "background": true})).unwrap();
+        assert!(!opened.recv_timeout(LIMIT).expect("the record is opened"), "on the window's thread");
+        poll(&mut app, &ctx);
+        assert!(app.export.is_some(), "the export waits for the disk");
+        let rows = app.session.activity.list();
+        assert!(rows.iter().any(|row| row.kind == "export" && row.cancellable), "{rows:?}");
+        assert!(!library.join("exports.jsonl").exists());
+
+        answer.send(()).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while app.export.is_some() {
+            poll(&mut app, &ctx);
+            assert!(Instant::now() < deadline, "export did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fault::remove(&library);
+        assert!(library.join("exports.jsonl").exists());
+    }
+
     /// Without a background writer (the web) Export with Preset runs here, and what it says afterwards keeps the
     /// `{album}` warning. Nothing is written: the writer only records the paths.
     #[test]
@@ -782,6 +859,16 @@ mod tests {
         assert_eq!(export_summary(&files, None, 1, false, None), "Exported 1 of 1 photo");
         assert_eq!(export_summary(&files, None, 1, false, Some(90)), "Exported 1 of 1 photo · JPEG quality 72 to fit the size limit");
         assert_eq!(export_summary(&files, None, 2, true, Some(90)), "Exported 1 of 2 photos · JPEG quality 72 to fit the size limit · cancelled");
+    }
+
+    /// Update leaves files for two reasons, and only one of them is for the person to look into.
+    #[test]
+    fn the_export_summary_tells_up_to_date_files_from_kept_ones() {
+        let left = |why: &str| json!({"skipped": "a.jpg", "reason": why});
+        let up_to_date = export_summary(&[left("upToDate"), left("upToDate")], None, 2, false, None);
+        assert!(up_to_date.contains("2 already up to date") && !up_to_date.contains("kept"), "{up_to_date}");
+        let kept = export_summary(&[left("changed"), left("unknown"), left("upToDate")], None, 3, false, None);
+        assert!(kept.contains("2 kept") && kept.contains("1 already up to date"), "{kept}");
     }
 
     /// The toast's Apple Photos part (issue #236): the count and album, a partial import's

@@ -15,6 +15,7 @@ mod completion;
 mod control;
 mod cull_toast;
 mod frame;
+pub(super) use frame::RefusedTextSaves;
 mod input;
 mod paste;
 mod prefs;
@@ -196,7 +197,11 @@ impl LightcraftApp {
             quit_given_up: Default::default(),
             quit_tasks_confirmed: false,
             quit_waiting_for_trash: None,
+            quit_closing: false,
             quit_force_trash: false,
+            exit_file_work_wait: std::time::Duration::from_secs(60),
+            exit_file_work_started: false,
+            exit_file_work_unfinished: None,
             quit_warned_of_opens: false,
             egui_ctx: None,
             dock_revealed: None,
@@ -205,7 +210,7 @@ impl LightcraftApp {
             dock_flyout: None,
             dock_focus: None,
             scope_strip: None,
-            edit_saves_refused: (0, Vec::new()),
+            edit_saves_refused: None,
             text_save_escape: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -810,9 +815,12 @@ impl LightcraftApp {
                 }
                 return;
             }
-            let r = result
-                .map_err(CommandError::from)
-                .and_then(|checked| checked.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from));
+            let finish = |verified: lightcraft_engine::CheckedDngRedo| {
+                // the interaction the call named may have ended while the DNG was read (issue #7634)
+                app.session.check_interaction_param("edit.redo", &params)?;
+                verified.finish(&mut app.session)
+            };
+            let r = result.map_err(CommandError::from).and_then(|checked| checked.and_then(finish).map_err(CommandError::from));
             app.after_command("edit.redo", &params, &r);
             match r {
                 Ok(v) => {
@@ -908,6 +916,16 @@ impl LightcraftApp {
             if kind != self.ui.tool {
                 self.ui.tool.clear();
             }
+        }
+        let whole_photo = (id == "mask.add" || id == "mask.addComponent") && params.get("kind").and_then(Value::as_str) == Some("wholePhoto");
+        if applied
+            && whole_photo
+            && (matches!(self.ui.tool.as_str(), "colorRange" | "brush" | "object") || crate::panels::detail::gradient_tool(&self.ui.tool).is_some())
+        {
+            // nothing in it is drawn or picked: a tool that paints, picks or draws into a mask would act on the next
+            // press on the photo. A tool with nothing to do with masks (a picker, Straighten, Spot Removal, the Lens
+            // Blur brush) stays armed, as with any other component.
+            self.ui.tool.clear();
         }
         self.legacy_mask_notice(id, r);
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
@@ -1255,12 +1273,23 @@ impl LightcraftApp {
         }
     }
 
-    /// A host is already exiting and can no longer settle Trash work on later frames.
-    pub fn finish_background_file_work_at_exit(&mut self) {
-        trash_run::settle_at_exit(self);
+    /// Whether shutdown still needs to take ownership of a Trash move or history task.
+    pub fn trash_work_needs_exit(&self) -> bool {
+        !self.exit_file_work_started && trash_run::file_work_running(self)
+    }
+
+    /// A host is already exiting and can no longer settle Trash work on later frames: it is settled
+    /// here, by the rule of an ordinary close, before the library closes. `Some`: file work that
+    /// was still under way when the wait for it ended; what to tell the person.
+    pub fn finish_background_file_work_at_exit(&mut self) -> Option<String> {
+        if std::mem::replace(&mut self.exit_file_work_started, true) {
+            return self.exit_file_work_unfinished.clone();
+        }
+        self.exit_file_work_unfinished = trash_run::settle_at_exit(self);
         // a Photo Server import quit in the middle leaves its downloads in the temp folder otherwise
         #[cfg(not(target_arch = "wasm32"))]
         self.session.stop_immich_import_at_exit(std::time::Duration::from_secs(2));
+        self.exit_file_work_unfinished.clone()
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
@@ -1767,8 +1796,8 @@ impl LightcraftApp {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for LightcraftApp {
     fn drop(&mut self) {
-        if self.trash_run.is_some() {
-            self.finish_background_file_work_at_exit();
+        if self.trash_work_needs_exit() {
+            let _ = self.finish_background_file_work_at_exit();
             if let Err(e) = self.session.close_library() {
                 log::error!("saving the library failed: {e}");
             }
@@ -1868,11 +1897,13 @@ pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::Download
 }
 
 /// Commands that end a Brush stroke being painted before they run ([`LightcraftApp::run_typed`]): the ones that pick
-/// another mask or photo, and Undo / Redo, which change the strokes under it.
+/// another mask or photo or make a mask or a part of one, and Undo / Redo, which change the strokes under it.
 pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
     matches!(
         id,
         "mask.select"
+            | "mask.add"
+            | "mask.addComponent"
             | "library.select"
             | "library.next"
             | "library.previous"

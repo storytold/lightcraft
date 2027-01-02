@@ -898,7 +898,11 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> 
     hash_open_file(&mut f)
 }
 
-fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
+pub(crate) fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
+    hash_open_file_with(f, || Ok(()))
+}
+
+pub(crate) fn hash_open_file_with(f: &mut File, mut after_chunk: impl FnMut() -> io::Result<()>) -> io::Result<lightcraft_preview::Hash128> {
     let mut h = lightcraft_preview::Hasher128::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -907,6 +911,7 @@ fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
             return Ok(h.finish());
         }
         h.update(buf.get(..n).unwrap_or(&[]));
+        after_chunk()?;
     }
 }
 

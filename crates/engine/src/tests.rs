@@ -27,6 +27,7 @@ mod dcp;
 mod dcp_corpus;
 pub(crate) mod denoise;
 mod export;
+mod export_update;
 mod face_models;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod face_recognize;
@@ -1506,8 +1507,7 @@ fn op_log_replay_reproduces_catalog() {
     s.execute("album.create", &json!({"name": "X"})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     let log: String = s.drain_log().iter().map(lightcraft_catalog::Catalog::op_to_log_line).collect();
-    let mut c = lightcraft_catalog::Catalog::from_snapshot(&snap).unwrap();
-    c.replay(&log).unwrap();
+    let (c, _) = lightcraft_catalog::Catalog::from_snapshot_and_log(&snap, &log).unwrap();
     assert_eq!(c.to_snapshot(), s.catalog.to_snapshot());
 }
 

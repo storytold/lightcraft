@@ -36,11 +36,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
+use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, PhotoId, Store};
 use lightcraft_develop::Preset;
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineError, Interaction, LibrarySource, Result, Selection, Session};
+use crate::{EngineError, Interaction, LibrarySource, Result, Selection, Session, UndoEntry};
 
 /// Library directory name inside the user's Pictures folder.
 pub const DEFAULT_NAME: &str = "LightCraft Library";
@@ -339,8 +339,8 @@ pub struct Library {
     blocked: Vec<&'static str>,
     /// The folder the library was opened from (`None`: its stores were given, not opened here). The
     /// stores hold their own copy; this one is for what is not a store, so far the thumbnail cache
-    /// (issue #3240).
-    folder: Option<OpenedFolder>,
+    /// (issue #3240) and the record of exports.
+    pub(crate) folder: Option<OpenedFolder>,
     /// Keeps other openers out while the library is open or Trash work still holds a copy.
     /// The library drops its own copy after the journal's background snapshot has landed.
     pub(crate) lock: Option<Arc<LibraryLock>>,
@@ -620,25 +620,47 @@ fn presets_json(s: &Session) -> String {
 /// Write a format upgrade with the changes that cannot be appended to the old journal.
 fn snapshot_for_upgrade(
     journal: &mut Journal,
-    catalog: &Catalog,
+    catalog: &mut Catalog,
     unlogged: u64,
     interaction: Option<&Interaction>,
 ) -> lightcraft_catalog::Result<()> {
     let Some(interaction) = interaction.filter(|i| catalog.photo(i.photo).is_some()) else {
-        return journal.snapshot_with_unlogged(catalog, unlogged);
+        return journal.snapshot_with_unlogged_mut(catalog, unlogged);
     };
     // The upgrade must save queued changes even during a drag. Use the committed settings
     // on disk and keep the live catalog's preview in memory.
     let (settings, edited) =
         interaction.superseded.as_ref().map_or((&interaction.original, &interaction.original_edited), |(settings, edited)| (settings, edited));
-    let mut committed = catalog.clone();
-    committed.apply(Op::SetDevelop {
-        id: interaction.photo,
-        settings: settings.clone(),
-        label: interaction.label.clone(),
-        edited: edited.clone(),
-    })?;
-    journal.snapshot_with_unlogged(&committed, unlogged)
+    journal.snapshot_with_unlogged_adjusted(catalog, unlogged, |committed| {
+        committed.apply(Op::SetDevelop {
+            id: interaction.photo,
+            settings: settings.clone(),
+            label: interaction.label.clone(),
+            edited: edited.clone(),
+        })?;
+        Ok(())
+    })
+}
+
+/// Update a historical copy relationship while keeping its name, unless it was the promoted copy.
+fn repoint_copy_history(op: &mut Op, promoted_owner: &impl Fn(PhotoId) -> Option<PhotoId>) {
+    let (id, copy_of, copy_name) = match op {
+        Op::Batch { ops } => {
+            for op in ops {
+                repoint_copy_history(op, promoted_owner);
+            }
+            return;
+        }
+        Op::AddPhoto { photo } => (photo.id, &mut photo.copy_of, &mut photo.copy_name),
+        Op::SetCopy { id, copy_of, copy_name } => (*id, copy_of, copy_name),
+        _ => return,
+    };
+    if let Some(owner) = copy_of.and_then(promoted_owner) {
+        *copy_of = (id != owner).then_some(owner);
+        if copy_of.is_none() {
+            *copy_name = None;
+        }
+    }
 }
 
 /// Why a change waits, or a command is refused, during an upgrade an import in the window waits for.
@@ -1179,11 +1201,11 @@ impl Session {
             // Opening directly, without close_library, discards the preview.
             self.cancel_interaction()?;
         }
-        if self.unsaved_sidecars.is_empty() {
+        if self.unsaved_sidecars() == 0 {
             return Ok(None);
         }
         self.retry_unsaved_sidecars();
-        if self.unsaved_sidecars.is_empty() {
+        if self.unsaved_sidecars() == 0 {
             return Ok(None);
         }
         self.unsaved_sidecars.clear();
@@ -1262,6 +1284,7 @@ impl Session {
         static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
         self.catalog = catalog;
+        self.copy_sidecars = Default::default();
         // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
         self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
@@ -1285,6 +1308,7 @@ impl Session {
         self.redo.clear();
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
+        self.found_sidecars.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         self.gps_unconfirmed.clear();
         self.captured_edited.clear();
         self.captured_unconfirmed.clear();
@@ -1485,6 +1509,7 @@ impl Session {
             folder,
             lock: lock.take(),
         });
+        self.read_export_record_id();
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);
@@ -1619,7 +1644,7 @@ impl Session {
             let saved = if upgrade {
                 let unlogged = self.pending_log.len() as u64;
                 let before = lib.journal.seq();
-                let result = snapshot_for_upgrade(&mut lib.journal, &self.catalog, unlogged, self.interaction.as_ref());
+                let result = snapshot_for_upgrade(&mut lib.journal, &mut self.catalog, unlogged, self.interaction.as_ref());
                 match result {
                     Err(e) if lib.journal.seq() > before => {
                         log::warn!("library: the format upgrade saved the changes, but could not reset the log: {e}");
@@ -1656,15 +1681,19 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         self.apply_smart_whites();
         self.save_queued_ops()?;
-        let Some(lib) = self.library.as_mut() else { return Ok(()) };
+        let Some(lib) = self.library.as_mut() else {
+            self.finish_copy_sidecars();
+            return Ok(());
+        };
         poll_compaction(lib);
         // Never snapshot mid-interaction: the catalog then holds an uncommitted preview value.
-        // The snapshot is written by a worker thread (natively); appends go on meanwhile.
+        // Ordinarily a worker writes the snapshot (natively) while appends continue. A deferred
+        // copy repair publishes the saved relationships before this call returns.
         // A failed compaction loses nothing (the log is kept whole and compacted later): it is
         // reported (`library.info` → `lastError`), not returned.
         if lib.journal.wants_snapshot()
             && self.interaction.is_none()
-            && let Err(e) = lib.journal.snapshot_in_background(&self.catalog)
+            && let Err(e) = lib.journal.snapshot_in_background_mut(&mut self.catalog)
         {
             log::error!("library: compaction: {e}");
             lib.last_error = Some(format!("compaction: {e}"));
@@ -1690,6 +1719,7 @@ impl Session {
             }
         }
         let _ = self.save_presets_if_due();
+        self.finish_copy_sidecars();
         Ok(())
     }
 
@@ -1936,7 +1966,7 @@ impl Session {
             // a failure to write the snapshot is let go: one that landed (the header is whole) and
             // then couldn't empty the log is still an error.
             let optional = saved && flushed && lib.journal.snapshot_on_close_only_restates_header();
-            match lib.journal.snapshot_with_unlogged(&self.catalog, unlogged) {
+            match lib.journal.snapshot_with_unlogged_mut(&mut self.catalog, unlogged) {
                 Err(e) if optional && lib.journal.snapshot_on_close_only_restates_header() => {
                     log::warn!("library: the library's defaults weren't restated at close ({e}); everything is saved in the log");
                     Ok(())
@@ -2516,8 +2546,8 @@ impl Session {
         self.save_prefs()
     }
 
-    /// Save, then start compacting in the background (natively; synchronously elsewhere): after
-    /// a change that shrinks the catalog a lot, so the smaller snapshot replaces the old one.
+    /// Save, then compact after a change that shrinks the catalog considerably. Compaction is
+    /// normally background work natively. A deferred copy repair is installed synchronously.
     /// Errors are logged and reported like other persistence errors (nothing is lost).
     pub fn compact_soon(&mut self) {
         if let Err(e) = self.persist() {
@@ -2528,7 +2558,7 @@ impl Session {
             return;
         }
         let Some(lib) = self.library.as_mut() else { return };
-        if let Err(e) = lib.journal.snapshot_in_background(&self.catalog) {
+        if let Err(e) = lib.journal.snapshot_in_background_mut(&mut self.catalog) {
             log::error!("library: compaction: {e}");
             lib.last_error = Some(format!("compaction: {e}"));
         }
@@ -2576,17 +2606,32 @@ impl Session {
         if let Some(lib) = self.library.as_mut()
             && needed(&lib.journal)
         {
-            let saved = snapshot_for_upgrade(&mut lib.journal, &self.catalog, 0, self.interaction.as_ref());
+            let saved = snapshot_for_upgrade(&mut lib.journal, &mut self.catalog, 0, self.interaction.as_ref());
             note_upgrade_kept(lib);
             saved?;
         }
         Ok(())
     }
 
+    /// A snapshot can repair a family while an Undo or Redo entry is held outside its stack.
+    /// Reconcile the entry when replaying it, before applying it to the catalog or logging it.
+    pub(crate) fn reconcile_copy_history(&self, entry: &mut UndoEntry) {
+        let Some(lib) = self.library.as_ref() else { return };
+        let owners = lib.journal.repaired_copy_owners();
+        if owners.is_empty() {
+            return;
+        }
+        let promoted_owner = |missing| owners.get(&missing).copied().filter(|_| self.catalog.photo(missing).is_none());
+        for op in std::iter::once(&mut entry.op).chain(&mut entry.retry_inverse) {
+            repoint_copy_history(op, &promoted_owner);
+        }
+    }
+
     /// Upgrade a library in an older format for a copy or move with `opts`, on the snapshot's own thread:
-    /// [`crate::import::ImportJob::new`] would otherwise do it, and keep its caller waiting for the drive. Ask until it
-    /// says `true`: nothing (more) to upgrade. `started` is the caller's to keep meanwhile, `false` at first. An error is
-    /// why the library can't be upgraded now, or its log not reset after that; asked anew, it is tried again.
+    /// [`crate::import::ImportJob::new`] would otherwise do it, and keep its caller waiting for the drive. A deferred
+    /// copy repair is installed synchronously. Ask until this method says `true`: nothing (more) to upgrade.
+    /// `started` is the caller's to keep meanwhile, `false` at first. An error is why the library can't be upgraded
+    /// now, or its log not reset after that; asked anew, it is tried again.
     pub fn upgrade_for_import(&mut self, opts: &crate::import::ImportOptions, started: &mut bool) -> Result<bool> {
         // (one that was under way already is waited for like its own)
         *started |= self.upgrade_under_way_for(opts);
@@ -2611,7 +2656,7 @@ impl Session {
         if !self.pending_log.is_empty() || self.interaction.is_some() {
             return lib.unsaved_error.clone().map_or(Ok(false), |why| Err(EngineError::NotSaved(why)));
         }
-        let begun = lib.journal.snapshot_in_background(&self.catalog);
+        let begun = lib.journal.snapshot_in_background_mut(&mut self.catalog);
         note_upgrade_kept(lib);
         begun?;
         *started = true;
@@ -2643,7 +2688,7 @@ impl Session {
             return Err(EngineError::Other("can't compact during an interaction".into()));
         }
         if let Some(lib) = self.library.as_mut() {
-            let snapshot = lib.journal.snapshot(&self.catalog);
+            let snapshot = lib.journal.snapshot_mut(&mut self.catalog);
             note_upgrade_kept(lib);
             snapshot?;
         }

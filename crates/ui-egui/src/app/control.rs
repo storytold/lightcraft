@@ -7,17 +7,10 @@ impl LightcraftApp {
     /// wants it, and reply directly or admit its screenshot/gesture to a later completed pass.
     /// Requests abandoned by their sender are skipped rather than executed late.
     pub(super) fn drain_control(&mut self, ctx: &egui::Context) {
-        // the agent link's requests (Settings › AI Agents) run through the same methods as `--control`'s
-        #[cfg(not(target_arch = "wasm32"))]
-        let from_agents = self.agents.sync(ctx);
-        #[cfg(target_arch = "wasm32")]
-        let from_agents: Vec<control::ControlRequest> = Vec::new();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.end_agents_page_refusal();
+        let waiting = self.waiting_control(ctx);
         let rx = self.control_rx.take();
-        let queued = rx.iter().flat_map(|rx| rx.try_iter()).collect::<Vec<_>>();
         crate::panels::left::observe_browse(self, ctx);
-        for req in from_agents.into_iter().chain(queued) {
+        for req in waiting {
             // a request its sender gave up on (the window drew nothing for a while) is not run
             // late: it would happen twice once the sender retries (issue #718)
             if !req.take() {
@@ -45,6 +38,54 @@ impl LightcraftApp {
             crate::panels::left::observe_browse(self, ctx);
         }
         self.control_rx = rx;
+    }
+
+    /// The control requests waiting for the window, in order: the agent link's (Settings › AI
+    /// Agents), which run through the same methods as `--control`'s, then the control channel's.
+    fn waiting_control(&mut self, ctx: &egui::Context) -> Vec<control::ControlRequest> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let from_agents = self.agents.sync(ctx);
+        #[cfg(target_arch = "wasm32")]
+        let from_agents: Vec<control::ControlRequest> = {
+            let _ = ctx;
+            Vec::new()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.end_agents_page_refusal();
+        let queued = self.control_rx.iter().flat_map(|rx| rx.try_iter()).collect::<Vec<_>>();
+        from_agents.into_iter().chain(queued).collect()
+    }
+
+    /// The window can no longer run anything: its GPU device was lost and it is closing (issue
+    /// #6901). Whether the person or an agent asks to quit in this pass, read as the app reads its
+    /// input in [`Self::ui`] and [`Self::drain_control`]: the person's own key for Quit LightCraft
+    /// ([`crate::shortcuts::quit_pressed`]) and any queued control request. Closing intake answers
+    /// the remaining control and agent requests while the host saves or waits for file work.
+    pub fn quit_asked_while_closing(&mut self, ctx: &egui::Context) -> bool {
+        let quit = crate::shortcuts::quit_pressed(self, ctx);
+        let mut quit = quit;
+        for req in self.control_rx.iter().flat_map(|rx| rx.try_iter()) {
+            control::answer_while_closing(req, || quit = true);
+        }
+        quit
+    }
+
+    /// Answer queued control requests and switch the existing agent link to answering off the
+    /// UI thread while saves or Trash settlement can keep the host from drawing frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_control_closing(&mut self, on_quit: impl Fn() + Send + 'static) {
+        for req in self.control_rx.iter().flat_map(|rx| rx.try_iter()) {
+            control::answer_while_closing(req, &on_quit);
+        }
+        self.agents.begin_closing(on_quit);
+    }
+
+    /// Stop the agent link and answer queued requests before the restart decision.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_control_while_closing(&mut self, on_quit: impl Fn()) {
+        for req in self.agents.stop_and_drain().into_iter().chain(self.control_rx.take().iter().flat_map(|rx| rx.try_iter())) {
+            control::answer_while_closing(req, &on_quit);
+        }
     }
 
     /// Settings is closed: control input that reached Settings › AI Agents while it was open no

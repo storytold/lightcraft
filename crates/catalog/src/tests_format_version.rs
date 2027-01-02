@@ -2,12 +2,13 @@
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
 use crate::journal::{
-    COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, MASK_MIXER_FORMAT_VERSION, SNAPSHOT, VERSION, encode_record,
-    has_history_provenance,
+    COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, MASK_MIXER_FORMAT_VERSION, SNAPSHOT, VERSION,
+    WHOLE_PHOTO_MASK_FORMAT_VERSION, encode_record, has_history_provenance,
 };
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
 use lightcraft_geom::Point;
+use std::sync::{Arc, Mutex};
 
 fn photo(c: &mut Catalog) -> Op {
     let id = c.alloc_photo_id();
@@ -1057,6 +1058,7 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetCountryCode { .. } => 32,
             Op::SetHistoryExports { .. } => 40,
+            Op::SetCopy { .. } => 44,
         }
     }
     // each op a later format added is named in the row of its format, and no other format says it adds one
@@ -1076,6 +1078,7 @@ fn op_variants_are_versioned() {
         Op::SetDngOrigin { id, origin: None },
         Op::SetCountryCode { id, code: String::new() },
         Op::SetHistoryExports { id, serials: Vec::new() },
+        Op::SetCopy { id, copy_of: None, copy_name: None },
     ];
     let mut versions = Vec::new();
     for op in &added {
@@ -1171,6 +1174,9 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         41 => Some((include_str!("fixtures/v41-catalog.snap.json"), include_str!("fixtures/v41-catalog.log.jsonl"))),
         42 => Some((include_str!("fixtures/v42-catalog.snap.json"), include_str!("fixtures/v42-catalog.log.jsonl"))),
         43 => Some((include_str!("fixtures/v43-catalog.snap.json"), include_str!("fixtures/v43-catalog.log.jsonl"))),
+        44 => Some((include_str!("fixtures/v44-catalog.snap.json"), include_str!("fixtures/v44-catalog.log.jsonl"))),
+        45 => Some((include_str!("fixtures/v45-catalog.snap.json"), include_str!("fixtures/v45-catalog.log.jsonl"))),
+        46 => Some((include_str!("fixtures/v46-catalog.snap.json"), include_str!("fixtures/v46-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1215,19 +1221,24 @@ fn a_library_left_behind_gets_whole_records_until_it_is_upgraded() {
             assert!(line.contains(whole.as_str()), "{from:?}: {line}");
         }
 
-        // a crash before the upgrade replays them
+        // a crash before the upgrade replays them (and upgrades, applying any orphaned-copy
+        // repair that the refused open deferred until the upgrade snapshot could be written, #6868)
         let crashed = MemStore::new();
         if let Some(snap) = files.get(SNAPSHOT) {
             crashed.set(SNAPSHOT, snap);
         }
         crashed.set(LOG, log.clone().into_bytes());
         let (_, mut reopened, report) = Journal::open(Box::new(crashed)).unwrap();
-        reopened.revision = catalog.revision;
+        let mut expected = catalog.clone();
+        if report.upgraded_from.is_some() {
+            expected.repair_orphaned_copies();
+        }
+        reopened.revision = expected.revision;
         assert_eq!(report.failed, 0, "{from:?}");
-        assert_eq!(reopened, catalog, "{from:?}");
+        assert_eq!(reopened, expected, "{from:?}");
 
         FULL.store(false, Ordering::SeqCst);
-        journal.snapshot(&catalog).unwrap();
+        journal.snapshot_mut(&mut catalog).unwrap();
         let again = set(settings);
         catalog.apply(again.clone()).unwrap();
         journal.append(&[again]).unwrap();
@@ -1354,6 +1365,48 @@ fn infrared_edits_wait_for_a_durable_upgrade() {
     assert!(photo.develop.infrared);
     assert_eq!(photo.rating, 5);
     assert_eq!(photo.meta, meta);
+}
+
+#[test]
+fn sidecar_records_are_protected_while_the_upgrade_is_deferred() {
+    let (base, _, _) = legacy_parts();
+    let mut photo = (**base.photos().next().unwrap()).clone();
+    let id = photo.id;
+    let files = MemStore::new();
+    let previous = journal::SIDECAR_RECORD_FORMAT_VERSION - 1;
+    files.set(SNAPSHOT, snap_at(previous, &base, ""));
+    let blocked = || Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked())).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let seq = journal.seq();
+
+    let legacy = Op::SetSidecarReadProfile { id, profile: Some("lc.color".into()) };
+    let read = Op::SetSidecarReadProfile { id, profile: Some(".xmp//.XMP/.jpg.xmp/lc.color".into()) };
+    photo.id = catalog.alloc_photo_id();
+    photo.sidecar_read_profile = Some(String::new());
+    let added = photo.id;
+    let batch = Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(photo) }] };
+    journal.append(&[legacy.clone(), read.clone(), batch.clone()]).unwrap();
+    assert_eq!(snapshot_version(&files), u64::from(previous));
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    for op in [batch, read] {
+        let line = tail.next().unwrap();
+        assert_eq!(journal::decode_record(line).map(|(_, change)| change), Some(op));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses the record");
+    }
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &legacy));
+    drop(journal);
+
+    let (_, reopened, report) = Journal::open(Box::new(blocked())).unwrap();
+    assert_eq!((report.replayed, report.upgraded_from), (3, None));
+    assert_eq!(reopened.photo(id).unwrap().sidecar_read_profile.as_deref(), Some(".xmp//.XMP/.jpg.xmp/lc.color"));
+    assert_eq!(reopened.photo(added).unwrap().sidecar_read_profile.as_deref(), Some(""));
+    let (_, upgraded, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(previous));
+    assert_eq!(upgraded.to_snapshot(), reopened.to_snapshot());
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
 }
 
 /// History control IDs and export boundaries don't wait for the upgrade: while it is deferred they are left out
@@ -1601,6 +1654,37 @@ fn older_catalogs_already_carrying_a_mask_curve_require_an_upgrade() {
         let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
         assert_eq!(reopened.photo(id).unwrap().history.last().unwrap().settings.masks[0].curve, mask_curve());
     }
+}
+
+/// An older build can't read a record with a mask of the whole photo, so none is written to a library in its format,
+/// and one that is there already isn't left in it.
+#[test]
+fn whole_photo_masks_wait_for_the_format_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let previous = WHOLE_PHOTO_MASK_FORMAT_VERSION - 1;
+    let shape = lightcraft_develop::MaskShape::WholePhoto;
+    let part = lightcraft_develop::MaskComponent { name: None, op: Default::default(), invert: false, shape };
+    let mask = Mask { id: 1, components: vec![part], ..Default::default() };
+    let settings = Arc::new(DevelopSettings { masks: vec![mask], ..Default::default() });
+    let change = Op::Batch { ops: vec![Op::SetDevelop { id, settings: settings.clone(), label: "Mask".into(), edited: None }] };
+
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(previous, &base, ""));
+    let blocked = || Box::new(Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT });
+    let (mut journal, _, report) = Journal::open(blocked()).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&change)));
+    assert!(journal.append(std::slice::from_ref(&change)).is_err());
+    drop(journal);
+
+    files.set(LOG, format!("{}\n", encode_record(3, &change)).into_bytes());
+    assert!(Journal::open(blocked()).is_err(), "it is not opened without the upgrade");
+    let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(previous));
+    assert_eq!(catalog.photo(id).unwrap().develop, settings);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().develop, settings);
 }
 
 #[test]
@@ -2533,10 +2617,10 @@ fn an_upgrade_that_cannot_be_checked_keeps_its_copies() {
 fn a_library_that_could_not_be_kept_is_not_upgraded_by_a_later_snapshot_either() {
     let (m, snap, log) = v6_library();
     let store = Refusing { files: m.clone(), refuse: |name| name.starts_with("catalog.log.v") };
-    let (mut j, c, r) = Journal::open(Box::new(store)).unwrap();
+    let (mut j, mut c, r) = Journal::open(Box::new(store)).unwrap();
     assert_eq!(r.upgraded_from, None);
-    assert!(j.snapshot(&c).is_err(), "closing");
-    assert!(j.snapshot_in_background(&c).is_err(), "a compaction");
+    assert!(j.snapshot_mut(&mut c).is_err(), "closing");
+    assert!(j.snapshot_in_background_mut(&mut c).is_err(), "a compaction");
     assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap), Some(log)));
     assert_eq!(m.files.lock().unwrap().keys().collect::<Vec<_>>(), [LOG, SNAPSHOT], "nothing half kept");
 }
@@ -2549,12 +2633,12 @@ fn a_library_left_in_its_old_format_keeps_its_files_when_a_later_snapshot_upgrad
     static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     let (m, snap, log) = v6_library();
     let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && FULL.load(std::sync::atomic::Ordering::SeqCst) };
-    let (mut j, c, r) = Journal::open(Box::new(store)).unwrap();
+    let (mut j, mut c, r) = Journal::open(Box::new(store)).unwrap();
     assert_eq!((r.upgraded_from, r.kept.len()), (None, 0));
-    assert!(j.snapshot(&c).is_err(), "still full");
+    assert!(j.snapshot_mut(&mut c).is_err(), "still full");
     assert_eq!(m.files.lock().unwrap().keys().collect::<Vec<_>>(), [LOG, "catalog.log.v6-8", SNAPSHOT, "catalog.snap.v6-8"], "kept, not upgraded");
     FULL.store(false, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot(&c).unwrap();
+    j.snapshot_mut(&mut c).unwrap();
     assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(snap), Some(log)));
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
 }
@@ -2582,12 +2666,12 @@ fn the_files_a_later_snapshot_keeps_are_told_once_it_is_written() {
     static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     let (m, _, _) = v6_library();
     let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && FULL.load(std::sync::atomic::Ordering::SeqCst) };
-    let (mut j, c, r) = Journal::open(Box::new(store)).unwrap();
+    let (mut j, mut c, r) = Journal::open(Box::new(store)).unwrap();
     assert!(r.kept.is_empty());
-    assert!(j.snapshot(&c).is_err(), "still full");
+    assert!(j.snapshot_mut(&mut c).is_err(), "still full");
     assert!(j.take_kept().is_empty(), "kept for a snapshot that is not written: nothing to tell yet");
     FULL.store(false, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot(&c).unwrap();
+    j.snapshot_mut(&mut c).unwrap();
     assert_eq!(j.take_kept(), ["catalog.snap.v6-8", "catalog.log.v6-8"]);
     assert!(j.take_kept().is_empty(), "once");
 }
@@ -2602,12 +2686,12 @@ fn files_kept_by_a_later_snapshot_are_the_library_as_it_was_at_open() {
     static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     let (m, snap, log) = v6_library();
     let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && FULL.load(std::sync::atomic::Ordering::SeqCst) };
-    let (mut j, c, _) = Journal::open(Box::new(store)).unwrap();
+    let (mut j, mut c, _) = Journal::open(Box::new(store)).unwrap();
     j.append(&[Op::SetLabelName { label: ColorLabel::ALL[0], name: Some("x".into()) }]).unwrap();
     assert!(m.get(LOG).unwrap().len() > log.len(), "the log has grown");
-    assert!(j.snapshot(&c).is_err(), "still full");
+    assert!(j.snapshot_mut(&mut c).is_err(), "still full");
     FULL.store(false, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot(&c).unwrap();
+    j.snapshot_mut(&mut c).unwrap();
     assert_eq!(j.take_kept(), ["catalog.snap.v6-8", "catalog.log.v6-8"]);
     assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(snap), Some(log)));
     let files = m.files.lock().unwrap();
@@ -2623,15 +2707,59 @@ fn a_snapshot_that_landed_is_the_upgrade_done() {
     static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     let (m, _, log) = v6_library();
     let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && FULL.load(std::sync::atomic::Ordering::SeqCst) };
-    let (mut j, c, _) = Journal::open(Box::new(store)).unwrap();
+    let (mut j, mut c, _) = Journal::open(Box::new(store)).unwrap();
     FULL.store(false, std::sync::atomic::Ordering::SeqCst);
     m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":8,\"catalog\":{}}}\n", c.to_snapshot()).into_bytes());
-    j.snapshot(&c).unwrap();
-    j.snapshot(&c).unwrap();
+    j.snapshot_mut(&mut c).unwrap();
+    j.snapshot_mut(&mut c).unwrap();
     assert!(j.take_kept().is_empty());
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
     assert!(!m.files.lock().unwrap().keys().any(|k| k.contains(".v6-")), "nothing kept from a snapshot that is not the old one");
     let _ = log;
+}
+
+enum SnapshotWrite {
+    Refuse,
+    LoseReply,
+    Succeed,
+}
+
+struct Landing {
+    files: MemStore,
+    next_snapshot: Arc<Mutex<SnapshotWrite>>,
+}
+
+impl Store for Landing {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.files.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        if name != SNAPSHOT {
+            return self.files.write_atomic(name, data);
+        }
+        let mut write = self.next_snapshot.lock().unwrap();
+        match *write {
+            SnapshotWrite::Refuse => Err(std::io::Error::other("disk full")),
+            SnapshotWrite::LoseReply => {
+                self.files.write_atomic(name, data)?;
+                *write = SnapshotWrite::Succeed;
+                Err(std::io::Error::other("the share went away"))
+            }
+            SnapshotWrite::Succeed => self.files.write_atomic(name, data),
+        }
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn remove(&mut self, name: &str) -> std::io::Result<()> {
+        self.files.remove(name)
+    }
+    fn describe(&self) -> String {
+        "landing".into()
+    }
 }
 
 /// Given a library left in its old format, when a snapshot lands after its files were kept but
@@ -2639,49 +2767,74 @@ fn a_snapshot_that_landed_is_the_upgrade_done() {
 /// told are the old library, not the snapshot that is there now.
 #[test]
 fn a_snapshot_that_landed_after_its_files_were_kept_is_tried_again() {
-    static LAND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    struct Landing {
-        inner: Refusing,
-    }
-    impl Store for Landing {
-        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
-            self.inner.read(name)
-        }
-        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
-            use std::sync::atomic::Ordering::SeqCst;
-            if name == SNAPSHOT && LAND.load(SeqCst) == 1 {
-                // lands, and says it did not (the share dropped the answer)
-                self.inner.files.write_atomic(name, data)?;
-                LAND.store(2, SeqCst);
-                return Err(std::io::Error::other("the share went away"));
-            }
-            self.inner.write_atomic(name, data)
-        }
-        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
-            self.inner.append(name, data)
-        }
-        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
-            self.inner.truncate(name, len)
-        }
-        fn remove(&mut self, name: &str) -> std::io::Result<()> {
-            self.inner.remove(name)
-        }
-        fn describe(&self) -> String {
-            "landing".into()
-        }
-    }
     let (m, snap, log) = v6_library();
-    let store =
-        Landing { inner: Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && LAND.load(std::sync::atomic::Ordering::SeqCst) == 0 } };
-    let (mut j, c, _) = Journal::open(Box::new(store)).unwrap();
-    LAND.store(1, std::sync::atomic::Ordering::SeqCst);
-    assert!(j.snapshot(&c).is_err(), "landed, and said it did not");
+    let next_snapshot = Arc::new(Mutex::new(SnapshotWrite::Refuse));
+    let store = Landing { files: m.clone(), next_snapshot: next_snapshot.clone() };
+    let (mut j, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    *next_snapshot.lock().unwrap() = SnapshotWrite::LoseReply;
+    assert!(j.snapshot_mut(&mut c).is_err(), "landed, and said it did not");
     assert_eq!(snapshot_version(&m), u64::from(VERSION), "it did land");
     // the upgrade landed: its way back is told now, not only after a later snapshot succeeds
     assert_eq!(j.take_kept(), ["catalog.snap.v6-8", "catalog.log.v6-8"]);
-    j.snapshot(&c).unwrap();
+    j.snapshot_mut(&mut c).unwrap();
     assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(snap), Some(log)), "the old library, not the snapshot that landed");
     assert!(j.take_kept().is_empty(), "told once");
+}
+
+#[test]
+fn a_copy_repair_that_landed_despite_an_error_blocks_appends_until_retry() {
+    let mut c = Catalog::new();
+    let missing = c.alloc_photo_id();
+    let id = c.alloc_photo_id();
+    let mut copy = Photo::new(id, Source::File { path: "/p/orig.jpg".into() }, "orig.jpg", "JPEG", 4, 3, "2026-01-01");
+    copy.copy_of = Some(missing);
+    copy.copy_name = Some("Copy 1".into());
+    c.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+
+    let files = MemStore::new();
+    let version = VERSION - 1;
+    let defaults = &crate::stored::base().0;
+    let snapshot =
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"defaults\":{defaults},\"catalog\":{}}}\n", c.to_snapshot());
+    files.set(SNAPSHOT, snapshot.into_bytes());
+    let next_snapshot = Arc::new(Mutex::new(SnapshotWrite::Refuse));
+    let store = Landing { files: files.clone(), next_snapshot: next_snapshot.clone() };
+    let (mut j, mut live, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert_eq!(snapshot_version(&files), u64::from(version));
+    assert_eq!(live.photo(id).unwrap().copy_of, Some(missing));
+    assert!(live.photo(missing).is_none());
+    let rate = Op::SetRating { id, rating: 4 };
+    live.apply(rate.clone()).unwrap();
+    j.append(&[rate]).unwrap();
+    let before_append = files.get(LOG);
+
+    *next_snapshot.lock().unwrap() = SnapshotWrite::LoseReply;
+    assert!(j.snapshot_mut(&mut live).is_err());
+    assert_eq!(snapshot_version(&files), u64::from(VERSION), "it did land");
+    assert_eq!(live.photo(id).unwrap().copy_of, Some(missing));
+    let edit = Op::SetRating { id, rating: 5 };
+    assert!(j.needs_snapshot_for(std::slice::from_ref(&edit)));
+    assert!(j.append(std::slice::from_ref(&edit)).is_err(), "the live copy relationships are still unverified");
+    assert_eq!(files.get(LOG), before_append);
+    assert!(j.repaired_copy_owners().is_empty());
+    let before_retry = files.files.lock().unwrap().clone();
+    assert!(j.snapshot(&live).is_err());
+    assert!(j.snapshot_with_unlogged(&live, 0).is_err());
+    assert!(j.snapshot_in_background(&live).is_err());
+    assert_eq!(*files.files.lock().unwrap(), before_retry);
+
+    j.snapshot_mut(&mut live).unwrap();
+    assert_eq!(j.repaired_copy_owners().get(&missing), Some(&id));
+    let promoted = live.photo(id).unwrap();
+    assert_eq!((promoted.copy_of, promoted.copy_name.as_deref()), (None, None));
+    live.apply(edit.clone()).unwrap();
+    j.append(&[edit]).unwrap();
+    drop(j);
+
+    let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
+    assert!(report.repaired.is_empty());
+    assert_eq!(reopened.photo(id), live.photo(id));
 }
 
 /// Given a library left in its old format whose upgrade in the background lands but reports a failure, on a drive that then
@@ -2746,7 +2899,11 @@ fn polling_a_failed_background_upgrade_never_reads_the_drive() {
         }
     }
 
-    let (files, _, _) = v6_library();
+    // A deferred copy repair is synchronous. Use a library with no orphans to exercise the worker.
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(6, &base, ""));
+    files.set(LOG, log.into_bytes());
     let caller = std::thread::current().id();
     let store =
         SlowToRead { files: files.clone(), caller, lands: Arc::default(), failed: Arc::default(), readers: Arc::default(), released: Arc::default() };
@@ -2772,7 +2929,7 @@ fn polling_a_failed_background_upgrade_never_reads_the_drive() {
     assert!(failed.to_string().contains("the share went away"), "{failed}");
     assert!(!store.readers.lock().unwrap().contains(&caller), "polling reads nothing");
     assert_eq!(snapshot_version(&files), u64::from(VERSION), "it did land");
-    assert_eq!(j.take_kept(), ["catalog.snap.v6-8", "catalog.log.v6-8"]);
+    assert_eq!(j.take_kept(), ["catalog.snap.v6-3", "catalog.log.v6-3"]);
 }
 
 /// Given a library left in its old format whose snapshot failed after its files were kept, when
@@ -2783,13 +2940,13 @@ fn files_kept_for_a_failed_snapshot_are_not_written_again_on_a_retry() {
     static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     let (m, _, _) = v6_library();
     let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && FULL.load(std::sync::atomic::Ordering::SeqCst) };
-    let (mut j, c, _) = Journal::open(Box::new(store)).unwrap();
-    assert!(j.snapshot(&c).is_err());
+    let (mut j, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    assert!(j.snapshot_mut(&mut c).is_err());
     m.set("catalog.snap.v6-8", b"marker".to_vec());
-    assert!(j.snapshot(&c).is_err(), "still full");
+    assert!(j.snapshot_mut(&mut c).is_err(), "still full");
     assert_eq!(m.get("catalog.snap.v6-8"), Some(b"marker".to_vec()), "not written again");
     FULL.store(false, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot(&c).unwrap();
+    j.snapshot_mut(&mut c).unwrap();
     assert_eq!(j.take_kept(), ["catalog.snap.v6-8", "catalog.log.v6-8"]);
 }
 

@@ -461,6 +461,7 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::PushHistory { id, .. }
             | Op::SetHistoryCursor { id, .. }
             | Op::SetHistoryExports { id, .. }
+            | Op::SetCopy { id, .. }
             | Op::SetCaptured { id, .. }
             | Op::SetAnalysis { id, .. }
             | Op::SetFile { id, .. }
@@ -531,6 +532,7 @@ fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
             | Op::PushHistory { .. }
             | Op::SetHistoryCursor { .. }
             | Op::SetHistoryExports { .. }
+            | Op::SetCopy { .. }
             | Op::AddStack { .. }
             | Op::RemoveStack { .. }
             | Op::SetStack { .. }
@@ -933,6 +935,7 @@ pub struct Session {
     library_generation: u64,
     history_serial: u64,
     pending_history_exports: Vec<std::sync::Weak<export::PreparedHistoryExport>>,
+    export_record: export::ExportRecord,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
     crop_session: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
@@ -1023,6 +1026,11 @@ pub struct Session {
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     /// File restores that no longer have a matching undo or redo step.
     pending_trash_restores: Arc<std::sync::Mutex<Vec<trash_job::TrashRecovery>>>,
+    /// What the last search for missing photos saw of their sidecars, for the relink of what it found.
+    compared_sidecars: Arc<std::sync::Mutex<cmd::missing::ComparedSidecars>>,
+    /// The sidecars that photos were relinked to by a search (Find Missing Photos, Locate Folder, Synchronize Folder) and that
+    /// were not saved or read again since ([`Session::note_found_sidecars`]).
+    found_sidecars: std::sync::Mutex<std::collections::HashMap<PhotoId, Vec<sidecar::FoundSidecar>>>,
     /// Irreversible outcomes of the most recent rejected Trash commit in this session.
     last_failed_trash_commit: Vec<Value>,
     /// Reports and original-file evidence for files awaiting erase consent in this library.
@@ -1078,6 +1086,7 @@ pub struct Session {
     /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
     /// [`Session::retry_unsaved_sidecars`] once their file is reachable.
     pub(crate) unsaved_sidecars: std::collections::BTreeSet<PhotoId>,
+    copy_sidecars: sidecar::CopySidecars,
     /// AI denoise: the model in use, the photos that have their picture and the work in progress.
     pub(crate) denoise: denoise::State,
     /// AI Defringe: the installed model, the corrections in memory and the one being made.
@@ -1382,6 +1391,7 @@ impl Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             history_serial: 0,
             pending_history_exports: Vec::new(),
+            export_record: Default::default(),
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
@@ -1423,6 +1433,8 @@ impl Session {
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Arc::default(),
+            compared_sidecars: Arc::default(),
+            found_sidecars: Default::default(),
             last_failed_trash_commit: Vec::new(),
             trash_retry_survey: None,
             interaction: None,
@@ -1444,6 +1456,7 @@ impl Session {
             auto_wb_memo_denoise: 0,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
+            copy_sidecars: Default::default(),
             denoise: Default::default(),
             aidefringe: Default::default(),
             face_models_dir: None,
@@ -1840,6 +1853,9 @@ impl Session {
                 }
             }
         }
+        if self.depth == 0 && self.library.is_none() {
+            self.finish_copy_sidecars();
+        }
         r
     }
 
@@ -2105,6 +2121,7 @@ impl Session {
         // those among them whose file may be another now: what its decodes told of it goes too
         let mut refiled = Vec::new();
         let mut ownership = Vec::new();
+        let mut copy_handoffs = Vec::new();
         if !self.cleanup_changes.is_empty() && Arc::weak_count(&self.cleanup_identity) == 0 {
             self.cleanup_changes.clear();
         }
@@ -2195,6 +2212,7 @@ impl Session {
                 // membership at completion, so a restored same-file copy can use the result.
                 Op::RemovePhoto { id } => invalidated.push((*id, false)),
                 Op::AddPhoto { photo } => invalidated.push((photo.id, false)),
+                Op::SetCopy { id, copy_of, .. } => copy_handoffs.extend(self.copy_sidecar_change(*id, *copy_of)),
                 // Original decodes supply their own WB. User edits and Undo still supersede pending probes.
                 Op::SetAsShotWb { id, .. } | Op::SetSourceWb { id, .. } if invalidate_reads => reads_only.push(*id),
                 Op::SetMeta { id, meta } => {
@@ -2266,6 +2284,7 @@ impl Session {
             self.cleanup_changes.retain(|tx| tx.send((id, path.clone())).is_ok());
         }
         drop(claim);
+        self.queue_copy_sidecar_handoffs(copy_handoffs);
 
         #[cfg(not(target_arch = "wasm32"))]
         if requeue_faces {
@@ -3037,6 +3056,7 @@ impl Session {
     /// library follows them (a logged change outside the undo history), so none goes missing; the
     /// folder is only moved back when no file was left behind at its new path.
     fn apply_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
+        self.reconcile_copy_history(entry);
         let copied = (entry.label != cmd::missing::RELINK_LABEL).then(|| self.copied_file_moved_by(&entry.op)).flatten();
         let result = self.apply_step_with_files(entry, fs);
         // (also after a failure: the library follows the files that could not be moved back)
@@ -3056,7 +3076,10 @@ impl Session {
         if on_disk.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves(&entry.op).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         }
-        rename::retry_sidecars(fs, &mut entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
+        let mut landed = Vec::new();
+        let retried = rename::retry_sidecars(fs, &mut entry.retry_sidecars, &mut landed);
+        self.restore_packet_reads(&landed);
+        retried.map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         let op = &entry.op;
         let folder = entry.folder.as_ref();
         if let Some(f) = on_disk {
@@ -3080,6 +3103,7 @@ impl Session {
             .map(|(k, s)| (k.clone(), *s))
             .collect();
         rename::overlay_shares(&mut shares, &decided);
+        let reads = self.sidecar_reads_for_moves(fs, &moves);
         let completed = match rename::move_all_guarded(
             fs,
             &moves,
@@ -3090,11 +3114,12 @@ impl Session {
         ) {
             Ok(completed) => completed,
             Err(mut e) => {
+                self.keep_packet_reads(&reads, &mut e);
                 entry.retry_sidecars.append(&mut e.pending_sidecars);
                 if e.stuck.is_empty() {
                     undo_folder();
                 }
-                let (message, mut inverses) = self.follow_stuck(op, e, false);
+                let (message, mut inverses) = self.follow_stuck(op, e, false, reads);
                 // A later successful retry observes the corrected paths. Retain their old paths
                 // now, so the opposite history direction still restores the entire original step.
                 inverses.append(&mut entry.retry_inverse);
@@ -3102,9 +3127,22 @@ impl Session {
                 return Err(EngineError::Other(format!("can't move the files back: {message}")));
             }
         };
+        let records = self.moved_sidecar_records(reads, &rename::completed_destinations(&completed), Some(op));
+        let adjusted = (!records.is_empty()).then(|| {
+            let mut ops = match op.clone() {
+                Op::Batch { ops } => ops,
+                op => vec![op],
+            };
+            ops.extend(records);
+            Op::Batch { ops }
+        });
+        let op = adjusted.as_ref().unwrap_or(op);
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op, true);
+                if let Some(adjusted) = adjusted {
+                    entry.op = adjusted;
+                }
                 if !completed.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }
@@ -3128,9 +3166,10 @@ impl Session {
                 if let EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. }) = &e {
                     // the step changed the catalog in part: the journal has to say so
                     self.remember_committed_develop(remaining, true);
-                    self.pending_log.push(entry.op.clone());
+                    self.pending_log.push(op.clone());
                 }
-                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, completed, rename::file_sources(op), false);
+                let (moved_back, mut corrections) =
+                    self.move_back_after_rejection(fs, completed, rename::file_sources(op), &rename::sidecar_records(op), false);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
@@ -4367,6 +4406,16 @@ impl Session {
     pub fn people_in_view(&self) -> Vec<lightcraft_catalog::Person> {
         lightcraft_catalog::rules::set_now(Some((self.clock)()));
         self.catalog.people_in(&self.people_filter())
+    }
+
+    /// [`Session::people_in_view`] in the People view's order: the most photos first, or with `by_name` A to Z, ignoring
+    /// capitals; names that differ only in capitals keep a fixed order.
+    pub fn people_in_view_sorted(&self, by_name: bool) -> Vec<lightcraft_catalog::Person> {
+        let mut people = self.people_in_view();
+        if by_name {
+            people.sort_by_cached_key(|p| (p.name.to_lowercase(), p.name.clone()));
+        }
+        people
     }
 
     /// Whether the People view lists only the people of the source shown (an album, a folder, Picks…). All Photos,
