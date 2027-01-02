@@ -105,6 +105,7 @@ pub mod smart;
 pub mod sync;
 mod sync_same;
 pub mod text;
+pub mod threads;
 pub mod tracklog;
 pub mod trash;
 pub mod trash_job;
@@ -764,7 +765,7 @@ impl Interaction {
     }
 
     /// What the interaction's step goes back to: the settings it started from, or the edit committed over it since.
-    fn base(&self) -> &Arc<DevelopSettings> {
+    pub fn base(&self) -> &Arc<DevelopSettings> {
         self.superseded.as_ref().map_or(&self.original, |(settings, _)| settings)
     }
 

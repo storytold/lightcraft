@@ -2282,3 +2282,25 @@ fn review_mirrored_sidecar_crops_use_exif_4_5_and_7() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A raw added from its headers alone has its file's size on record, but no content hash. A copy of it doesn't keep that
+/// size at another file that can't be read.
+#[test]
+fn a_copy_without_a_hash_relinked_to_an_unreadable_file_forgets_the_size() {
+    let src = temp_dir("size-relinked-unreadable");
+    let mut s = Session::new().with_fs();
+    let id = import_jpeg(&mut s, &src, "arch", 1, None);
+    forget_hash(&mut s, id);
+    let other = src.join("other.jpg");
+    std::fs::write(&other, b"not a picture").unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let copy = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    let size = |s: &Session| s.catalog.photo(copy).unwrap().file_size;
+    let original = size(&s);
+    assert!(original > 0);
+    s.execute("photo.relink", &json!({"id": copy.0, "path": other.to_string_lossy()})).unwrap();
+    assert_eq!(size(&s), 0, "not known");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(size(&s), original);
+    let _ = std::fs::remove_dir_all(&src);
+}

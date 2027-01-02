@@ -13,6 +13,9 @@ pub struct ScanTask {
     pub move_files: bool,
     /// Open the review with this album chosen (an album's context menu ▸ Import…).
     pub album: Option<u64>,
+    /// Files on the camera that were not fetched because they are not a supported photo type: the review counts them
+    /// with what the scan left out.
+    unsupported: usize,
     /// Browsing a folder (Local): the photos are read in place instead of opening the review.
     pub(super) browse: bool,
     /// What is being scanned (the review's source).
@@ -184,29 +187,39 @@ pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String
     let progress = std::sync::Arc::new(ScanProgress::default());
     let (tx, rx) = std::sync::mpsc::channel();
     let p = progress.clone();
-    let job = move || {
+    let job = move |input| {
         let _ = tx.send(ScanEnd::Done(scan_with(input, &paths, &p)));
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(job);
-    #[cfg(target_arch = "wasm32")]
-    job();
+    crate::tasks::worker_with("lc-import-scan", input, job).map_err(|(e, input)| keep_probes(app, input, e))?;
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, move_files: false, album: None, browse: false, sources, guard, resolved: None });
+    app.scan =
+        Some(ScanTask { progress, rx, copy: false, move_files: false, album: None, unsupported: 0, browse: false, sources, guard, resolved: None });
     Ok(json!({"scanning": true}))
 }
 
 /// Review a camera's staged photos (`camera_import`): scanned like any files, then the review opens
-/// with Copy and Move checked (and `album` chosen), its source shown as the staging folder `source`.
-pub fn open_staged(app: &mut LightcraftApp, files: Vec<String>, source: String, album: Option<u64>) -> Result<Value, String> {
+/// with Copy and Move checked (and `album` chosen), its source shown as the staging folder `source`. `unsupported`: how
+/// many files stayed on the camera because they are not a supported photo type.
+pub fn open_staged(app: &mut LightcraftApp, files: Vec<String>, source: String, album: Option<u64>, unsupported: usize) -> Result<Value, String> {
     let r = open(app, files)?;
     if let Some(t) = &mut app.scan {
         t.copy = true;
         t.move_files = true;
         t.sources = vec![source];
         t.album = album;
+        t.unsupported = unsupported;
     }
     Ok(r)
+}
+
+/// A scan whose worker couldn't start: the probes of earlier scans its input took ([`ScanInput::new`]) go back to the
+/// session, as a scan whose worker ran hands them back ([`ScanEnd`]), so the next scan doesn't probe unchanged files
+/// again. Returns `why`, for the caller to report.
+fn keep_probes(app: &mut LightcraftApp, input: Option<ScanInput>, why: String) -> String {
+    if let Some(mut input) = input {
+        app.session.import_probes.extend(input.take_probes());
+    }
+    why
 }
 
 /// Show a folder's photos in the Local view (`library.browse` from the UI): the view switches at
@@ -238,13 +251,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         app.session.keep_active_in_view();
         return Ok(json!({"path": dir_s, "subfolders": subfolders, "scanning": true}));
     }
-    stop_scan(app);
-    app.import = None;
-    app.session.browse = Some(lightcraft_engine::Browse { path: dir_s.clone(), subfolders });
-    app.session.source = lightcraft_engine::LibrarySource::Folder;
-    // the photos the library already knows from this folder show at once: keep or pick the active one
-    app.session.keep_active_in_view();
-    let (mut input, _) = ScanInput::new(&mut app.session, std::slice::from_ref(&dir_s));
+    let (input, _) = ScanInput::new(&mut app.session, std::slice::from_ref(&dir_s));
     let progress = std::sync::Arc::new(ScanProgress::default());
     let (tx, rx) = std::sync::mpsc::channel();
     let p = progress.clone();
@@ -253,7 +260,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
     let given = path.to_owned();
     let sort = app.session.sort;
     let (resolved_tx, resolved) = std::sync::mpsc::channel();
-    let job = move || {
+    let job = move |mut input: ScanInput| {
         let root = match resolve_browse_root(&given) {
             Ok(root) => root,
             Err(e) => {
@@ -304,14 +311,14 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
             listed,
         }));
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(job);
-    // the job takes the probes back out of `input`, so it is an FnMut where it runs in place
-    #[cfg(target_arch = "wasm32")]
-    {
-        let mut job = job;
-        job();
-    }
+    // started before anything changes: a worker that can't start leaves the view as it was
+    crate::tasks::worker_with("lc-browse-scan", input, job).map_err(|(e, input)| keep_probes(app, input, e))?;
+    stop_scan(app);
+    app.import = None;
+    app.session.browse = Some(lightcraft_engine::Browse { path: dir_s.clone(), subfolders });
+    app.session.source = lightcraft_engine::LibrarySource::Folder;
+    // the photos the library already knows from this folder show at once: keep or pick the active one
+    app.session.keep_active_in_view();
     let guard = scan_guard(app, &progress, true);
     app.scan = Some(ScanTask {
         progress,
@@ -319,6 +326,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         copy: false,
         move_files: false,
         album: None,
+        unsupported: 0,
         browse: true,
         sources: Vec::new(),
         guard,
@@ -442,7 +450,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     d.scan_limited = out.truncated;
     d.unreadable = out.unreadable;
     d.inaccessible = out.inaccessible;
-    d.unsupported = out.unsupported;
+    d.unsupported = out.unsupported.saturating_add(task.unsupported);
     if d.candidates.is_empty() {
         let text = match super::scan_note(&d) {
             Some(note) => format!("{} · {note}", crate::i18n::tr("No photos found")),
@@ -513,7 +521,18 @@ pub(crate) fn scan_by_hand(app: &mut LightcraftApp, browse: bool) -> std::sync::
     let progress = std::sync::Arc::new(ScanProgress::default());
     let (tx, rx) = std::sync::mpsc::channel::<ScanEnd>();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, move_files: false, album: None, browse, sources: Vec::new(), guard, resolved: None });
+    app.scan = Some(ScanTask {
+        progress,
+        rx,
+        copy: false,
+        move_files: false,
+        album: None,
+        unsupported: 0,
+        browse,
+        sources: Vec::new(),
+        guard,
+        resolved: None,
+    });
     tx
 }
 

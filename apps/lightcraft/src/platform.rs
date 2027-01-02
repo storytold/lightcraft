@@ -175,6 +175,7 @@ pub(crate) fn linux_show_items(uris: &[String]) -> Result<(), String> {
     let uris = uris.to_vec();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
+        .name("lc-reveal-dbus".into())
         .spawn(move || {
             let _ = tx.send(show_items_on_bus(uris));
         })
@@ -238,9 +239,13 @@ fn wait_briefly(mut child: std::process::Child, grace: std::time::Duration) -> R
 
 /// Wait for `child` on its own thread, so it doesn't stay a zombie.
 fn reap_in_background(mut child: std::process::Child) {
-    std::thread::spawn(move || {
+    let reaper = std::thread::Builder::new().name("lc-reap-child".into()).spawn(move || {
         let _ = child.wait();
     });
+    if let Err(e) = reaper {
+        // the child is only not reaped until LightCraft exits
+        log::warn!("no thread to wait for a child process ({e})");
+    }
 }
 
 /// The folder a reveal falls back to opening when selection fails (issue #4652): the file's
@@ -411,16 +416,22 @@ impl FileDialog {
         self.with(|d| d.set_file_name(name))
     }
     pub(crate) fn set_directory(self, dir: impl AsRef<std::path::Path>) -> Self {
-        self.with(|d| d.set_directory(dir))
+        #[cfg(windows)]
+        let own = lightcraft_cameras::open_dialog::OpenDialog { folder: Some(dir.as_ref().to_path_buf()), ..self.own };
+        #[cfg(windows)]
+        let this = Self { own, ..self };
+        #[cfg(not(windows))]
+        let this = self;
+        this.with(|d| d.set_directory(dir))
     }
     // (cloned: `self`, and with it `_menu`, lives until the dialog has closed)
-    pub(crate) fn pick_file(self) -> Option<std::path::PathBuf> {
+    fn pick_file(self) -> Option<std::path::PathBuf> {
         self.dialog.clone().pick_file()
     }
-    pub(crate) fn pick_files(self) -> Option<Vec<std::path::PathBuf>> {
+    fn pick_files(self) -> Option<Vec<std::path::PathBuf>> {
         self.dialog.clone().pick_files()
     }
-    pub(crate) fn pick_folder(self) -> Option<std::path::PathBuf> {
+    fn pick_folder(self) -> Option<std::path::PathBuf> {
         self.dialog.clone().pick_folder()
     }
     /// Choose what `kind` says to open: nothing when cancelled, and why not when what was chosen can't be opened. On

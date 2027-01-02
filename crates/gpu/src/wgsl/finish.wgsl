@@ -441,7 +441,9 @@ fn mstage_look(keys: u32, l: f32, c: f32, h: f32) -> vec3<f32> {
             let r1 = t + ((m * 3u + cb.b) * 3u + o) * 72u;
             let a = aux[r0 + i0] * (1.0 - fh) + aux[r0 + i1] * fh;
             let b = aux[r1 + i0] * (1.0 - fh) + aux[r1 + i1] * fh;
-            v[o] = a * (1.0 - cb.f) + b * cb.f;
+            // Not `v[o] = …`: FXC (DX12) unrolls every loop around an indexed write to a vector, and the loop over the
+            // masks (`mask_mixers`) has no fixed count, so the kernel would not compile on Windows.
+            v = select(v, vec3<f32>(a * (1.0 - cb.f) + b * cb.f), vec3<u32>(o) == vec3<u32>(0u, 1u, 2u));
         }
         if (c < ck.x) {
             v.z *= max(c / ck.x, 0.0);

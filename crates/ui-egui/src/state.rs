@@ -649,6 +649,10 @@ pub struct UiState {
     /// Last explicitly chosen aspect, retained across photos and app launches; `None` (nothing
     /// chosen yet) crops locked to the photo's own shape, as Lightroom starts (#991).
     pub crop_default_aspect: Option<serde_json::Value>,
+    /// Photos reset since the last aspect choice, keyed by library generation and photo id.
+    /// A remembered ratio may only offer a full-frame crop on them.
+    #[serde(skip)]
+    pub crop_reset_photos: HashSet<(u64, lightcraft_catalog::PhotoId)>,
     /// The saved or built-in aspect ratio picked in the aspect menu, for each photo it was picked on: a saved ratio and
     /// another saved one or a built-in can be the same shape (or the photo's own), and the menu shows the one picked
     /// while that photo's crop is locked to its shape (review of #3762). Another photo's crop of the same shape is not
@@ -985,6 +989,12 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// The expiry and text of a picker refusal, and its owning layer (`crate::pick::toast_owner`). A menu in a
+    /// dialog shares the dialog's ownership, so closing the menu keeps the refusal above that dialog. The mark is
+    /// dropped when no overlay is open or the owner changes. Its expiry is one step past the error toasts'
+    /// (`crate::pick::tell`), so no ordinary toast set in the same instant shares it.
+    #[serde(skip)]
+    pub toast_over_dialogs: Option<(f64, String, Option<egui::Id>)>,
     /// The toast renderer received an explicit dismissal for the host to consume.
     #[serde(skip)]
     pub toast_dismissed: bool,
@@ -1056,6 +1066,27 @@ pub struct UiState {
 
 /// How many panel toggles [`UiState::toggle_return`] remembers (pressing I and K in turn would grow it without end).
 pub const TOGGLE_HISTORY: usize = 16;
+
+/// The masking and Lens Blur brushes' smallest and largest radius, as fractions of the photo's long
+/// edge (the engine's, which effect presets share).
+pub const BRUSH_SIZE: (f32, f32) =
+    (lightcraft_engine::cmd::mask_effects::BRUSH_SIZE.0 as f32, lightcraft_engine::cmd::mask_effects::BRUSH_SIZE.1 as f32);
+
+/// The brush radius the Size slider's `position` (1 to 100) stands for: [`BRUSH_SIZE`]'s smallest at
+/// 1 and largest at 100, growing by the same factor at every step, so small brushes get as many
+/// steps as large ones.
+pub fn brush_size_at(position: f64) -> f32 {
+    let (lo, hi) = (f64::from(BRUSH_SIZE.0), f64::from(BRUSH_SIZE.1));
+    let t = ((position - 1.0) / 99.0).clamp(0.0, 1.0);
+    (lo * (hi / lo).powf(t)) as f32
+}
+
+/// The Size slider position (1 to 100) of a brush radius: the inverse of [`brush_size_at`].
+pub fn brush_size_position(size: f32) -> f64 {
+    let (lo, hi) = (f64::from(BRUSH_SIZE.0), f64::from(BRUSH_SIZE.1));
+    let s = f64::from(size).clamp(lo, hi);
+    1.0 + 99.0 * (s / lo).ln() / (hi / lo).ln()
+}
 
 impl UiState {
     /// The caption a Square Grid cell shows, as View ▸ Grid Info names it: `none` when captions are off,
@@ -1298,6 +1329,7 @@ impl Default for UiState {
             mask_overlay_all: false,
             crop_overlay: CropOverlay::Thirds,
             crop_default_aspect: None,
+            crop_reset_photos: Default::default(),
             crop_aspect_picked: Default::default(),
             crop_aspect_picked_last: None,
             crop_overlay_orient: 0,
@@ -1419,6 +1451,7 @@ impl Default for UiState {
             compare_top_bottom: false,
             reference: None,
             toast: None,
+            toast_over_dialogs: None,
             toast_dismissed: false,
             legacy_sky_noticed: false,
             legacy_subject_noticed: false,
@@ -1644,14 +1677,21 @@ impl UiState {
             self.language = crate::i18n::default_language();
         }
     }
-    /// Carry over from `now`, the state a `ui.set` replaces, the saved or built-in ratio picked by name in the aspect
-    /// menu (runtime only): two ratios of one shape are told apart only by it. The one picked with the remembered
-    /// ratio goes with that ratio, so it stays only while the call leaves the remembered ratio as it is.
-    pub(crate) fn keep_picked_aspect(&mut self, now: &Self) {
+    /// Carry the runtime crop aspect state across `ui.set`. The last picked name goes with the remembered ratio.
+    /// A ratio sent as `[3, 2]` is the one stored as `[3.0, 2.0]`. Says whether the remembered ratio was left as it is.
+    pub(crate) fn keep_crop_aspect_state(&mut self, now: &Self) -> bool {
         self.crop_aspect_picked = now.crop_aspect_picked.clone();
-        if self.crop_default_aspect == now.crop_default_aspect {
+        let same_ratio = match (&self.crop_default_aspect, &now.crop_default_aspect) {
+            (Some(serde_json::Value::Array(a)), Some(serde_json::Value::Array(b))) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || x.as_f64().is_some_and(|x| y.as_f64() == Some(x)))
+            }
+            (a, b) => a == b,
+        };
+        if same_ratio {
+            self.crop_reset_photos.clone_from(&now.crop_reset_photos);
             self.crop_aspect_picked_last = now.crop_aspect_picked_last.clone();
         }
+        same_ratio
     }
 
     /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
@@ -1682,7 +1722,7 @@ impl UiState {
         self.import_thumb_size = crate::import::thumb_size(self.import_thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
-        self.brush_size = self.brush_size.clamp(0.002, 0.5);
+        self.brush_size = self.brush_size.clamp(BRUSH_SIZE.0, BRUSH_SIZE.1);
         // (a settings file from before Density has none: the default fills it in)
         self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
         // (a hand-edited settings file may name a group the Masking panel doesn't have, or one twice)
@@ -1754,6 +1794,16 @@ fn lenient_generation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::
 fn lenient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingCropReset {
+    pub(crate) library: u64,
+    pub(crate) interaction: u64,
+    pub(crate) photo: lightcraft_catalog::PhotoId,
+    /// The interaction's cancel comes back to a cropped photo: a cancel that finds it uncropped was restored from a
+    /// commit made after the Reset.
+    pub(crate) restores_crop: bool,
 }
 
 /// The engine interaction a UI gesture began, so the gesture cancels only that one. An automation client can

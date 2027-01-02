@@ -546,6 +546,8 @@ impl LightcraftApp {
             self.ui.second_compare = None;
             self.cancel_stale_second_photo(generation);
         }
+        self.ui.crop_reset_photos.retain(|&(library, _)| library == generation);
+        self.pending_crop_reset = self.live_crop_reset();
         self.shown_library = Some(generation);
         // an edit still recorded names photos of the library that was left (their ids are local to
         // it): it is dropped, never run against this one
@@ -877,6 +879,7 @@ impl LightcraftApp {
                 panels::notices::hide_background_pointer(&ctx);
             }
             crate::library_open::show(self, &ctx);
+            pick::say_refused(self, &ctx, "");
             panels::toast(self, &ctx);
             drop_overlay::show(self, &ctx);
             if notice_blocks {
@@ -925,6 +928,7 @@ impl LightcraftApp {
             panels::keyword_list::drag_feedback(self, &ctx);
         }
         crate::library_open::show(self, &ctx);
+        pick::say_refused(self, &ctx, "");
         panels::toast(self, &ctx);
         drop_overlay::show(self, &ctx);
         // AppKit moves the window on a drag anywhere in the title-bar band unless the window isn't

@@ -18,6 +18,9 @@ fn dock(h: &mut Headless, p: serde_json::Value) {
         h.step();
     }
 }
+fn is_open(h: &Headless, panel: Panel) -> bool {
+    h.app.ui.docking.as_ref().unwrap().layout().contains(&panel)
+}
 fn rect(h: &Headless, id: &str) -> egui::Rect {
     h.app.widgets.iter().find(|(key, _)| key == id).unwrap().1
 }
@@ -178,6 +181,35 @@ fn window_menu_reopens_closed_panels_in_their_dock_columns() {
     h.app.run("view.leftPanel", json!({})).unwrap();
     h.step();
     assert_eq!(crate::docking::columns(h.app.ui.docking.as_ref().unwrap(), Side::Start), [(width, vec![vec![Panel::Library]])]);
+}
+
+#[test]
+fn a_panel_closed_with_its_group_reopens_alone_in_a_locked_workspace() {
+    for (command, opened, other) in [("view.leftPanel", Panel::Library, Panel::Presets), ("panel.presets", Panel::Presets, Panel::Library)] {
+        let case = format!("{command} after closing {opened:?} with {other:?}");
+        let mut h = app();
+        dock(&mut h, json!({"operation": "open", "panel": opened}));
+        dock(&mut h, json!({"operation": "open", "panel": other}));
+        dock(&mut h, json!({"operation": "move", "panel": other, "target": opened, "zone": "center"}));
+        dock(&mut h, json!({"action": {"CloseGroup": {"panel": opened}}}));
+        assert!(!is_open(&h, opened) && !is_open(&h, other), "{case}: the group is closed");
+        h.app.ui.docking.as_mut().unwrap().locked = true;
+        h.app.run(command, json!({})).unwrap();
+        h.step();
+        h.step();
+        assert!(is_open(&h, opened), "{case}: the requested panel opens");
+        assert!(!is_open(&h, other), "{case}: the other one stays closed");
+        assert!(h.app.ui.docking.as_ref().unwrap().locked, "{case}: still locked");
+    }
+}
+
+#[test]
+fn a_locked_workspace_keeps_an_open_panel_that_is_switched_off() {
+    let mut h = app();
+    h.app.ui.docking.as_mut().unwrap().locked = true;
+    h.app.ui.left_panel = false;
+    h.step();
+    assert!(is_open(&h, Panel::Library) && h.app.ui.left_panel);
 }
 
 #[test]

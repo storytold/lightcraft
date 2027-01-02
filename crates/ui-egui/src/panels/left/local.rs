@@ -647,7 +647,10 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
                 .tip(crate::i18n::tr("Put the locations you removed from Local back (no files change)")),
         );
     }
-    let selected = meta.iter().find(|(_, m)| current.is_some_and(|c| same_folder(c, &m.path))).map(|(key, _)| key.clone());
+    // the browsed folder can have two rows (kept in Local and inside Downloads' open tree): the first listed is the
+    // one selected, in every frame (`meta` has no order, and its pick flickered between them)
+    let selected =
+        rows.iter().find(|row| meta.get(&row.key).is_some_and(|m| current.is_some_and(|c| same_folder(c, &m.path)))).map(|row| row.key.clone());
     let spec = SideSpec::new("local", crate::i18n::tr("Local"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
     if let Some(key) = out.focused_key.as_deref() {
@@ -695,6 +698,7 @@ fn apply_row_events(
             }
             SideEvent::Activate(key) if key == BROWSE => {
                 let picked = app.services.pick_folder.as_mut().and_then(|f| f());
+                crate::pick::say_refused(app, ui.ctx(), "library.browse");
                 if let Some(path) = picked {
                     match app.run("library.browse", json!({"path": path})) {
                         // the picked folder stays in Local (and comes back if it was hidden)
@@ -1453,6 +1457,50 @@ mod tests {
                 assert_eq!(rows, 500, "offscreen rows remain available for scrolling");
                 assert!((1..=10).contains(&toggles), "only visible rows build interactive widgets: {toggles}");
             }
+        }
+    }
+
+    /// A folder kept in Local that another place's open tree also lists has two rows: the selection
+    /// stays on one of them, where it used to be picked anew each frame and flicker between the two.
+    #[test]
+    fn a_browsed_folder_listed_twice_keeps_its_selection_on_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("Inner");
+        std::fs::create_dir(&inner).unwrap();
+        let (outer, inner) = (dir.path().to_string_lossy().into_owned(), inner.to_string_lossy().into_owned());
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let mut view = crate::headless::HeadlessView::new();
+        view.ctx.enable_accesskit();
+        super::super::rows::set_tree_open_at(&view.ctx, super::open_key(&outer, &outer), true, false);
+        let now = super::LocalNow {
+            places: super::local_places(vec![("Outer".into(), outer)], std::slice::from_ref(&inner), Some(&inner), None, &[]),
+            current: Some(inner.clone()),
+            visit: 0,
+            hidden: Vec::new(),
+        };
+        let mut time = 0.0;
+        let mut frame = || {
+            time += 1.0 / 60.0;
+            let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 400.0), 1.0, time, vec![]);
+            view.run(raw, |ui| super::local_rows(&mut app, ui, &now));
+            let id = format!("source:local:{inner}");
+            let rows = crate::widgets::take_registry(&view.ctx).iter().filter(|(w, _)| *w == id).count();
+            let tree = view.accesskit.as_ref().expect("accessibility tree");
+            // (a row can have more than one node: told apart by where the row is drawn)
+            let selected: std::collections::BTreeSet<i64> =
+                tree.nodes.iter().filter(|(_, n)| n.is_selected() == Some(true)).filter_map(|(_, n)| n.bounds()).map(|b| b.y0 as i64).collect();
+            (rows, selected)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while frame().0 < 2 {
+            assert!(std::time::Instant::now() < deadline, "the outer folder's listing should arrive");
+            std::thread::yield_now();
+        }
+        let (_, first) = frame();
+        assert_eq!(first.len(), 1, "one row is selected: {first:?}");
+        // (enough frames that a random pick can't repeat by luck)
+        for _ in 0..32 {
+            assert_eq!(frame().1, first, "the selection moved to the folder's other row");
         }
     }
 

@@ -1,6 +1,6 @@
 use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
-use super::state::{GestureFrame, InjectedDrop, InjectedPress, Zoom};
+use super::state::{GestureFrame, InjectedDrop, InjectedPress, PendingCropReset, Zoom};
 use super::{
     AiModel, Caches, CommandError, ControlRequest, ControlResponse, ERROR_TOAST_SECONDS, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp,
     MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
@@ -10,6 +10,7 @@ use super::{
     widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
+use lightcraft_catalog::PhotoId;
 
 mod completion;
 mod control;
@@ -335,6 +336,7 @@ impl LightcraftApp {
             review_pending: None,
             review_pending_listed: None,
             shown_library: None,
+            pending_crop_reset: None,
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
@@ -724,6 +726,25 @@ impl LightcraftApp {
             None
         };
         let redo_relink = id == "edit.redo" && self.session.redo_is_relink();
+        let reset_photo = if id == "crop.reset" { self.session.active() } else { None };
+        let pending_reset = self.live_crop_reset();
+        let reset_preview = self.session.interaction.as_ref().filter(|i| Some(i.photo) == reset_photo).map(|i| {
+            // Cancelling comes back to the edit a command committed in the interaction, else to the settings it began with.
+            let restore = i.base();
+            PendingCropReset {
+                library: self.session.library_generation(),
+                interaction: i.serial,
+                photo: i.photo,
+                // a Reset already made in this interaction keeps counting when a commit (Rotate) has since made it the restore point
+                restores_crop: restore.crop != lightcraft_develop::Crop::default()
+                    || pending_reset.is_some_and(|reset| reset.photo == i.photo && reset.restores_crop),
+            }
+        });
+        // Auto Sync uses the selection at commit, which can also happen inside another command such as library.select.
+        let reset_peers = reset_photo
+            .filter(|_| reset_preview.is_none())
+            .or_else(|| pending_reset.filter(|_| id != "develop.cancelInteraction").map(|reset| reset.photo))
+            .map_or_else(Vec::new, |photo| self.crop_reset_peers(photo));
         // (the files of a Move Files to Trash step are put back, or moved again, off this thread)
         let (r, files) = if matches!(id, "edit.undo" | "edit.redo") {
             self.session.execute_trash_history_apart(id, &params)
@@ -732,8 +753,25 @@ impl LightcraftApp {
         };
         let mut r = r.map_err(CommandError::from);
         let not_saved = r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved);
-        if r.is_ok() || not_saved {
-            let library = self.session.library_generation();
+        let applied = r.is_ok() || not_saved;
+        let library = self.session.library_generation();
+        if self.live_crop_reset().is_none() {
+            self.pending_crop_reset = None;
+            // The interaction is gone: the command committed it, even if it then failed (`library.select` commits
+            // before it refuses a mode), so the reset stands. A cancel keeps it only when it comes back to a state that
+            // a commit made after the reset (Rotate), which still has the full frame of a photo that was cropped.
+            if let Some(reset) = pending_reset.filter(|reset| reset.library == library && (id != "develop.cancelInteraction" || reset.restores_crop))
+                && self.has_default_crop(reset.photo)
+            {
+                self.record_crop_reset(reset.photo, &reset_peers);
+            }
+        }
+        if applied {
+            if let Some(preview) = reset_preview {
+                self.pending_crop_reset = Some(preview);
+            } else if let Some(photo) = reset_photo {
+                self.record_crop_reset(photo, &reset_peers);
+            }
             if redo_relink {
                 self.recipes.forget_library(library);
             }
@@ -815,9 +853,12 @@ impl LightcraftApp {
                 }
                 return;
             }
-            let r = result
-                .map_err(CommandError::from)
-                .and_then(|checked| checked.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from));
+            let finish = |verified: lightcraft_engine::CheckedDngRedo| {
+                // the interaction the call named may have ended while the DNG was read (issue #7634)
+                app.session.check_interaction_param("edit.redo", &params)?;
+                verified.finish(&mut app.session)
+            };
+            let r = result.map_err(CommandError::from).and_then(|checked| checked.and_then(finish).map_err(CommandError::from));
             app.after_command("edit.redo", &params, &r);
             match r {
                 Ok(v) => {
@@ -886,6 +927,8 @@ impl LightcraftApp {
         let applied = r.as_ref().map_or_else(|e| e.kind == ErrorKind::NotSaved, |_| true);
         crate::panels::masking::color_range_target_after(self, id, params, applied);
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
+            self.ui.crop_reset_photos.clear();
+            self.pending_crop_reset = None;
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
             } else {
@@ -1021,6 +1064,66 @@ impl LightcraftApp {
         }
     }
 
+    fn crop_aspect_pair(parts: &[Value]) -> Option<(u32, u32)> {
+        let number = |i: usize| {
+            let v = parts.get(i)?.as_f64()? * 100.0;
+            (v.is_finite() && v >= 1.0 && v <= f64::from(u32::MAX)).then_some(v.round() as u32)
+        };
+        Some((number(0)?, number(1)?))
+    }
+
+    fn live_crop_reset(&self) -> Option<PendingCropReset> {
+        self.pending_crop_reset
+            .filter(|reset| reset.library == self.session.library_generation() && self.session.interaction_serial() == Some(reset.interaction))
+    }
+
+    fn has_default_crop(&self, photo: PhotoId) -> bool {
+        self.session.develop_of(photo).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
+    }
+
+    fn crop_reset_peers(&self, photo: PhotoId) -> Vec<PhotoId> {
+        if !self.session.auto_sync || self.session.active() != Some(photo) {
+            return Vec::new();
+        }
+        // Peers that were already uncropped keep the remembered ratio.
+        self.session
+            .selection
+            .ids
+            .iter()
+            .copied()
+            .filter(|&peer| peer != photo && self.session.develop_of(peer).is_some_and(|d| d.crop != lightcraft_develop::Crop::default()))
+            .collect()
+    }
+
+    fn record_crop_reset(&mut self, photo: PhotoId, peers: &[PhotoId]) {
+        let session = &self.session;
+        let library = session.library_generation();
+        let reset_peers = peers
+            .iter()
+            .copied()
+            .filter_map(|peer| session.develop_of(peer).is_some_and(|d| d.crop == lightcraft_develop::Crop::default()).then_some((library, peer)));
+        self.ui.crop_reset_photos.insert((library, photo));
+        self.ui.crop_reset_photos.extend(reset_peers);
+    }
+
+    /// The aspect to offer before the next crop edit. `None` defaults to Original.
+    pub(crate) fn crop_tool_default_aspect(&self, photo: PhotoId) -> Option<&Value> {
+        let aspect = self.ui.crop_default_aspect.as_ref()?;
+        if let Value::Array(parts) = aspect
+            && (self.ui.crop_reset_photos.contains(&(self.session.library_generation(), photo))
+                || self.live_crop_reset().is_some_and(|reset| reset.photo == photo))
+        {
+            let (aw, ah) = Self::crop_aspect_pair(parts)?;
+            let p = self.session.catalog.photo(photo)?;
+            let (w, h) = (p.width.max(1), p.height.max(1));
+            // The remembered ratio follows the photo's orientation. Keep it if it fits the full frame.
+            if u64::from(aw.min(ah)) * u64::from(w.max(h)) != u64::from(aw.max(ah)) * u64::from(w.min(h)) {
+                return None;
+            }
+        }
+        Some(aspect)
+    }
+
     /// The remembered ratio belongs to the tool until the user starts editing the crop.
     pub(crate) fn crop_tool_aspect(&self) -> Option<(u32, u32)> {
         let photo = self.session.active()?;
@@ -1028,7 +1131,7 @@ impl LightcraftApp {
         if d.crop != lightcraft_develop::Crop::default() {
             return d.crop.aspect;
         }
-        if let Value::Array(a) = self.remembered_lock()? {
+        if let Value::Array(a) = self.remembered_lock(photo)? {
             let number = |i: usize| Some((a.get(i)?.as_f64()? * 100.0).round() as u32);
             return Some((number(0)?, number(1)?));
         }
@@ -1037,12 +1140,12 @@ impl LightcraftApp {
         Some(if d.orientation.swaps_axes() { (h, w) } else { (w, h) })
     }
 
-    /// The remembered ratio as a command takes it: `"original"`, or a pair of numbers it accepts. `None` with the ratio
-    /// left free, and for a value the command refuses (a hand-edited settings file).
-    fn remembered_lock(&self) -> Option<Value> {
+    /// The ratio remembered for `photo` as a command takes it: `"original"`, or a pair of numbers it accepts. `None` with
+    /// the ratio left free, and for a value the command refuses (a hand-edited settings file).
+    fn remembered_lock(&self, photo: PhotoId) -> Option<Value> {
         // nothing chosen yet: locked to the photo's own shape, as Lightroom starts (#991); one
         // Lock toggle (remembered as "free") unlocks it for good
-        let remembered = self.ui.crop_default_aspect.clone().unwrap_or_else(|| Value::String("original".into()));
+        let remembered = self.crop_tool_default_aspect(photo).cloned().unwrap_or_else(|| Value::String("original".into()));
         let valid = match &remembered {
             Value::Array(a) => match a.iter().map(Value::as_f64).collect::<Option<Vec<_>>>().as_deref() {
                 Some(&[w, h]) => lightcraft_engine::cmd::crop_aspects::valid_ratio(w, h),
@@ -1056,10 +1159,11 @@ impl LightcraftApp {
     /// The remembered ratio an untouched crop gets, as a command takes it: a lock pair ([`Self::crop_tool_aspect`])
     /// doesn't tell `"original"` from numbers that are the photo's own size. `None` on a crop already touched.
     pub(crate) fn remembered_crop_lock(&self) -> Option<Value> {
-        if self.session.develop_of(self.session.active()?)?.crop != lightcraft_develop::Crop::default() {
+        let photo = self.session.active()?;
+        if self.session.develop_of(photo)?.crop != lightcraft_develop::Crop::default() {
             return None;
         }
-        self.remembered_lock()
+        self.remembered_lock(photo)
     }
 
     /// The box the crop tool shows on an untouched photo with a remembered ratio (issue #3029): fitted
@@ -1067,10 +1171,10 @@ impl LightcraftApp {
     pub(crate) fn crop_tool_preview(&self) -> Option<lightcraft_geom::CropGeometry> {
         let photo = self.session.active()?;
         let d = self.session.develop_of(photo)?;
-        if d.crop != lightcraft_develop::Crop::default() || !matches!(self.ui.crop_default_aspect, Some(Value::Array(_))) {
+        if d.crop != lightcraft_develop::Crop::default() {
             return None;
         }
-        let (aw, ah) = self.crop_tool_aspect()?;
+        let (aw, ah) = Self::crop_aspect_pair(self.crop_tool_default_aspect(photo)?.as_array()?)?;
         let p = self.session.catalog.photo(photo)?;
         let (w, h) = (f64::from(p.width.max(1)), f64::from(p.height.max(1)));
         let (w, h) = if d.orientation.swaps_axes() { (h, w) } else { (w, h) };
@@ -1116,15 +1220,20 @@ impl LightcraftApp {
 
     /// Called only after a crop gesture begins, inside its undo transaction.
     pub(crate) fn begin_crop(&mut self) -> Result<(), String> {
-        // nothing chosen yet: the photo's own shape, as `crop_tool_aspect` shows it
-        let aspect = self.ui.crop_default_aspect.clone().unwrap_or_else(|| serde_json::json!("original"));
         if self.session.interaction.is_some()
-            && self.session.active().and_then(|id| self.session.develop_of(id)).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
-            && aspect != serde_json::json!("free")
+            && let Some(photo) = self.session.active()
+            && self.session.develop_of(photo).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
         {
+            let aspect = self.crop_tool_default_aspect(photo).cloned().unwrap_or_else(|| serde_json::json!("original"));
+            if aspect == "free" {
+                return Ok(());
+            }
             // the remembered ratio, turned like the new photo's crop (as a named ratio is)
             match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
-                Ok(_) => self.picked_aspect_follows_to_active(),
+                Ok(_) if aspect.is_array() => self.picked_aspect_follows_to_active(),
+                Ok(_) => {
+                    self.ui.crop_aspect_picked.remove(&photo);
+                }
                 Err(e) => {
                     // A remembered value the command refuses (a hand-edited settings file) would refuse
                     // every crop drag on an untouched photo: forget it and let this drag go ahead.
@@ -1584,6 +1693,8 @@ impl LightcraftApp {
     pub fn toast_error_now(&mut self, text: impl Into<String>) {
         let until = self.tick_now() + ERROR_TOAST_SECONDS;
         self.ui.toast = Some((text.into(), until, None));
+        // (one of the same frame ends at the same time)
+        self.ui.toast_over_dialogs = None;
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is

@@ -603,3 +603,247 @@ fn a_turned_or_relocked_original_lock_stays_original_on_the_next_photo() {
         assert_eq!(lock, Some(lightcraft_develop::Crop::original_aspect(w, hh)), "{commands:?}: the photo's own Original lock");
     }
 }
+
+#[test]
+fn crop_reset_keeps_the_full_frame_when_the_tool_remembers_a_tighter_ratio() {
+    let mut h = crop_panel();
+    let first = h.app.session.active().expect("a photo");
+    let crop = |h: &Headless| h.app.session.develop_of(first).expect("develop settings").crop;
+    let photo = h.app.session.catalog.photo(first).expect("photo");
+    let original = (photo.width * 100, photo.height * 100);
+    let original = if photo.develop.orientation.swaps_axes() { (original.1, original.0) } else { original };
+    let preset = if photo.width == photo.height { "16x9" } else { "1x1" };
+    let second = h
+        .app
+        .session
+        .catalog
+        .photos()
+        .find(|p| p.id != first && p.develop.crop == lightcraft_develop::Crop::default())
+        .expect("an untouched second photo")
+        .id;
+    exec(&mut h, "crop.aspect", json!({"aspect": preset}));
+    let remembered = h.app.crop_tool_aspect();
+    assert_ne!(crop(&h).geometry, lightcraft_geom::CropGeometry::default(), "the preset trims the frame");
+
+    click(&mut h, "button:cropReset");
+    assert_eq!(crop(&h), lightcraft_develop::Crop::default());
+    assert_eq!(h.app.crop_tool_aspect(), Some(original));
+    assert!(h.app.crop_tool_preview().is_none(), "the crop box shows the reset frame");
+    assert_eq!(h.app.remembered_crop_lock(), Some(json!("original")), "a crop suggestion after the reset keeps the photo's shape too");
+
+    let r = h.request("ui.set", json!({"showFilenames": !h.app.ui.show_filenames}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "library.select", json!({"ids": [second.0]}));
+    assert_eq!(h.app.crop_tool_aspect(), remembered, "the remembered ratio still applies to the next photo");
+    assert!(h.app.crop_tool_preview().is_some());
+    exec(&mut h, "library.select", json!({"ids": [first.0]}));
+    exec(&mut h, "tool.done", json!({}));
+    assert_eq!(crop(&h), lightcraft_develop::Crop::default(), "committing the reset box keeps the full frame");
+
+    exec(&mut h, "panel.crop", json!({}));
+    exec(&mut h, "develop.beginInteraction", json!({"label": "Crop"}));
+    h.app.begin_crop().expect("start a crop gesture");
+    assert_eq!(crop(&h).aspect, Some(original), "the first drag after reset keeps the photo's proportions");
+    exec(&mut h, "crop.drag", json!({"handle": "bottomRight", "from": [1.0, 1.0], "to": [0.8, 0.8]}));
+    exec(&mut h, "develop.endInteraction", json!({}));
+    assert!(crop(&h).geometry.rect.width() < 1.0, "the drag still crops the photo");
+
+    exec(&mut h, "crop.reset", json!({}));
+    let ratio = json!([3, 1]);
+    let r = h.request("ui.set", json!({"cropDefaultAspect": ratio}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.crop_tool_default_aspect(first), Some(&ratio));
+    assert!(h.app.crop_tool_preview().is_some(), "changing the remembered ratio applies it to the reset photo");
+}
+
+#[test]
+fn a_synced_crop_reset_preserves_the_full_frame_until_the_next_aspect_choice() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    let ids = app.session.visible_cloned();
+    let (first, peer, untouched) = (ids[0], ids[1], ids[2]);
+    let crop = |app: &LightcraftApp, photo| app.session.develop_of(photo).unwrap().crop;
+    app.run("develop.autoSync", json!({"on": true})).unwrap();
+    app.run("library.select", json!({"ids": [first, peer]})).unwrap();
+    app.run("crop.aspect", json!({"aspect": "1x1"})).unwrap();
+    assert_ne!(crop(&app, peer), lightcraft_develop::Crop::default(), "Auto Sync cropped the peer");
+    assert_eq!(crop(&app, untouched), lightcraft_develop::Crop::default());
+
+    app.run("library.select", json!({"ids": [first, peer, untouched]})).unwrap();
+    app.run("crop.reset", json!({})).unwrap();
+    app.run("library.select", json!({"ids": [peer]})).unwrap();
+    assert_eq!(crop(&app, peer), lightcraft_develop::Crop::default());
+    assert!(app.crop_tool_preview().is_none(), "the synced reset keeps the peer's full frame");
+
+    app.run("library.select", json!({"ids": [untouched]})).unwrap();
+    assert!(app.crop_tool_preview().is_some(), "the already uncropped photo still offers the remembered ratio");
+    app.run("crop.aspect", json!({"aspect": "16x9"})).unwrap();
+    let chosen = app.ui.crop_default_aspect.clone();
+    app.run("library.select", json!({"ids": [peer]})).unwrap();
+    assert_eq!(app.crop_tool_default_aspect(peer), chosen.as_ref(), "the new ratio applies to the previously reset peer");
+    assert!(app.crop_tool_preview().is_some());
+}
+
+#[test]
+fn an_interactive_crop_reset_marks_the_peers_synced_at_commit() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    let ids = app.session.visible_cloned();
+    let (first, peer, untouched) = (ids[0], ids[1], ids[2]);
+    let crop = |app: &LightcraftApp, photo| app.session.develop_of(photo).unwrap().crop;
+    app.run("library.select", json!({"ids": [first, peer]})).unwrap();
+    app.run("develop.autoSync", json!({"on": true})).unwrap();
+    app.run("crop.aspect", json!({"aspect": "1x1"})).unwrap();
+    app.run("develop.autoSync", json!({"on": false})).unwrap();
+    app.run("library.select", json!({"ids": [first, peer, untouched]})).unwrap();
+
+    app.run("develop.beginInteraction", json!({"label": "Crop"})).unwrap();
+    app.run("crop.reset", json!({})).unwrap();
+    assert_eq!(crop(&app, first), lightcraft_develop::Crop::default());
+    assert!(app.crop_tool_preview().is_none(), "the active photo shows the full frame before commit");
+    assert_ne!(crop(&app, peer), lightcraft_develop::Crop::default(), "the peer is still cropped before commit");
+
+    app.run("develop.autoSync", json!({"on": true})).unwrap();
+    app.run("develop.endInteraction", json!({})).unwrap();
+    assert!(app.crop_tool_preview().is_none(), "the active photo keeps its full frame after commit");
+    app.run("library.select", json!({"ids": [peer]})).unwrap();
+    assert_eq!(crop(&app, peer), lightcraft_develop::Crop::default());
+    assert!(app.crop_tool_preview().is_none(), "the synced peer keeps its full frame after commit");
+    app.run("library.select", json!({"ids": [untouched]})).unwrap();
+    assert!(app.crop_tool_preview().is_some(), "the already uncropped photo still offers the remembered ratio");
+}
+
+#[test]
+fn cancelling_an_interactive_crop_reset_restores_the_remembered_ratio_preview() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    let ids = app.session.visible_cloned();
+    let (first, peer) = (ids[0], ids[1]);
+    app.run("library.select", json!({"ids": [peer]})).unwrap();
+    app.run("crop.aspect", json!({"aspect": "1x1"})).unwrap();
+    let peer_crop = app.session.develop_of(peer).unwrap().crop;
+    app.run("library.select", json!({"ids": [first, peer]})).unwrap();
+    app.run("develop.autoSync", json!({"on": true})).unwrap();
+    let preview = app.crop_tool_preview().expect("remembered ratio on the uncropped photo");
+
+    app.run("develop.beginInteraction", json!({"label": "Crop"})).unwrap();
+    app.begin_crop().unwrap();
+    app.run("crop.reset", json!({})).unwrap();
+    assert!(app.crop_tool_preview().is_none());
+    app.run("develop.cancelInteraction", json!({})).unwrap();
+
+    assert_eq!(app.crop_tool_preview(), Some(preview), "cancelling the reset brings back the remembered ratio");
+    assert_eq!(app.session.develop_of(peer).unwrap().crop, peer_crop, "the peer was never reset");
+}
+
+#[test]
+fn crop_reset_marks_follow_the_library_even_before_the_next_draw() {
+    use lightcraft_catalog::MemStore;
+    use lightcraft_engine::library::LibraryStores;
+
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    let ctx = egui::Context::default();
+    app.library_changed(&ctx);
+    let photo = app.session.active().unwrap();
+    app.run("crop.aspect", json!({"aspect": "1x1"})).unwrap();
+    app.run("crop.reset", json!({})).unwrap();
+    assert!(app.crop_tool_preview().is_none());
+
+    let stores = LibraryStores { dir: "second library".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    app.session.open_library_in(stores, true).unwrap();
+    app.run("library.select", json!({"ids": [photo]})).unwrap();
+    assert!(app.crop_tool_preview().is_some(), "the mark from the previous library cannot match a reused photo id");
+
+    app.apply_crop_preview();
+    assert_ne!(app.session.develop_of(photo).unwrap().crop, lightcraft_develop::Crop::default());
+    app.run("crop.reset", json!({})).unwrap();
+    assert_eq!(app.session.develop_of(photo).unwrap().crop, lightcraft_develop::Crop::default());
+    app.library_changed(&ctx);
+    assert!(app.crop_tool_preview().is_none(), "the delayed library change keeps the new library's reset mark");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_crop_reset_applied_in_memory_keeps_the_full_frame_when_saving_fails() {
+    use lightcraft_catalog::fault;
+
+    for interactive in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let mut session = lightcraft_engine::Session::new();
+        session.open_library(&path, true).unwrap();
+        let mut app = LightcraftApp::new(session, Services::default());
+        let ids = app.session.visible_cloned();
+        let (first, peer) = (ids[0], ids[1]);
+        app.run("library.select", json!({"ids": [first, peer]})).unwrap();
+        app.run("develop.autoSync", json!({"on": true})).unwrap();
+
+        fault::write_on_caller(&path, true);
+        app.run("crop.aspect", json!({"aspect": "1x1"})).unwrap();
+        let command = if interactive {
+            app.run("develop.beginInteraction", json!({"label": "Crop"})).unwrap();
+            app.run("crop.reset", json!({})).unwrap();
+            "develop.endInteraction"
+        } else {
+            "crop.reset"
+        };
+        fault::install(&path, std::sync::Arc::new(|_| Err(std::io::Error::other("disk full"))));
+        let reset = app.run_typed(command, json!({}));
+        fault::remove(&path);
+        fault::write_on_caller(&path, false);
+
+        assert_eq!(reset.unwrap_err().kind, lightcraft_engine::ErrorKind::NotSaved);
+        for photo in [first, peer] {
+            app.run("library.select", json!({"ids": [photo]})).unwrap();
+            assert_eq!(app.session.develop_of(photo).unwrap().crop, lightcraft_develop::Crop::default());
+            assert!(app.crop_tool_preview().is_none(), "the reset in memory keeps the full frame");
+        }
+    }
+}
+
+#[test]
+fn a_committed_interactive_crop_reset_survives_the_command_that_committed_it_failing() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    let first = app.session.visible_cloned()[0];
+    app.run("library.select", json!({"ids": [first]})).unwrap();
+    app.run("crop.aspect", json!({"aspect": "1x1"})).unwrap();
+    assert_ne!(app.session.develop_of(first).unwrap().crop, lightcraft_develop::Crop::default());
+
+    app.run("develop.beginInteraction", json!({"label": "Crop"})).unwrap();
+    app.run("crop.reset", json!({})).unwrap();
+    // `library.select` commits the open interaction before it refuses the mode
+    assert!(app.run_typed("library.select", json!({"ids": [first], "mode": "invalid"})).is_err());
+    assert!(app.session.interaction.is_none(), "the interaction was committed");
+    assert_eq!(app.session.develop_of(first).unwrap().crop, lightcraft_develop::Crop::default());
+    assert!(app.crop_tool_preview().is_none(), "the committed reset keeps the full frame");
+}
+
+#[test]
+fn a_remembered_ratio_sent_in_another_number_form_keeps_the_reset_photos_full_frame() {
+    let mut h = crop_panel();
+    let first = h.app.session.active().expect("a photo");
+    let photo = h.app.session.catalog.photo(first).expect("photo");
+    let preset = if photo.width == photo.height { "16x9" } else { "1x1" };
+    exec(&mut h, "crop.aspect", json!({"aspect": preset}));
+    click(&mut h, "button:cropReset");
+    assert!(h.app.crop_tool_preview().is_none());
+
+    let stored = h.app.ui.crop_default_aspect.clone().expect("a remembered ratio");
+    let ints: Vec<serde_json::Value> = stored.as_array().expect("a ratio").iter().map(|v| json!(v.as_f64().expect("a number") as u64)).collect();
+    assert_ne!(stored, json!(ints), "the stored ratio is written with floats");
+    let r = h.request("ui.set", json!({"cropDefaultAspect": ints}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.crop_tool_preview().is_none(), "the same ratio in integers keeps the reset photo's full frame");
+}
+
+#[test]
+fn cancelling_after_a_commit_made_in_a_crop_reset_interaction_keeps_the_full_frame() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    let first = app.session.visible_cloned()[0];
+    app.run("library.select", json!({"ids": [first]})).unwrap();
+    app.run("crop.aspect", json!({"aspect": "1x1"})).unwrap();
+
+    app.run("develop.beginInteraction", json!({"label": "Crop"})).unwrap();
+    app.run("crop.reset", json!({})).unwrap();
+    app.run("photo.rotateRight", json!({})).unwrap();
+    app.run("develop.cancelInteraction", json!({})).unwrap();
+    assert_eq!(app.session.develop_of(first).unwrap().crop, lightcraft_develop::Crop::default(), "cancel comes back to the committed rotation");
+    assert!(app.crop_tool_preview().is_none(), "the reset the rotation committed keeps the full frame");
+}
