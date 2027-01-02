@@ -952,11 +952,13 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
-    /// The expiry and text of the toast that is shown over an open dialog, as it answers a press in that dialog; any
-    /// other toast shows below dialogs, also one with the same expiry, and this one when it is drawn with no dialog
-    /// open (the mark is dropped then).
+    /// The expiry and text of the toast that is shown over an open dialog, as it answers a press in that dialog, and the
+    /// layer that was on top of it when it did (`None`: none that takes keys); any other toast shows below dialogs. The
+    /// mark is dropped when that toast is drawn with no dialog open, or with another layer on top (the dialog was
+    /// replaced by another). Its expiry is one step past the error toasts' (`crate::pick::tell`), so no ordinary toast
+    /// set in the same instant shares it.
     #[serde(skip)]
-    pub toast_over_dialogs: Option<(f64, String)>,
+    pub toast_over_dialogs: Option<(f64, String, Option<egui::Id>)>,
     /// The toast renderer received an explicit dismissal for the host to consume.
     #[serde(skip)]
     pub toast_dismissed: bool,

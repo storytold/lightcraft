@@ -97,11 +97,43 @@ fn a_refusal_shown_with_no_dialog_open_stays_below_a_dialog_opened_after() {
     let painted = h.painted_text();
     assert!(painted.iter().any(|t| t.starts_with("What you chose")), "still shown: {painted:?}");
     assert!(!painted.last().is_some_and(|t| t.starts_with("What you chose")), "but below the dialog");
-    // an ordinary toast with the refusal's expiry is no answer either
-    let until = h.app.ui.toast.as_ref().map(|t| t.1).unwrap();
-    h.app.ui.toast_over_dialogs = Some((until, "What you chose".into()));
-    h.app.ui.toast = Some(("Saved".into(), until, None));
+}
+
+/// An answer drawn over the dialog whose button asked is no answer to the dialog that takes its place, nor is a toast
+/// that replaces it with the same words at the same instant.
+#[test]
+fn an_answer_is_drawn_over_its_own_dialog_only() {
+    let (refused, pick_refused) = std::sync::mpsc::channel();
+    let services = crate::Services { png: None, pick_refused: Some(pick_refused), ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    h.settle(Duration::from_secs(120));
+    let on_top = |h: &crate::headless::Headless| h.painted_text().last().is_some_and(|t| t.starts_with("What you chose"));
+    let open_and_refuse = |h: &mut crate::headless::Headless| {
+        h.app.run("dialog.export", json!({})).unwrap();
+        h.settle(T);
+        refused.send(crate::pick::Unusable::NoPath).unwrap();
+        h.step();
+    };
+    // the same words, ending at the same moment (the clock of a frame is the one the refusal was set at), set by the
+    // ordinary setter
+    open_and_refuse(&mut h);
+    let ctx = h.view.ctx.clone();
+    let words = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap();
+    h.app.toast_for(&ctx, words, crate::ERROR_TOAST_SECONDS);
     h.step();
     h.step();
-    assert!(!h.painted_text().last().is_some_and(|t| t.starts_with("Saved")));
+    assert!(!on_top(&h), "a replacement is no answer");
+    // the dialog is replaced by another without a frame with none open
+    h.app.ui.dialog = None;
+    h.app.ui.toast = None;
+    h.settle(T);
+    open_and_refuse(&mut h);
+    h.step();
+    assert!(on_top(&h), "over the dialog that asked");
+    h.app.ui.dialog = Some(crate::state::Dialog::SamModel { then: None, error: None });
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(!on_top(&h), "not over the dialog that took its place");
 }

@@ -212,7 +212,13 @@ pub fn say_refused(app: &mut LightcraftApp, ctx: &egui::Context, command: &str) 
 /// Show `why`, over the dialog whose button asked for `command`'s file or folder if one is open.
 fn tell(app: &mut LightcraftApp, ctx: &egui::Context, command: &str, why: &Unusable) {
     app.toast_error(ctx, why.message(command));
-    app.ui.toast_over_dialogs = app.ui.toast.as_ref().map(|(text, until, _)| (*until, text.clone()));
+    // one step past what an ordinary toast set at this instant ends at: the expiry tells this toast from one that
+    // replaces it with the same words
+    if let Some((_, until, _)) = app.ui.toast.as_mut() {
+        *until = until.next_up();
+    }
+    let dialog = craft::ui::runtime::overlay::top(ctx);
+    app.ui.toast_over_dialogs = app.ui.toast.as_ref().map(|(text, until, _)| (*until, text.clone(), dialog));
 }
 
 /// Each frame: run the commands whose dialogs have closed with something chosen; forget the
