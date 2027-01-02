@@ -229,6 +229,19 @@ fn search_tokens(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// One search text that finds what every one of `searches` finds: their tokens, each once. A token with an unclosed quote
+/// would take in the ones after it, so it goes last.
+pub fn join_searches(searches: &[String]) -> String {
+    let mut tokens: Vec<&str> = Vec::new();
+    for token in searches.iter().flat_map(|text| search_tokens(text)) {
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+    tokens.sort_by_key(|token| token.matches('"').count() % 2);
+    tokens.join(" ")
+}
+
 /// Whether a search text has a film token (`film:`, `filmstock:`, `filmcamera:` or `filmlens:`), which this build reads as a
 /// film constraint. A quoted phrase is literal text, as in [`token_matches`].
 pub(crate) fn has_film_token(text: &str) -> bool {

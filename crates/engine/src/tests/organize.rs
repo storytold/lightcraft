@@ -361,6 +361,38 @@ fn saving_a_filtered_missing_metadata_album_view_keeps_both_conditions() {
     }
 }
 
+/// A smart album's own search, keyword and person narrow its view together with the filter bar's, so an album saved from
+/// that view asks for both, and saving the same view again changes nothing.
+#[test]
+fn saving_a_searched_smart_album_view_keeps_the_albums_own_search() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    for (rules, bar) in [
+        (json!({"text": "beach"}), json!({"text": "sunset"})),
+        // (an unclosed quote runs to the end of the text)
+        (json!({"text": "\"on the beach"}), json!({"text": "sunset"})),
+        (json!({"keyword": "Places|North Sea"}), json!({"keyword": "Evening"})),
+        (json!({"text": "beach", "person": "Ada Example"}), json!({"text": "sunset", "person": "Bo Example"})),
+    ] {
+        let mut s = Session::new();
+        let (beach, sunset) = (("on the beach", "Places|North Sea", "Ada Example"), ("at sunset", "Evening", "Bo Example"));
+        for (id, of) in [(1, vec![beach]), (2, vec![sunset]), (3, vec![beach, sunset])] {
+            let mut photo = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, "one.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
+            photo.meta.caption = of.iter().map(|o| o.0).collect::<Vec<_>>().join(" ");
+            photo.meta.keywords = of.iter().map(|o| o.1.to_owned()).collect();
+            photo.meta.regions = of.iter().map(|o| super::face_recognize::region(0.1, Some(o.2))).collect();
+            s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let album = s.execute("album.createSmart", &json!({"name": "Beach", "rules": rules})).unwrap()["id"].clone();
+        s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+        s.execute("library.filter", &bar).unwrap();
+        assert_eq!(s.visible_cloned(), [PhotoId(3)], "{rules}: the view has the one photo that matches both");
+        let saved = s.view_rules();
+        assert_eq!(s.catalog.query(&saved, &Default::default()), [PhotoId(3)], "{rules}: and so does the album saved from it");
+        s.execute("album.setRules", &json!({"id": album, "fromView": true})).unwrap();
+        assert_eq!(s.view_rules(), saved, "{rules}");
+    }
+}
+
 #[test]
 fn catalog_query_upgrades_old_album_rules_before_testing_missing_metadata() {
     let mut s = Session::with_demo();

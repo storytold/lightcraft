@@ -91,6 +91,16 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             // nothing there, and mustn't cost the filter bar's settings
             let album_missing = base.missing.clone();
             let album_kind = base.kind;
+            // The view shows what matches the album's own search as well as the bar's, and its
+            // keyword and person as well as the bar's: all of them go on in the search text.
+            let mut search = vec![base.text.clone()];
+            for (field, own, bar) in [("keyword", &base.keyword, &s.filter.keyword), ("person", &base.person, &s.filter.person)] {
+                // (a search has no way to write a name with a quote in it)
+                if let Some(own) = own.as_ref().filter(|own| bar.as_ref().is_some_and(|bar| bar != *own) && !own.contains('"')) {
+                    search.push(format!("{field}:\"{own}\""));
+                }
+            }
+            search.push(s.filter.text.clone());
             // Both filters are stored state. Either can contain a missing field
             // that a new command in this version wouldn't accept.
             let value = crate::cmd::filters::merged_filter_value(&base, &Value::Object(patch));
@@ -98,6 +108,7 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             if let Some(rules) = saved.rule_set.as_mut() {
                 rules.upgrade();
             }
+            saved.text = lightcraft_catalog::query::join_searches(&search);
             saved.only_none |= no_match;
             // These fields each hold one value. If the bar chose another, the album's own
             // condition must still match alongside the whole rule group, as it does in the view.
