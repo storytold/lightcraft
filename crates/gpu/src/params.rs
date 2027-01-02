@@ -87,6 +87,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("OPS_IDENTITY", 1),
     ("VIBRANCE", 1),
     ("SATURATION", 1),
+    // Saturation (and the masks') takes process V54's rule
+    ("SAT_STAGE", 1),
     ("MIXER", 1),
     ("MIX_HUE", 8),
     ("MIX_SAT", 8),
@@ -693,7 +695,8 @@ pub fn finish_block(
     let ops = &fp.ops;
     p.b("OPS_IDENTITY", ops.is_identity());
     p.f("VIBRANCE", ops.vibrance);
-    p.f("SATURATION", ops.saturation);
+    p.f("SATURATION", ops.measured_saturation.map_or(ops.saturation, |k| k.amount));
+    p.b("SAT_STAGE", ops.measured_saturation.is_some());
     p.b("MIXER", ops.mixer);
     p.fs("MIX_HUE", &ops.hue);
     p.fs("MIX_SAT", &ops.sat);

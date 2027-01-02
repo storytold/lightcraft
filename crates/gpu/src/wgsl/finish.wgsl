@@ -769,6 +769,13 @@ fn mask_points(d_in: vec3<f32>, i: u32, n: u32, nm: u32) -> vec3<f32> {
     return d;
 }
 
+// `saturation_stage::SaturationStage::apply`: process V54's Saturation, `k` times each channel's distance from the luminance.
+fn saturation_stage(c: vec3<f32>, k: f32) -> vec3<f32> {
+    let p = mul3(PRO_FROM_2020, c);
+    let y = vec3<f32>(dot(p, PRO_Y));
+    return mul3(PRO_TO_2020, max(y + k * (p - y), min(p, vec3<f32>(0.0))));
+}
+
 // The earlier mixer, with three rows of eight coefficients in hue, saturation, luminance order.
 fn legacy_mixer(lch: vec3<f32>, offset: u32, masked: bool, amount: f32) -> vec3<f32> {
     let w = band_weights(lch.z);
@@ -853,7 +860,8 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
         c *= max(1.0 + vib * low * low * skin * 1.2, 0.0);
     }
     let sat = pf(F_SATURATION);
-    if (sat != 0.0 || local_sat != 0.0) {
+    let sat_stage = pu(F_SAT_STAGE) != 0u;
+    if (!sat_stage && (sat != 0.0 || local_sat != 0.0)) {
         c *= max(1.0 + sat + local_sat, 0.0);
     }
     h += local_hue;
@@ -880,6 +888,9 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
             lab.z += pf(F_WHEELS + 3u * k + 1u) * wt;
             lab.x += pf(F_WHEELS + 3u * k + 2u) * wt;
         }
+    }
+    if (sat_stage && (sat != 0.0 || local_sat != 0.0)) {
+        lab = oklab(saturation_stage(oklab_inv(lab), max(1.0 + sat + local_sat, 0.0)));
     }
     if (pu(F_MGRADE) != 0u) {
         lab = measured_grade(lab, pu(F_MGRADE_OFF), pu(F_MGRADE) - 1u);
