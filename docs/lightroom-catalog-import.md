@@ -163,12 +163,12 @@ or deferred crop keeps the crop present before the text was applied. `HasCrop=fa
 Crop edges are on the stored image, so a crop is also left as it was, and reported, when the catalog gives no
 readable orientation for the photo. Without a readable size, a crop that isn't straightened is still placed (its
 aspect doesn't matter), and a straightened one is left as it was and reported. The catalog's XMP
-still supplies metadata and settings outside the text mapping, such as heal and clone spots,
+still supplies metadata and settings outside the text mapping,
 unless the packet is marked `AlreadyApplied`, which develops nothing. The import also keeps the photo's LightCraft
 rotation and rendering process at the values they had after XMP was applied. With absent
 or unreadable develop text, the record keeps its settings as supplied by the preceding import steps and catalog XMP.
 
-Supported sliders, curves and mask structures remain editable. The rendering is approximate, with gaps in camera
+Supported sliders, curves, mask structures and heal / clone spots ([xmp-interop.md](xmp-interop.md#spot-removal)) remain editable. The rendering is approximate, with gaps in camera
 profiles, Adobe AI models, some masking and retouch fields, and process-version algorithms. The report lists
 unmapped fields of edited photos. Lightroom's saved Upright correction isn't read from catalogs yet: how a catalog
 stores it, and whether the catalog's orientation agrees with the decoded file, haven't been checked on a real catalog.
