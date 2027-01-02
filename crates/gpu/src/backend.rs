@@ -614,9 +614,9 @@ impl InitMarker {
     }
 
     /// Run device creation (and the kernel build that follows it) `f` on `backends` between writing
-    /// and removing the marker.
-    pub(crate) fn run<T>(self, backends: Backends, f: impl FnOnce() -> T) -> T {
-        with_marker_on(self.path, self.active, &format!("device and kernel creation (backends {backends:?})"), f)
+    /// and removing the marker. The removal is file I/O, so returning can take a while.
+    pub(crate) fn run<T>(&self, backends: Backends, f: impl FnOnce() -> T) -> T {
+        with_marker_on(self.path.clone(), self.active, &format!("device and kernel creation (backends {backends:?})"), f)
     }
 }
 
