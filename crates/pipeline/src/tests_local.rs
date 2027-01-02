@@ -298,6 +298,68 @@ fn two_colours() -> Rgb32f {
 }
 
 #[test]
+fn masked_hsl_changes_its_band_inside_the_mask_and_obeys_the_eye() {
+    use lightcraft_develop::Process;
+
+    let src = two_colours();
+    for process in [Process::V17, Process::LATEST] {
+        let mut settings = left_mask(LocalAdjustments::default());
+        settings.process = process.version();
+        let plain = shot(&src, &settings);
+        settings.masks[0].mixer.orange.sat = -100.0;
+        let mixed = shot(&src, &settings);
+        let (orange, blue) = (30 * W + 20, 90 * W + 20);
+        let difference = |i: usize| (0..3).map(|c| mixed.data[i][c].abs_diff(plain.data[i][c]) as u32).sum::<u32>();
+        let orange_change = difference(orange);
+        assert!(orange_change > 10 && orange_change > 3 * difference(blue), "{process:?}: {orange_change}");
+        assert_eq!(max_diff(&plain, &mixed, 150, 230), 0);
+        settings.masks[0].set_section_enabled("mixer", false);
+        assert_eq!(shot(&src, &settings).data, plain.data);
+        settings.masks[0].set_section_enabled("mixer", true);
+        assert_eq!(shot(&src, &settings).data, mixed.data);
+        settings.masks[0].visible = false;
+        assert_eq!(shot(&src, &settings).data, plain.data);
+    }
+}
+
+#[test]
+fn masked_hsl_blends_with_amount_and_composes_overlaps_in_order() {
+    let src = two_colours();
+    let (x, y) = (20, 30);
+    let sample = |s: &DevelopSettings| shot(&src, s).get(x, y);
+    let distance = |a: [u8; 4], b: [u8; 4]| (0..3).map(|c| a[c].abs_diff(b[c]) as u32).sum::<u32>();
+    let mut s = left_mask(LocalAdjustments::default());
+    let plain = sample(&s);
+    s.masks[0].mixer.orange.sat = -100.0;
+    let full = sample(&s);
+    s.masks[0].adjust.amount = 50.0;
+    let half = distance(plain, sample(&s));
+    assert!(half > 0 && half < distance(plain, full), "{plain:?} {full:?} {half}");
+    s.masks[0].adjust.amount = 0.0;
+    assert_eq!(sample(&s), plain);
+    s.masks[0].adjust.amount = 100.0;
+
+    let mut feathered = s.clone();
+    feathered.masks[0].components[0].shape = MaskShape::Linear { start: Point::new(0.02, 0.5), end: Point::new(0.15, 0.5) };
+    let feather = distance(plain, sample(&feathered));
+    assert!(feather > 0 && feather < distance(plain, full), "a feathered edge partially applies the mixer");
+
+    s.masks[0].mixer.orange.hue = 100.0;
+    let first_only = sample(&s);
+    let mut second = Mask { id: 2, mixer: Default::default(), ..s.masks[0].clone() };
+    second.mixer.orange.lum = 85.0;
+    s.masks.push(second);
+    let combined = sample(&s);
+    assert_ne!(combined, first_only, "the second mixer also affects the overlap");
+    s.masks.swap(0, 1);
+    assert_ne!(sample(&s), combined, "the overlap composes the two mixers in order");
+    s.masks[1].visible = false;
+    let second_only = sample(&s);
+    assert_ne!(second_only, combined, "hiding the first mask leaves the second one active");
+    assert_ne!(second_only, plain);
+}
+
+#[test]
 fn a_mask_point_color_moves_only_the_matching_colour_inside_the_mask() {
     let src = two_colours();
     let plain = shot(&src, &DevelopSettings::default());

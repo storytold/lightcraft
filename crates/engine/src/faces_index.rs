@@ -767,6 +767,14 @@ impl Drop for Scanned {
     }
 }
 
+/// The matching settings read from a particular version of the models' settings file.
+pub(crate) struct MatchingRead {
+    pub path: std::path::PathBuf,
+    pub stamp: (std::time::SystemTime, u64),
+    pub at: std::time::Instant,
+    pub basis: (usize, bool),
+}
+
 /// What the recognition commands keep between calls: the loaded model and the embeddings made with it.
 #[derive(Default)]
 pub(crate) struct FacesState {
@@ -778,8 +786,7 @@ pub(crate) struct FacesState {
     pub checked: Option<std::time::Instant>,
     /// Whether recognition was switched on when last looked up, and when.
     pub enabled_seen: Option<(std::time::Instant, bool)>,
-    /// How many of a person's best matching faces a match is based on when last looked up, and when.
-    pub top_seen: Option<(std::time::Instant, usize)>,
+    pub top_seen: Option<MatchingRead>,
     pub worker: Option<crate::faces_worker::Worker>,
     /// After a failure to load the chosen model, the background pump leaves it alone until then.
     pub retry_at: Option<std::time::Instant>,
