@@ -138,6 +138,12 @@ impl Drop for SettingsLock {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// Told each time this thread finds the settings lock held and is about to wait for it.
+    pub(crate) static LOCK_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl SettingsLock {
     fn acquire(dir: &Path) -> Result<Option<Self>> {
@@ -145,7 +151,20 @@ impl SettingsLock {
         let path = dir.join("settings.json.lock");
         let (file, _) = lightcraft_catalog::safe_file::open_or_create_regular(&path, std::fs::OpenOptions::new().read(true).write(true))
             .map_err(|e| fail(&format!("could not open {}", path.display()), e))?;
-        match file.lock() {
+        let locked = match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                LOCK_WAIT.with_borrow(|tx| {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                });
+                file.lock()
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        };
+        match locked {
             Ok(()) => Ok(Some(Self { file })),
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                 log::warn!("{}: file locking unsupported ({e}); updating settings without a lock", path.display());
@@ -658,18 +677,20 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     if !home.join("face-model.json").is_file() {
         return Err(bad(C, "that model is not installed"));
     }
-    std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
-    let (st, changed) = update_settings(&dir, |st| {
+    // deleted under the lock, so that a lock that can't be had leaves the model installed
+    let (st, _) = update_settings(&dir, |st| {
+        std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
         if st.embedder.as_deref() != Some(id) {
             return Ok(false);
         }
+        // before the settings are saved: the model is gone even when that fails
+        notify_model_changed(s, true);
         // another installed recogniser takes over, so recognition keeps working; with none left nothing is chosen
         st.embedder = installed_models(&dir).into_iter().find(|i| i.manifest.id != id && i.manifest.role == Role::Embedder).map(|i| i.manifest.id);
         // on with nothing to run is not a state (issue #678)
         st.enabled &= st.embedder.is_some();
         Ok(true)
     })?;
-    notify_model_changed(s, changed);
     Ok(json!({"removed": id, "embedder": st.embedder}))
 }
 

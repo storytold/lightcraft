@@ -20,7 +20,7 @@ pub(crate) use develop::{paste_items, pasted, prepare_photo_for_wb_partial, pres
 mod edit;
 mod export;
 pub(crate) mod face_detect;
-mod face_models;
+pub(crate) mod face_models;
 mod face_recognize;
 pub mod film_defects;
 pub mod filters;

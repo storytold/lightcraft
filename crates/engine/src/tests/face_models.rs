@@ -705,31 +705,59 @@ fn concurrent_settings_write_waits_for_lock_and_preserves_other_fields() {
     let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(models.join("settings.json.lock")).unwrap();
     lock.lock().unwrap();
 
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker_dir = d.clone();
     let worker = std::thread::spawn(move || {
+        crate::cmd::face_models::LOCK_WAIT.set(Some(waiting_tx));
         let mut s = session(&worker_dir);
-        started_tx.send(()).unwrap();
         let r = s.execute("faces.matching", &json!({"topFaces": 6, "skipOdd": true}));
         done_tx.send(r).unwrap();
     });
 
-    started_rx.recv().unwrap();
+    // the worker found the lock held (the timeout only ends a hang)
+    waiting_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("faces.matching should find settings.json.lock held");
     assert!(
-        matches!(done_rx.recv_timeout(std::time::Duration::from_millis(50)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
-        "faces.matching should wait while settings.json.lock is held"
+        matches!(done_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "faces.matching should still be waiting while settings.json.lock is held"
     );
 
     std::fs::write(models.join("settings.json"), br#"{"cpuOnly":true}"#).unwrap();
     let _ = lock.unlock();
     drop(lock);
 
-    let res = done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+    let res = done_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
     worker.join().unwrap();
     assert_eq!((res["topFaces"].clone(), res["skipOdd"].clone()), (json!(6), json!(true)));
     let st = settings_of(&d);
     assert_eq!((st["cpuOnly"].clone(), st["topFaces"].clone(), st["skipOdd"].clone()), (json!(true), json!(6), json!(true)), "{st}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_removal_that_cannot_lock_keeps_the_model_and_one_that_cannot_save_ends_its_scan() {
+    let d = temp("remove-fails");
+    let mut s = session(&d);
+    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let (home, lock) = (d.join("models").join(&id), d.join("models/settings.json.lock"));
+    let epoch = s.faces.epoch;
+
+    // a folder in the lock file's place can't be locked
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    assert!(s.execute("faces.models.remove", &json!({"id": id})).is_err());
+    assert!(home.join("model.onnx").is_file(), "nothing is deleted without the lock");
+    assert_eq!(s.faces.epoch, epoch, "the model is still in use");
+    std::fs::remove_dir(&lock).unwrap();
+
+    {
+        let _full = lightcraft_catalog::safe_file::fail_writes_after(0);
+        assert!(s.execute("faces.models.remove", &json!({"id": id})).is_err(), "the failed save is reported");
+    }
+    assert!(!home.exists());
+    assert_ne!(s.faces.epoch, epoch, "the deleted model's scan results are refused");
     let _ = std::fs::remove_dir_all(&d);
 }
 
