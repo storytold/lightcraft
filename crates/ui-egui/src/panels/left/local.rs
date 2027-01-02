@@ -826,7 +826,9 @@ fn distinct_names(places: &[(String, String)], home: &str) -> Vec<String> {
         let label = crate::panels::settings::recent_library_labels(&paths, Some(home)).into_iter().next().filter(|label| label != name);
         if let Some(own) = names.get_mut(at) {
             // (a place whose folder is called something else shares the name and not the path's end)
-            *own = label.unwrap_or_else(|| lightcraft_catalog::folders::folder_label(path));
+            let with_parent = || Some(lightcraft_catalog::folders::folder_label(path)).filter(|label| label != name);
+            // (and one at the top of the disk has no parent to name: its path, `/Home`)
+            *own = label.or_else(with_parent).unwrap_or_else(|| path.clone());
         }
     }
     names
@@ -1440,6 +1442,9 @@ mod tests {
         assert_eq!(names(&[("Pictures", "/home/me/Pictures"), ("Pictures", "/disk/Pictures")]), ["~/Pictures", "disk/Pictures"]);
         // a place shown under a name of its own keeps it, and the folder called that says where it is
         assert_eq!(names(&[("Home", "/home/me"), ("Home", "/disk/Home")]), ["Home", "disk/Home"]);
+        // at the top of the disk there is no parent to name: the path itself
+        assert_eq!(names(&[("Home", "/home/me"), ("Home", "/Home")]), ["Home", "/Home"]);
+        assert_eq!(names(&[("Home", "/home/me"), ("Home", "/Home"), ("Home", "/disk/Home")]), ["Home", "/Home", "disk/Home"]);
     }
     #[test]
     fn the_standard_places_under_a_home_are_built_in_and_nothing_else_is() {
