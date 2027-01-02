@@ -1198,6 +1198,57 @@ mod tests {
         assert_eq!((p.width, p.height), (20, 10));
     }
 
+    /// The sizes of the records a missing 20 x 10 file and its virtual copy make, the copy in a batch of its own or with
+    /// its master; `reload` reads the master's file between the batches, at the stored size.
+    fn sizes_of_master_and_copy(master: &str, copy: &str, one_batch: bool, reload: bool) -> Vec<(u32, u32)> {
+        let row = |id, master_id: i64, orientation: &str| {
+            let extra = [("orientation", orientation.into()), ("fileWidth", 20.into()), ("fileHeight", 10.into()), ("masterImage", master_id.into())];
+            photo(id, "/missing/copied.jpg", &extra)
+        };
+        let rows = [row(1, 0, master), row(2, 1, copy)];
+        let mut s = crate::Session::new();
+        let mut import = LightroomImport::begin(&s, start_with_photos(&s, empty_data(), &rows, 2)).unwrap();
+        let [first, second] = rows;
+        let batches = if one_batch { vec![vec![first, second]] } else { vec![vec![first], vec![second]] };
+        for (n, photos) in batches.into_iter().enumerate() {
+            if n == 1 && reload {
+                let id = s.catalog.photos().next().unwrap().id;
+                let content = Op::SetContent {
+                    id,
+                    width: 20,
+                    height: 10,
+                    file_size: 5,
+                    content_hash: None,
+                    preview_only: None,
+                    preview_checked: String::new(),
+                };
+                s.commit("Reload from Disk", content).unwrap();
+            }
+            let b = batch(&s, photos);
+            import.commit(&mut s, b).unwrap();
+        }
+        import.finish(&mut s, true).unwrap();
+        let mut sizes: Vec<_> = s.catalog.photos().map(|p| (p.copy_of.is_some(), p.width, p.height)).collect();
+        sizes.sort();
+        sizes.into_iter().map(|(_, w, h)| (w, h)).collect()
+    }
+
+    /// A virtual copy is of its master's file and has the master's size, whatever orientation its own row has, in one batch
+    /// or two; a copy made after Reload from Disk read the master has the size it read (#7647).
+    #[test]
+    fn a_virtual_copy_has_the_size_of_its_master() {
+        for one_batch in [true, false] {
+            for (master, copy, expected) in [("DA", "DA", (10, 20)), ("AB", "DA", (20, 10)), ("DA", "AB", (10, 20)), ("AB", "AB", (20, 10))] {
+                assert_eq!(
+                    sizes_of_master_and_copy(master, copy, one_batch, false),
+                    [expected, expected],
+                    "master {master}, copy {copy}, one batch: {one_batch}"
+                );
+            }
+        }
+        assert_eq!(sizes_of_master_and_copy("DA", "DA", false, true), [(20, 10), (20, 10)], "the copy of a master Reload read");
+    }
+
     #[test]
     fn undo_of_many_batches_replays_from_the_log() {
         let (dir, _) = catalog_with_original("undo-many-batches");

@@ -1959,20 +1959,35 @@ fn has_stored_size(p: &Photo, src: &CatalogPhoto) -> bool {
 }
 
 /// Whether the size of `p` is to be turned for `src`'s orientation: `p` is a record made from its catalog row alone (in
-/// `made`), or a virtual copy of one, and its size is not yet the upright one. That is the stored size when the row turns
-/// the photo a quarter, and the stored size turned when a later row of the file does not (an earlier row turned the
-/// record). A file that was read (by this import, or by Reload from Disk since: the record then has a content hash or
-/// a file size) gave its own size, which the catalog's orientation says nothing about.
-fn needs_turn(p: &Photo, src: &CatalogPhoto, made: [&HashSet<PhotoId>; 2]) -> bool {
-    let unread = |id| made.iter().any(|set| set.contains(&id));
+/// `made`), and its size is not yet the upright one. That is the stored size when the row turns the photo a quarter, and
+/// the stored size turned when a later row of the file does not (an earlier row turned the record). A virtual copy is of
+/// the same file as its master and has its size: it turns when its master does (in `turned`), whatever its own
+/// orientation is. A file that was read (by this import, or by Reload from Disk since: the record then has a content hash
+/// or a file size) gave its own size, which the catalog's orientation says nothing about.
+fn needs_turn(p: &Photo, src: &CatalogPhoto, made: [&HashSet<PhotoId>; 2], turned: &HashSet<PhotoId>) -> bool {
     let read = p.content_hash.is_some() || p.file_size != 0;
-    if p.width == p.height || read || !(unread(p.id) || p.copy_of.is_some_and(unread)) {
+    if p.width == p.height || read {
+        return false;
+    }
+    if let Some(master) = p.copy_of {
+        return turned.contains(&master);
+    }
+    if !made.iter().any(|set| set.contains(&p.id)) {
         return false;
     }
     let size = (i64::from(p.width), i64::from(p.height));
     let stored = (number(&src.image, "fileWidth"), number(&src.image, "fileHeight"));
     let turns = crop_frame(src).is_some_and(|f| f.orientation.swaps_axes());
     size == if turns { stored } else { (stored.1, stored.0) }
+}
+
+/// A new virtual copy has the file facts its master has now: a master saved by an earlier batch may have been turned,
+/// or read by Reload from Disk, since the state the copy is cloned from was kept.
+fn take_file_facts(copy: &mut Photo, master: Option<&Photo>) {
+    if let Some(master) = master {
+        (copy.width, copy.height, copy.file_size) = (master.width, master.height, master.file_size);
+        copy.content_hash.clone_from(&master.content_hash);
+    }
 }
 
 fn turn_sizes(ops: &mut [Op], turned: &HashSet<PhotoId>) {
@@ -2230,6 +2245,7 @@ impl LightroomApply {
                     .ok_or_else(|| error("virtual copy master is unavailable"))?;
                 p.id = s.catalog.alloc_photo_id();
                 p.copy_of = Some(master_id);
+                take_file_facts(&mut p, s.catalog.photo(master_id).map(|master| &**master));
                 p.copy_name = Some(text(&src.image, "copyName").to_string());
                 // the master's earlier edits and its versions are its own: the copy has the catalog's settings
                 p.history.clear();
@@ -2326,7 +2342,7 @@ impl LightroomApply {
             let from_row = offline && existing_id.is_none() && master == 0;
             made.extend(from_row.then_some(p.id));
             // (the last row of a record decides: an earlier row's turn is undone when a later row of it needs none)
-            let turn = needs_turn(&p, src, [&made, &self.rows.made]);
+            let turn = needs_turn(&p, src, [&made, &self.rows.made], &turned);
             if turn {
                 turned.insert(p.id);
             } else {
