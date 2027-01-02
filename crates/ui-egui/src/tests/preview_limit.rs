@@ -1327,6 +1327,32 @@ mod in_the_loupe {
         assert_eq!(h.app.session.memory_report().full_source.bytes, 0, "the grid needs no original");
     }
 
+    #[test]
+    fn slider_release_keeps_the_native_window_until_the_settled_render_arrives() {
+        let (_fx, mut h, _) = detail();
+        let id = h.app.session.active().expect("a photo");
+        let work = Rc::new(RefCell::new(OffloadWork::default()));
+        h.app.renderer.set_offload(Box::new(RegionGate(work.clone())));
+        h.app.ui.zoom = crate::state::Zoom::Percent(400.0);
+        h.app.session.begin_interaction("Exposure").unwrap();
+        let first = drag_first_window(&mut h, &work, id);
+        let (shown, _) = drag_accepts_first_original(&mut h, &work, id, first);
+        let _pending_draft = next_region_job(&mut h, &work);
+        h.app.session.end_interaction().unwrap();
+        let settled = next_region_job(&mut h, &work);
+        assert_ne!(settled.request.quality, lightcraft_pipeline::Quality::Draft);
+        for _ in 0..2 {
+            h.step();
+            assert_eq!(h.app.renderer.textures[&Slot::Region].key, shown);
+            assert!(!drawn(&h, Slot::Region).is_empty(), "the previous crop still covers the smaller main preview");
+        }
+        let key = settled.key;
+        deliver(&work, Slot::Region, settled.run());
+        h.step();
+        assert_eq!(h.app.renderer.textures[&Slot::Region].key, key);
+        assert!(!drawn(&h, Slot::Region).is_empty());
+    }
+
     /// The meshes the last frame drew with `slot`'s texture: (paint order, clip rect, bounds).
     fn drawn(h: &Headless, slot: Slot) -> Vec<(usize, egui::Rect, egui::Rect)> {
         let Some(tex) = h.app.renderer.textures.get(&slot) else { return vec![] };

@@ -15,6 +15,12 @@ pub(crate) fn overlay_supports_window(overlay: lightcraft_pipeline::Overlay) -> 
     }
 }
 
+/// Keep the drag's tiles eligible through its first settled request only.
+pub(crate) struct WindowDrag {
+    presentation: u64,
+    settled: Option<u64>,
+}
+
 /// The view a refused window belongs to. A pan, zoom, pane resize or crop mode change can
 /// bring a different part of the photo into the window at the same render frame edge.
 #[derive(Clone, Copy, PartialEq)]
@@ -119,7 +125,8 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     // The overlay and the proof are part of the tile's identity too, so changing mask view/colour
     // or the proof never leaves a stale region tile on screen while its replacement renders.
     let proof_key = if v.before { 0 } else { proof.map_or(0, |p| p.key()) };
-    let look = job.settings.hash64() ^ overlay.key().rotate_left(17) ^ proof_key.rotate_left(41);
+    let presentation = overlay.key().rotate_left(17) ^ proof_key.rotate_left(41);
+    let look = job.settings.hash64() ^ presentation;
     let view = crate::region::RegionView {
         photo: id,
         before: v.before,
@@ -129,19 +136,36 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
         settings: look,
         needs_full_source: job.needs_full_source(),
     };
-    // windows of other photos, looks and zooms of this side can't be drawn any more
-    app.region_tiles.retain(|(before, _), t| *before != v.before || t.is_current(id, (fw, fh), look, c.interacting));
-    app.region_tiles.insert((v.before, job.key), view);
     app.renderer.request(v.slot, job, 99);
+    // The last visible draft can lag the slider by several ticks. Keep its placement
+    // (and that of drafts still in flight) until the committed window replaces it.
+    if !v.before {
+        if c.interacting {
+            app.region_drag = Some(WindowDrag { presentation, settled: None });
+        } else if let Some(drag) = &mut app.region_drag
+            && previous.is_some_and(|p| p.full == view.full && p.window == win)
+            && drag.presentation == presentation
+            && drag.settled.is_none_or(|key| key == view.key)
+            && app.renderer.is_pending(v.slot)
+        {
+            drag.settled = Some(view.key);
+        } else {
+            app.region_drag = None;
+        }
+    }
+    let drafting = c.interacting || (!v.before && app.region_drag.is_some());
+    app.region_tiles.retain(|(before, _), t| *before != v.before || t.is_current(id, (fw, fh), look, drafting));
+    app.region_tiles.insert((v.before, view.key), view);
     WindowRequest::Admitted(view)
 }
 
 /// Draw `v`'s window texture over the whole-frame render, if it is the one asked for (or, in a
-/// drag, an earlier draft of it). Returns where it was drawn.
+/// drag or while its final render is pending, an earlier draft of it). Returns where it was drawn.
 pub(super) fn draw_window(p: &egui::Painter, app: &LightcraftApp, c: &WindowCtx, v: &WindowView, wanted: &crate::region::RegionView) -> Option<Rect> {
     let id = c.scope.id;
     let tex = app.renderer.textures.get(&v.slot).filter(|t| t.photo == id)?;
-    let tile = app.region_tiles.get(&(v.before, tex.key)).filter(|t| t.is_current(id, wanted.full, wanted.settings, c.interacting))?;
+    let settling = !v.before && app.region_drag.is_some() && tex.full_res && app.renderer.is_pending(v.slot);
+    let tile = app.region_tiles.get(&(v.before, tex.key)).filter(|t| t.is_current(id, wanted.full, wanted.settings, c.interacting || settling))?;
     let (fw, fh) = (tile.full.0 as f32, tile.full.1 as f32);
     let at = v.img.min + vec2(tile.window.x as f32 / fw * v.img.width(), tile.window.y as f32 / fh * v.img.height());
     let dst = Rect::from_min_size(at, vec2(tile.window.w as f32 / fw * v.img.width(), tile.window.h as f32 / fh * v.img.height()));

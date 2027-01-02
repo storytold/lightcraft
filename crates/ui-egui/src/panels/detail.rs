@@ -72,7 +72,7 @@ pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
 pub(crate) use wb_loupe::State as WbLoupeState;
 use window::{WindowCtx, WindowRequest, WindowView, draw_window, frame_size, request_window};
-pub(crate) use window::{WindowScope, overlay_supports_window};
+pub(crate) use window::{WindowDrag, WindowScope, overlay_supports_window};
 
 /// An in-progress on-canvas gesture.
 #[derive(Clone, Debug)]
@@ -1201,6 +1201,9 @@ fn request_windows(
             app.region_before_view = shown;
         } else {
             app.region_view = shown;
+            if shown.is_none() {
+                app.region_drag = None;
+            }
         }
         if shown.is_none() {
             app.region_tiles.retain(|(b, _), _| *b != before);

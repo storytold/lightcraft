@@ -476,6 +476,7 @@ pub struct LightcraftApp {
     /// The last loupe view and frame edge whose window read exceeded the render limit. Main keeps
     /// its fallback size for this photo until its visible windows are admitted.
     pub(crate) window_refused: Option<(panels::detail::WindowScope, usize)>,
+    pub(crate) region_drag: Option<panels::detail::WindowDrag>,
     pub(crate) region_tiles: std::collections::HashMap<(bool, u64), region::RegionView>,
     /// The window render each pane of Compare / Reference asked for last (left, right), as
     /// [`Self::region_view`] is for the loupe.
