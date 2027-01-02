@@ -55,7 +55,7 @@ pub(super) fn needs_guard() -> bool {
 /// --pid` without `--mount-proc`), a pid read there names another process here, or none, and the
 /// marker read beside it proves nothing about that one.
 #[cfg(target_os = "linux")]
-fn proc_pids() -> Result<(), String> {
+pub(super) fn proc_pids() -> Result<(), String> {
     let status = std::fs::read_to_string("/proc/self/status").map_err(|e| format!("no /proc to find them in: {e}"))?;
     if lists_own_pids(&status, std::process::id()) {
         return Ok(());
@@ -95,20 +95,22 @@ pub(super) fn needs_guard() -> bool {
 /// group or the processes carrying the marker are, never the old pid, which may belong to another
 /// process by now.
 pub(super) fn kill_run(child: Option<&mut Child>, run: &mut Contained) -> String {
+    kill_run_with(child, run, &mut Real)
+}
+
+/// [`kill_run`], looking for processes and signalling them through `os`.
+pub(super) fn kill_run_with(child: Option<&mut Child>, run: &mut Contained, os: &mut dyn Os) -> String {
     let killed = run.guard.as_mut().map(super::guard::Guard::kill);
     // whether the direct child is unreaped until xtask waits for it, so its pid is its own: not when
     // xtask ignores SIGCHLD, which how the guard was reaped tells too
     let ignored = run.guard.as_mut().and_then(super::guard::Guard::reaped_by_kernel).or_else(sigchld_ignored);
     let own = ignored == Some(false);
     let unguarded = match killed {
-        Some(Ok(())) => return group_killed(child, own, &run.marker),
+        Some(Ok(())) => return group_killed(child, own, &run.marker, os),
         Some(Err(why)) => Some(why),
         None => run.unguarded.take(),
     };
-    #[cfg(target_os = "linux")]
-    let mut note = kill_all(child.as_ref().map(|c| c.id()), own, &run.marker, &mut Real);
-    #[cfg(not(target_os = "linux"))]
-    let mut note = kill_all(child.as_ref().map(|c| c.id()), own, &run.marker);
+    let mut note = kill_all(child.as_ref().map(|c| c.id()), own, &run.marker, os);
     if let Some(child) = child {
         let failed = if own { child.kill().err() } else { None };
         if matches!(wait_for(child, AFTER_KILL), Waited::Running) {
@@ -125,7 +127,7 @@ pub(super) fn kill_run(child: Option<&mut Child>, run: &mut Contained) -> String
 }
 
 /// Reap the direct child after the guard killed the run's process group, and say what was done.
-fn group_killed(child: Option<&mut Child>, own: bool, marker: &Marker) -> String {
+fn group_killed(child: Option<&mut Child>, own: bool, marker: &Marker, os: &mut dyn Os) -> String {
     let mut note = match child {
         None => "killed what it left in its process group".to_owned(),
         Some(child) => match wait_for(child, AFTER_KILL) {
@@ -133,7 +135,7 @@ fn group_killed(child: Option<&mut Child>, own: bool, marker: &Marker) -> String
             Waited::Exited(_) | Waited::Reaped => "killed it and all that was in its process group".to_owned(),
         },
     };
-    note.push_str(&left_behind(marker));
+    note.push_str(&left_behind(marker, os));
     note
 }
 
@@ -154,18 +156,18 @@ const NOT_OWN: &str = "it wasn't signalled by its pid, which may be another's by
 
 /// What still carries the run's marker after its group was killed, for the report: it left the group.
 #[cfg(target_os = "linux")]
-fn left_behind(marker: &Marker) -> String {
-    if proc_pids().is_err() {
+fn left_behind(marker: &Marker, os: &mut dyn Os) -> String {
+    if os.proc_pids().is_err() {
         return NOT_LOOKED_FOR.to_owned();
     }
     let mut problems = Vec::new();
-    let alive = wait_exited(&mut Real, &[], &marker.entry(), &mut problems);
+    let alive = wait_exited(os, &[], &marker.entry(), &mut problems);
     problems.extend(still_alive(&alive, marker));
     problems.iter().map(|p| format!("; {p}")).collect()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn left_behind(_marker: &Marker) -> String {
+fn left_behind(_marker: &Marker, _os: &mut dyn Os) -> String {
     NOT_LOOKED_FOR.to_owned()
 }
 
@@ -240,7 +242,7 @@ fn child_only(root: Option<u32>, own: bool, why: &str) -> String {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-pub(super) fn kill_all(root: Option<u32>, own: bool, _marker: &Marker) -> String {
+fn kill_all(root: Option<u32>, own: bool, _marker: &Marker, _os: &mut dyn Os) -> String {
     child_only(
         root,
         own,
@@ -249,7 +251,7 @@ pub(super) fn kill_all(root: Option<u32>, own: bool, _marker: &Marker) -> String
 }
 
 #[cfg(windows)]
-pub(super) fn kill_all(root: Option<u32>, _own: bool, _marker: &Marker) -> String {
+fn kill_all(root: Option<u32>, _own: bool, _marker: &Marker, _os: &mut dyn Os) -> String {
     use std::process::{Command, Stdio};
     let Some(root) = root else {
         return "on this OS the processes it started that outlived it can't be found, and may still run".to_owned();
@@ -273,7 +275,7 @@ pub(super) fn kill_all(root: Option<u32>, _own: bool, _marker: &Marker) -> Strin
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn kill_all(root: Option<u32>, own: bool, _marker: &Marker) -> String {
+fn kill_all(root: Option<u32>, own: bool, _marker: &Marker, _os: &mut dyn Os) -> String {
     child_only(root, own, "not supported on this OS")
 }
 
@@ -362,11 +364,13 @@ pub(super) trait Os {
     }
 }
 
+/// Elsewhere the kill neither looks for processes nor signals them one by one.
+#[cfg(not(target_os = "linux"))]
+pub(super) trait Os {}
+
 /// The real `/proc` and signals.
-#[cfg(target_os = "linux")]
 pub(super) struct Real;
 
-#[cfg(target_os = "linux")]
 impl Os for Real {}
 
 /// Freeze and kill `root` and what it started (see [`kill_run`]); what was done. `own`: `root` is
@@ -375,7 +379,7 @@ impl Os for Real {}
 /// Everything found is frozen with SIGSTOP until no new one turns up, a level of the tree a round,
 /// then killed with SIGKILL, the last found first. Then the failures are dealt with (module docs).
 #[cfg(target_os = "linux")]
-pub(super) fn kill_all(root: Option<u32>, own: bool, marker: &Marker, os: &mut dyn Os) -> String {
+fn kill_all(root: Option<u32>, own: bool, marker: &Marker, os: &mut dyn Os) -> String {
     if let Err(why) = os.proc_pids() {
         return child_only(root, own, &why);
     }
@@ -755,7 +759,7 @@ pub(super) mod tests {
 
     /// The real OS, except that `/proc` is an outer PID namespace's.
     #[cfg(target_os = "linux")]
-    struct OuterProc;
+    pub(in crate::deadline) struct OuterProc;
 
     #[cfg(target_os = "linux")]
     impl Os for OuterProc {
@@ -807,7 +811,7 @@ pub(super) mod tests {
 
     /// The state letter of a process, or `None` once it is gone.
     #[cfg(target_os = "linux")]
-    pub(in crate::deadline) fn state(pid: u32) -> Option<char> {
+    fn state(pid: u32) -> Option<char> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         stat.rsplit_once(')')?.1.split_whitespace().next()?.chars().next()
     }
@@ -830,19 +834,19 @@ pub(super) mod tests {
                 lightcraft_testkit::skip!(System, "no pidfds here ({e})");
                 return None;
             }
-            if let Err(e) = proc_pids() {
-                lightcraft_testkit::skip!(System, "{e}");
-                return None;
-            }
-            let mut cleanup = Self::without_pidfds();
+            let mut cleanup = Self::without_pidfds()?;
             cleanup.pidfds = true;
             Some(cleanup)
         }
 
-        /// For a test that holds nothing by a pidfd: what its script starts must end by itself once
-        /// the scratch directory is gone.
-        fn without_pidfds() -> Self {
-            Self { children: Vec::new(), others: Vec::new(), dir: None, pidfds: false }
+        /// For a test that needs `/proc` but holds nothing by a pidfd: what its script starts must end
+        /// by itself once the scratch directory is gone.
+        fn without_pidfds() -> Option<Self> {
+            if let Err(e) = proc_pids() {
+                lightcraft_testkit::skip!(System, "{e}");
+                return None;
+            }
+            Some(Self { children: Vec::new(), others: Vec::new(), dir: None, pidfds: false })
         }
     }
 
@@ -903,7 +907,7 @@ pub(super) mod tests {
 
     /// The real OS, except that no pidfd can be opened.
     #[cfg(target_os = "linux")]
-    struct NoPidfds;
+    pub(in crate::deadline) struct NoPidfds;
 
     #[cfg(target_os = "linux")]
     impl Os for NoPidfds {
@@ -925,7 +929,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn without_pidfds_only_the_direct_child_is_killed() {
-        let mut cleanup = Cleanup::without_pidfds();
+        let Some(mut cleanup) = Cleanup::without_pidfds() else { return };
         let (root, marker, grandchild) = marked_sh(ENDS_ITSELF, "child", &mut cleanup);
         let note = kill_all(Some(root), true, &marker, &mut NoPidfds);
         assert!(matches!(wait_for(&mut cleanup.children[0], AFTER_KILL), Waited::Exited(s) if !s.success()), "{note}");
@@ -941,7 +945,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_child_that_was_not_signalled_is_not_reported_killed() {
-        let mut cleanup = Cleanup::without_pidfds();
+        let Some(mut cleanup) = Cleanup::without_pidfds() else { return };
         let (root, marker, grandchild) = marked_sh(ENDS_ITSELF, "unsignalled", &mut cleanup);
         let note = kill_all(Some(root), false, &marker, &mut NoPidfds);
         for pid in [root, grandchild] {

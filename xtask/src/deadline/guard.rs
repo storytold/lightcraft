@@ -124,11 +124,16 @@ impl Drop for Guard {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::super::kill::kill_run;
-    use super::super::tests::{MIN, gone, scratch, sh, wait_gone};
-    use super::super::{Clock, Contained, Ended, LIST_MAX_BYTES, Output, TICK, list_run, spawn_contained, watch_into};
+    #[cfg(target_os = "linux")]
+    use super::super::kill::{
+        Os, kill_run_with,
+        tests::{NoPidfds, OuterProc},
+    };
+    use super::super::tests::{Lifeline, MIN, scratch, sh};
+    use super::super::{Clock, Contained, Ended, LIST_MAX_BYTES, Output, list_run, spawn_contained, watch_into};
     use super::*;
 
     /// A test's scratch directory, removed also when the test fails: that ends what it started.
@@ -150,25 +155,20 @@ mod tests {
         }
     }
 
-    /// A background process for a script: it writes its pid to `file` and runs until that is
-    /// removed, a minute at most.
-    fn background(file: &Path) -> String {
-        format!(
-            "sh -c 'echo $$ > \"$0.new\"; mv \"$0.new\" \"$0\"; i=0; \
-             while [ -e \"$0\" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done' '{}' >/dev/null 2>&1 &",
-            file.display()
-        )
+    /// A background process for a script, which holds the [`Lifeline`] at `pipe` open. It creates
+    /// `<pipe>.up` and runs until the pipe is removed, a minute at most.
+    fn background(pipe: &Path) -> (Lifeline, String) {
+        let script = format!(
+            "sh -c ': > \"$0.up\"; i=0; \
+             while [ -e \"$0\" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done' '{0}' 3>'{0}' >/dev/null 2>&1 &",
+            pipe.display()
+        );
+        (Lifeline::new(pipe), script)
     }
 
-    fn pid_in(file: &Path) -> String {
-        let until = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Ok(pid) = std::fs::read_to_string(file) {
-                return pid.trim().to_owned();
-            }
-            assert!(Instant::now() < until, "no pid in {}", file.display());
-            std::thread::sleep(TICK);
-        }
+    /// A script's wait for the [`background`] process at `pipe` to have started.
+    fn until_up(pipe: &Path) -> String {
+        format!("while [ ! -e '{}.up' ]; do sleep 0.1; done", pipe.display())
     }
 
     fn watch_guarded(script: &str, limit: Duration) -> Ended {
@@ -184,55 +184,55 @@ mod tests {
     #[test]
     fn a_timed_out_run_is_killed_with_its_process_group() {
         let dir = Scratch::new("guard-hung");
-        let (hung, orphan, own) = (dir.join("hung"), dir.join("orphan"), dir.join("own"));
-        assert!(sh(&background(&own)).status().unwrap().success());
+        let [(hung, start_hung), (orphan, start_orphan), (own, start_own)] = ["hung", "orphan", "own"].map(|name| background(&dir.join(name)));
+        assert!(sh(&start_own).status().unwrap().success());
         // what cargo starts: the hung test binary
         let test = dir.join("test.sh");
-        std::fs::write(&test, format!("{} wait", background(&hung))).unwrap();
-        let script = format!("({}); sh '{}' & wait", background(&orphan), test.display());
+        std::fs::write(&test, format!("{start_hung} wait")).unwrap();
+        let script = format!("({start_orphan}); sh '{}' & wait", test.display());
         let ended = watch_guarded(&script, Duration::from_secs(2));
         let Ended::TimedOut(_, note) = ended else { panic!("{ended:?}") };
         assert!(note.starts_with("killed it and all that was in its process group") && !note.contains("still alive"), "{note}");
-        assert!(wait_gone(&pid_in(&hung)), "the hung grandchild: {note}");
-        assert!(wait_gone(&pid_in(&orphan)), "the one whose parent had exited: {note}");
-        assert!(!gone(&pid_in(&own)), "a process of xtask's own group runs on");
+        assert!(hung.ends(), "the hung grandchild: {note}");
+        assert!(orphan.ends(), "the one whose parent had exited: {note}");
+        assert!(own.runs(), "a process of xtask's own group runs on");
     }
 
     /// As the terminal does when a process of a background group reads from it.
     #[test]
     fn a_run_whose_process_group_was_stopped_is_killed() {
         let dir = Scratch::new("guard-stopped");
-        let left = dir.join("left");
-        let script = format!("{} while [ ! -e '{}' ]; do sleep 0.1; done; kill -s TTIN 0; wait", background(&left), left.display());
+        let pipe = dir.join("left");
+        let (left, start) = background(&pipe);
+        let script = format!("{start} {}; kill -s TTIN 0; wait", until_up(&pipe));
         let ended = watch_guarded(&script, Duration::from_secs(2));
         let Ended::TimedOut(_, note) = ended else { panic!("{ended:?}") };
         assert!(note.starts_with("killed it and all that was in its process group"), "{note}");
-        assert!(wait_gone(&pid_in(&left)), "{note}");
+        assert!(left.ends(), "{note}");
     }
 
     /// The direct child has exited and been reaped, so nothing of the run could be signalled by pid.
     #[test]
     fn what_a_reaped_run_left_in_its_group_is_killed() {
         let dir = Scratch::new("guard-left");
-        let left = dir.join("left");
+        let (left, start) = background(&dir.join("left"));
         // the leftover holds the output open, so the list never ends
-        let script = background(&left).replace(">/dev/null", "");
+        let script = start.replace(">/dev/null", "");
         let Err(e) = list_run(sh(&script), Duration::from_secs(2), LIST_MAX_BYTES, true) else { panic!("it ended") };
         assert!(e.contains("killed what it left in its process group"), "{e}");
-        assert!(wait_gone(&pid_in(&left)));
+        assert!(left.ends());
     }
 
     /// When xtask dies, however it does, its end of the socket closes.
     #[test]
     fn the_run_dies_when_the_guard_hears_no_more_from_xtask() {
         let dir = Scratch::new("guard-eof");
-        let left = dir.join("left");
-        let (mut child, mut run) = spawn_contained(&mut sh(&format!("{} wait", background(&left))), true).unwrap();
-        let left = pid_in(&left);
-        assert!(!gone(&left));
+        let (left, start) = background(&dir.join("left"));
+        let (mut child, mut run) = spawn_contained(&mut sh(&format!("{start} wait")), true).unwrap();
+        assert!(left.runs());
         let guard = run.guard.as_mut().unwrap();
         drop(guard.tell.take());
-        assert!(wait_gone(&left));
+        assert!(left.ends());
         for child in [&mut child, &mut guard.child] {
             assert!(matches!(wait_for(child, AFTER_KILL), Waited::Exited(s) if s.signal() == Some(SIGKILL)));
         }
@@ -241,13 +241,39 @@ mod tests {
     #[test]
     fn what_a_finished_run_left_behind_lives_on() {
         let dir = Scratch::new("guard-done");
-        let left = dir.join("left");
-        let script = format!("{} while [ ! -e '{}' ]; do sleep 0.1; done", background(&left), left.display());
-        let ended = watch_guarded(&script, MIN);
+        let pipe = dir.join("left");
+        let (left, start) = background(&pipe);
+        let ended = watch_guarded(&format!("{start} {}", until_up(&pipe)), MIN);
         assert!(matches!(ended, Ended::Exited(s) if s.success()), "{ended:?}");
         // long enough for a guard that took its release for a kill
         std::thread::sleep(Duration::from_millis(300));
-        assert!(!gone(&pid_in(&left)));
+        assert!(left.runs());
+    }
+
+    /// Where `/proc` is another PID namespace's or no pidfd can be had, what the run started ends with
+    /// its guard's group; with no guard either it runs on, and the report says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_whose_processes_cannot_be_held_is_killed_by_its_guard_or_reported() {
+        let dir = Scratch::new("guard-blind");
+        let blind: [(&str, &mut dyn Os); 2] = [("proc", &mut OuterProc), ("pidfds", &mut NoPidfds)];
+        for (name, os) in blind {
+            let (left, start) = background(&dir.join(name));
+            let (mut child, mut run) = spawn_contained(&mut sh(&format!("{start} wait")), true).unwrap();
+            assert!(left.runs());
+            let note = kill_run_with(Some(&mut child), &mut run, os);
+            assert!(note.starts_with("killed it and all that was in its process group"), "{name}: {note}");
+            assert!(left.ends(), "{name}: {note}");
+
+            let (left, start) = background(&dir.join(&format!("{name}-unguarded")));
+            let (mut child, mut run) = spawn_contained(&mut sh(&format!("{start} wait")), false).unwrap();
+            run.unguarded = Some("refused by the test".to_owned());
+            assert!(left.runs());
+            let note = kill_run_with(Some(&mut child), &mut run, os);
+            assert!(matches!(wait_for(&mut child, AFTER_KILL), Waited::Exited(s) if s.signal() == Some(SIGKILL)), "{name}: {note}");
+            assert!(left.runs(), "{name}: {note}");
+            assert!(note.contains("weren't signalled") && note.contains("its process group wasn't killed (refused by the test)"), "{name}: {note}");
+        }
     }
 
     /// The direct child is still killed when the guard can't do it, and the report says what wasn't.

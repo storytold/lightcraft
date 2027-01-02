@@ -1274,6 +1274,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn only_processes_with_the_exact_marker_are_found() {
+        if let Err(e) = kill::proc_pids() {
+            lightcraft_testkit::skip!(System, "{e}");
+            return;
+        }
         let marker = Marker::new();
         let stale = Marker::with(std::process::id(), process_nonce() ^ 1, 0);
         let spawn = |args: &[&str], env: Option<(&str, &str)>| {
@@ -1346,14 +1350,42 @@ mod tests {
         assert!(envs.contains(&(std::ffi::OsStr::new("X"), Some(std::ffi::OsStr::new("1")))));
     }
 
-    /// Whether process `pid` is gone (or a zombie no one has reaped yet).
+    /// Whether a process a script starts runs, told by a named pipe it holds open (`3>'PATH'`) rather
+    /// than by its pid, which names another process in the `/proc` of another PID namespace.
     #[cfg(unix)]
-    pub(super) fn gone(pid: &str) -> bool {
-        #[cfg(target_os = "linux")]
-        let state = pid.parse().ok().and_then(kill::tests::state);
-        #[cfg(not(target_os = "linux"))]
-        let state = String::from_utf8_lossy(&Command::new("ps").args(["-o", "state=", "-p", pid]).output().unwrap().stdout).trim().chars().next();
-        state.is_none_or(|s| s == 'Z')
+    pub(super) struct Lifeline {
+        started: mpsc::Receiver<()>,
+        ended: mpsc::Receiver<()>,
+        seen: std::cell::Cell<bool>,
+    }
+
+    #[cfg(unix)]
+    impl Lifeline {
+        pub(super) fn new(path: &Path) -> Self {
+            assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+            let ((start, started), (end, ended)) = (mpsc::channel(), mpsc::channel());
+            let path = path.to_path_buf();
+            std::thread::spawn(move || {
+                // waits for the process to open its end
+                let mut pipe = std::fs::File::open(path).unwrap();
+                let _ = start.send(());
+                // ends once it, and whatever inherited the pipe from it, has exited
+                pipe.read_to_end(&mut Vec::new()).unwrap();
+                let _ = end.send(());
+            });
+            Self { started, ended, seen: std::cell::Cell::new(false) }
+        }
+
+        /// Whether it started (waited for) and hasn't ended.
+        pub(super) fn runs(&self) -> bool {
+            self.seen.set(self.seen.get() || self.started.recv_timeout(Duration::from_secs(10)).is_ok());
+            self.seen.get() && self.ended.try_recv().is_err()
+        }
+
+        /// Whether it started and ended, waited for.
+        pub(super) fn ends(&self) -> bool {
+            self.ended.recv_timeout(Duration::from_secs(10)).is_ok()
+        }
     }
 
     #[cfg(unix)]
@@ -1362,18 +1394,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[cfg(unix)]
-    pub(super) fn wait_gone(pid: &str) -> bool {
-        let until = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < until {
-            if gone(pid) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        false
     }
 
     #[cfg(unix)]
@@ -1387,14 +1407,15 @@ mod tests {
     #[test]
     fn a_hung_binary_is_killed_with_the_processes_it_started_and_named() {
         let dir = scratch("hung");
-        let pidfile = dir.join("grandchild.pid");
+        let pipe = dir.join("grandchild");
+        let grandchild = Lifeline::new(&pipe);
         // a "test binary" that reports one test, warns about another, starts a grandchild and hangs;
         // `sh -c SCRIPT --list` (how the report lists the tests) sets $0 to `--list`
         let script = format!(
             "case \"$0\" in --list) printf 'a: test\\nb: test\\nc: test\\n\\n3 tests, 0 benchmarks\\n'; exit;; esac; \
              printf 'running 3 tests\\ntest a ... ok\\ntest b has been running for over 60 seconds\\n'; \
-             sleep 300 & echo $! > '{}'; wait",
-            pidfile.display()
+             sleep 300 3>'{}' & wait",
+            pipe.display()
         );
         let t = Instant::now();
         let mut shown = Vec::new();
@@ -1405,8 +1426,7 @@ mod tests {
         let killed = if needs_guard() { "all that was in its process group" } else { "the 1 process(es) it started" };
         assert!(shown.starts_with(&format!("timed out after 2 s: fake (sh)\n  killed it and {killed}")), "{shown}");
         assert!(shown.contains("no result from 1 other test(s) of 3") && shown.ends_with("(0 for none)"), "c, from --list: {shown}");
-        let grandchild = std::fs::read_to_string(&pidfile).unwrap();
-        assert!(wait_gone(grandchild.trim()), "the sleep it started was killed too");
+        assert!(grandchild.ends(), "the sleep it started was killed too");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1414,14 +1434,14 @@ mod tests {
     #[test]
     fn a_process_that_outlived_its_parent_is_killed_too() {
         let dir = scratch("orphan");
-        let pidfile = dir.join("orphan.pid");
+        let pipe = dir.join("orphan");
+        let orphan = Lifeline::new(&pipe);
         // the subshell starts a sleep and exits: the sleep is reparented, no longer a descendant
-        let script = format!("case \"$0\" in --list) exit;; esac; (sleep 300 & echo $! > '{}'); sleep 300", pidfile.display());
+        let script = format!("case \"$0\" in --list) exit;; esac; (sleep 300 3>'{}' &); sleep 300", pipe.display());
         let mut shown = Vec::new();
         let err = test_binary(sh(&script), "fake (sh)", Some(Duration::from_secs(1)), &mut shown).unwrap_err();
         assert!(err.starts_with("timed out after 1 s"), "{err}");
-        let orphan = std::fs::read_to_string(&pidfile).unwrap();
-        assert!(wait_gone(orphan.trim()), "the reparented sleep was found by its marker and killed: {shown:?}");
+        assert!(orphan.ends(), "the reparented sleep was found by its marker and killed: {shown:?}");
         let killed = shown.get(1).cloned().unwrap_or_default();
         assert!(needs_guard() || (killed.contains("2 process(es)") && killed.contains("reparented ones too")), "{killed}");
         assert!(!killed.contains("still alive"), "{killed}");
@@ -1448,14 +1468,14 @@ mod tests {
     #[test]
     fn a_list_run_that_hangs_is_bounded_and_killed() {
         let dir = scratch("list");
-        let pidfile = dir.join("list.pid");
+        let pipe = dir.join("list");
+        let started = Lifeline::new(&pipe);
         // closes its stdout, so the output is done, but never exits
-        let script = format!("exec >&-; sleep 300 & echo $! > '{}'; wait", pidfile.display());
+        let script = format!("exec >&-; sleep 300 3>'{}' & wait", pipe.display());
         let t = Instant::now();
         assert!(list_tests(sh(&script), Duration::from_secs(1), LIST_MAX_BYTES).is_none());
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
-        assert!(wait_gone(pid.trim()), "what it started was killed");
+        assert!(started.ends(), "what it started was killed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1465,19 +1485,17 @@ mod tests {
     #[test]
     fn what_an_exited_list_run_left_behind_is_killed() {
         let dir = scratch("list-left");
-        let (hung, cut) = (dir.join("hung.pid"), dir.join("cut.pid"));
-        let script = format!("sleep 300 & echo $! > '{}'; exit 0", hung.display());
+        let (hung, cut) = (dir.join("hung"), dir.join("cut"));
+        let (hung_sleep, cut_sleep) = (Lifeline::new(&hung), Lifeline::new(&cut));
+        let script = format!("sleep 300 3>'{}' & exit 0", hung.display());
         let t = Instant::now();
         assert!(list_tests(sh(&script), Duration::from_secs(1), LIST_MAX_BYTES).is_none(), "its output never ended");
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-        let pid = std::fs::read_to_string(&hung).unwrap();
-        assert!(wait_gone(pid.trim()), "the sleep holding its output was killed");
+        assert!(hung_sleep.ends(), "the sleep holding its output was killed");
         // the same when the output is cut short
-        let script =
-            format!("sleep 300 & echo $! > '{}'; i=0; while [ $i -lt 1000 ]; do echo \"t$i: test\"; i=$((i+1)); done; exit 0", cut.display());
+        let script = format!("sleep 300 3>'{}' & i=0; while [ $i -lt 1000 ]; do echo \"t$i: test\"; i=$((i+1)); done; exit 0", cut.display());
         assert!(list_tests(sh(&script), MIN, 1000).is_some_and(|l| l.cut));
-        let pid = std::fs::read_to_string(&cut).unwrap();
-        assert!(wait_gone(pid.trim()), "the sleep of a cut list was killed");
+        assert!(cut_sleep.ends(), "the sleep of a cut list was killed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1536,18 +1554,18 @@ mod tests {
         assert_eq!(run_cargo_tests(sh(script), Some(Duration::from_millis(500))), Ok(()));
 
         let dir = scratch("cargo");
-        let pidfile = dir.join("binary.pid");
+        let pipe = dir.join("binary");
+        let binary = Lifeline::new(&pipe);
         let script = format!(
             "echo '     Running tests/it/main.rs (target/debug/deps/it-2)' >&2; \
-             sh -c 'echo running 2 tests; printf \"test slow ... \"; sleep 300' & echo $! > '{}'; wait",
-            pidfile.display()
+             sh -c 'echo running 2 tests; printf \"test slow ... \"; sleep 300' 3>'{}' & wait",
+            pipe.display()
         );
         let mut shown = Vec::new();
         let err = cargo_tests(sh(&script), Some(Duration::from_secs(2)), &mut shown).unwrap_err();
         assert!(shown.first().is_some_and(|l| l.starts_with("timed out after 2 s: tests/it/main.rs")), "{shown:?}");
         assert_eq!(err, "timed out after 2 s (still running: slow): tests/it/main.rs (target/debug/deps/it-2)");
-        let binary = std::fs::read_to_string(&pidfile).unwrap();
-        assert!(wait_gone(binary.trim()), "the test binary cargo started was killed too");
+        assert!(binary.ends(), "the test binary cargo started was killed too");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
