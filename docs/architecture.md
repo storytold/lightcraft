@@ -95,8 +95,8 @@ always cause (`HARDWARE_SKIPS` in `xtask/src/ci_report.rs`); a run that passed w
 `skipped`, with their count and reasons: tests that skip on the GPU and pass are no GPU coverage. A
 backend run's tests write to a skip log of its own (under `target/ci/runs`, which no other run truncates or
 removes); one that can't be created or read, or is gone after the run, also makes it `skipped`; a skip the tests couldn't write to the
-log is not seen. The `gpu-backends` step itself fails only when a run fails, as skips don't fail other
-steps. This is report schema 2: in schema 1, a hardware `ok` only meant that the tests passed.
+log is not seen. The `gpu-backends` step itself fails only when a run fails; its skips only mark the
+backend `skipped` (unlike `gpu-software`, below). This is report schema 2: in schema 1, a hardware `ok` only meant that the tests passed.
 
 When the probe finds only a software adapter, the `gpu-software` step reruns the workspace build's
 `lightcraft-gpu` test binaries on it with `LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1`: in a full `ci`, on test

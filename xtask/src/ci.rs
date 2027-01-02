@@ -543,7 +543,9 @@ fn gpu_software(
         eprintln!("nothing to run: {why}");
         if unchecked && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
             // a runner image without its software adapter would otherwise pass with no GPU test run
-            eprintln!("::warning::gpu-software did not run: {why}, and the pipeline has no GPU, so no CPU ↔ GPU equivalence test ran");
+            eprintln!(
+                "::warning::gpu-software did not run: {why}, and the pipeline did not report a GPU, so the CPU ↔ GPU equivalence tests may not have run anywhere"
+            );
         }
         *run_record.borrow_mut() = serde_json::json!({"status": "not run", "reason": why});
         return Ok(());
