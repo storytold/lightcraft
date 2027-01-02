@@ -753,6 +753,7 @@ pub(crate) fn preview_only_panel_notice(app: &mut LightcraftApp, ui: &mut egui::
 #[derive(Default)]
 pub(super) struct HeaderClicks {
     pub(super) auto: bool,
+    pub(super) fix: bool,
     pub(super) bw: bool,
     pub(super) hdr: bool,
     pub(super) reset: bool,
@@ -760,8 +761,8 @@ pub(super) struct HeaderClicks {
 
 /// The Edit header's buttons: Auto, B&W and HDR on the left, Reset on the right. A button that doesn't fit on the
 /// row starts the next one (long translations in a narrow panel, such as German *Zurücksetzen* beside HDR), so none
-/// covers another; Reset stays right-aligned on whichever row it lands.
-pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: &str) -> HeaderClicks {
+/// covers another. Auto Fix uses the space beside Reset when Reset wraps and the two fit together.
+pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: &str, fixing: bool) -> HeaderClicks {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let between = gap.item;
     let mut clicks = HeaderClicks::default();
@@ -784,7 +785,15 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
         row.push(i);
     }
     rows.push(row);
-    let reset_on_last = used + between + crate::widgets::text_button_size(ui, "Reset") <= avail;
+    let reset_width = crate::widgets::text_button_size(ui, "Reset");
+    let reset_on_last = used + between + reset_width <= avail;
+    let fix = crate::button::Button::new("Auto Fix")
+        .icon(Icon::Wand)
+        .small()
+        .busy(fixing)
+        .widget("button:fix")
+        .tooltip("Correct light and colour cast in one step");
+    let share_reset = !reset_on_last && fix.desired_size(ui).x + between + reset_width <= avail;
     let reset = |ui: &mut egui::Ui, clicks: &mut HeaderClicks| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             clicks.reset = crate::widgets::text_button_quiet(ui, "reset", crate::i18n::tr("Reset"), false).on_hover_text(reset_tip).clicked();
@@ -797,14 +806,25 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = between;
+            // Match widths when the longest translated label fits every slot. Otherwise
+            // keep natural widths so short labels can give the longest one room.
+            let room = if r == last && reset_on_last { avail - reset_width - between } else { avail };
+            let slot = ((room + between) / row.len() as f32 - between).floor();
+            let equal = row.iter().all(|&i| crate::widgets::text_button_size(ui, left[i].1) <= slot);
             for &i in row {
                 let (id, label, active) = left[i];
-                let mut resp = crate::widgets::text_button(ui, id, crate::i18n::tr(label), active);
-                if id == "hdr" {
-                    // HDR editing, next to B&W as Lightroom has it
-                    resp = resp.on_hover_text(crate::i18n::tr("Edit in HDR: highlights above SDR white, for HDR exports and displays"));
-                }
-                let clicked = resp.clicked();
+                let label = crate::i18n::tr(label);
+                let resp = if equal {
+                    crate::widgets::text_button_wide(ui, id, label, active, slot)
+                } else {
+                    crate::widgets::text_button(ui, id, label, active)
+                };
+                let help = crate::i18n::tr(match id {
+                    "auto" => "Adjust light and color for each selected photo. White balance stays unchanged.",
+                    "bw" => "Toggle black and white. The selected profile stays active.",
+                    _ => "Edit in HDR: highlights above SDR white, for HDR exports and displays",
+                });
+                let clicked = resp.on_hover_text(help).clicked();
                 match id {
                     "auto" => clicks.auto = clicked,
                     "bw" => clicks.bw = clicked,
@@ -816,9 +836,19 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
             }
         });
     }
-    if !reset_on_last {
-        ui.add_space(gap.row);
-        ui.horizontal(|ui| reset(ui, &mut clicks));
+    ui.add_space(gap.row);
+    if share_reset {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = between;
+            clicks.fix = fix.min_width((avail - reset_width - between).floor()).show(ui).clicked();
+            reset(ui, &mut clicks);
+        });
+    } else {
+        if !reset_on_last {
+            ui.horizontal(|ui| reset(ui, &mut clicks));
+            ui.add_space(gap.row);
+        }
+        clicks.fix = fix.min_width(avail).show(ui).clicked();
     }
     clicks
 }
@@ -835,6 +865,26 @@ pub(super) fn reset_tip(keymap: &crate::shortcuts::Keymap, mac: bool) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B&W toggles the treatment even when the profile itself keeps the photo monochrome.
+    #[test]
+    fn edit_header_bw_help_explains_that_the_profile_stays_active() {
+        use std::time::Duration;
+
+        let timeout = Duration::from_secs(20);
+        for (id, bw) in [("lc.mono", false), ("lc.bw.mono-rich", true), ("lc.color", false), ("lc.color", true)] {
+            let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+            let mut h = crate::headless::Headless::new(app, [1180.0, 800.0], 1.0);
+            h.app.run("develop.profile", json!({"id": id})).unwrap();
+            h.app.run("develop.treatment", json!({"bw": bw})).unwrap();
+            let setup = h.request("ui.set", json!({"view": "detail", "right": "edit"}), timeout);
+            assert_eq!(setup["ok"], true, "{setup}");
+            let hover = h.request("ui.hoverWidget", json!({"id": "button:bw"}), timeout);
+            assert_eq!(hover["ok"], true, "{hover}");
+            assert!(h.step_until(timeout, |h| h.painted_text().iter().any(|t| t.contains("selected profile"))), "{id}, bw={bw}");
+            assert!(!h.painted_text().iter().any(|t| t.contains("Restore color")), "{id}, bw={bw}");
+        }
+    }
 
     /// The Edit header's buttons never cover each other or run past the panel, in any language: a button that doesn't
     /// fit starts the next row, and Reset stays right-aligned. Before, Reset covered HDR in 11 of the 18 languages at
@@ -855,7 +905,7 @@ mod tests {
                     let raw = crate::headless::HeadlessView::raw_input(vec2(width, 200.0), 1.0, frame as f64 / 60.0, vec![]);
                     let mut out = ctx.run_ui(raw, |ui| {
                         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                            header_buttons(ui, false, false, "");
+                            header_buttons(ui, false, false, "", false);
                         });
                     });
                     out.textures_delta.clear();
@@ -863,7 +913,10 @@ mod tests {
                 }
                 let get = |id: &str| rects.iter().find(|(i, _)| i == id).map(|(_, r)| *r).unwrap();
                 let buttons = ["button:auto", "button:bw", "button:hdr", "button:reset"].map(get);
+                let fix = get("button:fix");
+                assert!(fix.right() <= width + 0.5, "{locale:?} {width}: Auto Fix past the edge: {fix:?}");
                 for (i, a) in buttons.iter().enumerate() {
+                    assert!(!a.intersects(fix.shrink(0.5)), "{locale:?} {width}: {a:?} overlaps Auto Fix {fix:?}");
                     assert!(a.right() <= width + 0.5, "{locale:?} {width}: button {i} past the edge: {a:?}");
                     for b in &buttons[i + 1..] {
                         assert!(!a.intersects(b.shrink(0.5)), "{locale:?} {width}: {a:?} overlaps {b:?}");
@@ -872,6 +925,9 @@ mod tests {
                 let [_, _, hdr, reset] = buttons;
                 assert!((reset.right() - width).abs() < 0.5, "{locale:?} {width}: Reset stays right-aligned: {reset:?}");
                 if reset.top() > hdr.top() {
+                    if locale == Locale::En && width == 200.0 {
+                        assert!((reset.center().y - fix.center().y).abs() < 1.0, "avoid a row with only Reset when both fit");
+                    }
                     wrapped.push((locale, width));
                 }
             }

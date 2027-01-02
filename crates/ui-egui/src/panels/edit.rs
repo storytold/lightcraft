@@ -367,7 +367,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     );
     egui::Frame::NONE.inner_margin(panel_margin(gap.item, gap.section)).show(ui, |ui| {
         let tip = reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac);
-        let clicks = header_buttons(ui, crate::is_bw(&d), d.hdr.enabled, &tip);
+        let clicks = header_buttons(ui, crate::is_bw(&d), d.hdr.enabled, &tip, app.tasks.is_running("Auto Fix"));
         if clicks.auto {
             let _ = app.run("develop.auto", json!({}));
             app.toast(ui.ctx(), crate::i18n::tr("Auto settings applied"));
@@ -379,17 +379,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let _ = app.run("develop.hdr", json!({"enabled": !d.hdr.enabled}));
         }
         reset_clicked = clicks.reset;
-        // Auto Fix (#4856) on a row of its own: one more header button would push Reset onto a second row.
-        // The wand and a wider button make it the panel's one-click start, not one more toggle.
-        ui.add_space(6.0);
-        if crate::button::Button::new("Auto Fix")
-            .icon(Icon::Wand)
-            .small()
-            .widget("button:fix")
-            .tooltip("Correct light and colour cast in one step")
-            .show(ui)
-            .clicked()
-        {
+        if clicks.fix {
             // (a second one while the first runs is refused: say so, as the white balance picker does)
             if let Err(e) = app.run("develop.autoFix", json!({})) {
                 app.toast(ui.ctx(), e);
