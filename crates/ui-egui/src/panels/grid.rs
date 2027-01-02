@@ -927,7 +927,8 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     p.text(pos2(x + gw + 10.0, r.center().y), Align2::LEFT_CENTER, count, Tokens::role(ui, TypeRole::Label), t.text_dim);
     if resp.is_some_and(|resp| resp.clicked()) {
         let group: Vec<u64> = ids[run.start..(run.start + run.count).min(ids.len())].iter().map(|p| p.0).collect();
-        let m = ui.input(|i| i.modifiers);
+        // as held at the release, like a click on a photo (see `cell_interaction`)
+        let m = super::detail::release_event(ui).map_or_else(|| ui.input(|i| i.modifiers), |(_, held)| held);
         let mode = if m.command || m.shift { "add" } else { "replace" };
         let _ = app.run("library.select", json!({"ids": group, "mode": mode}));
     }
