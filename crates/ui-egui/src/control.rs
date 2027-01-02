@@ -121,6 +121,21 @@ impl ControlRequest {
     }
 }
 
+/// Answer an unread request while the host is closing on device loss. Record Quit before
+/// acknowledging it, so a reply cannot race the host's recovery decision.
+pub fn answer_while_closing(req: ControlRequest, on_quit: impl FnOnce()) {
+    if !req.take() {
+        return;
+    }
+    let reply = if asks_to_quit(&req) {
+        on_quit();
+        success(Value::Null)
+    } else {
+        failure(format!("{}: not run: the window's GPU device was lost and LightCraft's window is closing", req.method))
+    };
+    let _ = req.reply.send(reply);
+}
+
 pub enum Outcome {
     Done(Value),
     /// Answered later, by whoever holds the request's `reply` (a task that is still running).
@@ -186,6 +201,10 @@ fn rect_json(r: egui::Rect) -> Value {
 
 pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
     let r = ctx.content_rect();
+    // `perf.gpu` and `perf.gpuReason` from one look at a late render, so they agree (`ready` first: `in_use`
+    // would wait for a device still being created)
+    let gpu_in_use = lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::in_use();
+    let gpu_reason = lightcraft_engine::gpu::unavailable_reason();
     json!({
         "ui": serde_json::to_value(&app.ui).unwrap_or_default(),
         "window": [r.width(), r.height()],
@@ -199,7 +218,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "activeMask": app.session.active_mask,
         "widgetCount": app.widgets.len(),
         "localExpansion": crate::panels::left::local_expansion_status(app, ctx),
-        "perf": {"viewFollowed": app.session.view_followed, "viewWorkedOut": app.session.view_worked_out, "viewKept": app.session.view_kept, "frameMs": app.perf.frame_ms, "logicMs": app.perf.logic_ms, "updateMs": app.perf.update_ms, "maxUpdateMs": app.perf.max_update_ms, "fps": app.perf.fps, "lastRenderMs": app.renderer.last_main_ms, "renderQueue": app.renderer.queued(), "rendersInFlight": app.renderer.in_flight(), "pendingSlots": app.renderer.pending_slots(), "mergeRunning": app.merge.busy(), "lastMerge": app.merge.last_result, "rendersDone": app.renderer.completed, "thumbTextures": app.renderer.thumb_textures(), "thumbsMade": app.renderer.thumbs_made, "variantTextures": app.renderer.variant_textures(), "gpu": (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten(), "gpuReason": lightcraft_engine::gpu::unavailable_reason(), "gpuFallback": lightcraft_engine::gpu::last_fallback(), "gpuWindowDevice": lightcraft_engine::gpu::on_window_device(), "screenTextures": app.renderer.has_screen_textures(), "mainOnGpu": app.renderer.textures.get(&crate::render::Slot::Main).is_some_and(|t| t.native.is_some()), "loupeSteps": app.loupe_timing.to_json(), "previewCache": preview_cache_json(app)},
+        "perf": {"viewFollowed": app.session.view_followed, "viewWorkedOut": app.session.view_worked_out, "viewKept": app.session.view_kept, "frameMs": app.perf.frame_ms, "logicMs": app.perf.logic_ms, "updateMs": app.perf.update_ms, "maxUpdateMs": app.perf.max_update_ms, "fps": app.perf.fps, "lastRenderMs": app.renderer.last_main_ms, "renderQueue": app.renderer.queued(), "rendersInFlight": app.renderer.in_flight(), "pendingSlots": app.renderer.pending_slots(), "mergeRunning": app.merge.busy(), "lastMerge": app.merge.last_result, "rendersDone": app.renderer.completed, "thumbTextures": app.renderer.thumb_textures(), "thumbsMade": app.renderer.thumbs_made, "variantTextures": app.renderer.variant_textures(), "gpu": (gpu_reason.is_none() && gpu_in_use).then(lightcraft_engine::gpu::adapter_name).flatten(), "gpuReason": gpu_reason, "gpuFallback": lightcraft_engine::gpu::last_fallback(), "gpuWindowDevice": lightcraft_engine::gpu::on_window_device(), "screenTextures": app.renderer.has_screen_textures(), "mainOnGpu": app.renderer.textures.get(&crate::render::Slot::Main).is_some_and(|t| t.native.is_some()), "loupeSteps": app.loupe_timing.to_json(), "previewCache": preview_cache_json(app)},
         "loupe": app.loupe_shown.map(|(p, src)| json!({
             "photo": p.0,
             "source": src,
@@ -733,6 +752,26 @@ fn cancel_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
     ok(Value::Null)
 }
 
+/// The methods that run a command named in their params ([`execute`]).
+fn runs_a_command(method: &str) -> bool {
+    matches!(
+        method,
+        "engine.execute"
+            | "ui.menu.invoke"
+            | "command"
+            | "engine.executeWithFileTypes"
+            | "engine.executeWithTrash"
+            | "engine.executeWithColorArea"
+            | "engine.executeWithClippingEnd"
+    )
+}
+
+/// Whether `req` asks LightCraft to quit, as [`handle`] would run it: the `app.quit` method, or the Quit
+/// LightCraft command (`app.quit`) run like any other command.
+pub(crate) fn asks_to_quit(req: &ControlRequest) -> bool {
+    req.method == "app.quit" || (runs_a_command(&req.method) && command_request(req).is_ok_and(|(id, _)| id == "app.quit"))
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -741,13 +780,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
-        "engine.execute"
-        | "ui.menu.invoke"
-        | "command"
-        | "engine.executeWithFileTypes"
-        | "engine.executeWithTrash"
-        | "engine.executeWithColorArea"
-        | "engine.executeWithClippingEnd" => execute(app, ctx, req),
+        method if runs_a_command(method) => execute(app, ctx, req),
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.menu.tree" => {
@@ -865,6 +898,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // (an eyedropper armed by this request samples the mask's first Color Range, not an earlier pick's; one
                     // that another panel has put away keeps its target through a request that doesn't arm it)
                     u.color_range_target = app.ui.color_range_target.clone().filter(|_| app.ui.tool == "colorRange" || u.tool != "colorRange");
+                    if app.ui.tool == "gradingPicker" {
+                        u.grading_pick_target = app.ui.grading_pick_target;
+                    }
+                    u.cancel_stale_grading_pick(&app.session);
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;
@@ -898,21 +935,28 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.mask_curve_drag = app.ui.mask_curve_drag.take();
                     u.keep_picked_aspect(&app.ui);
                     u.scope_region = app.ui.scope_region;
+                    u.pixel_pins = std::mem::take(&mut app.ui.pixel_pins);
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
+                    app.cancel_stale_spot_stroke();
                     // it may change what the views show; a hidden window needs a pass to tell
                     app.full_demand_stale = true;
                     app.end_stale_mask_preview();
+                    // now, as after a command: the next request can act on the selection before a frame is drawn
+                    let selected = crate::panels::compare::deselect_hidden(app);
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn
                         app.ui.note_right();
                     }
                     crate::i18n::set_language(app.ui.language);
                     ctx.request_repaint();
-                    ok(serde_json::to_value(&app.ui).unwrap_or_default())
+                    match selected {
+                        Ok(()) => ok(serde_json::to_value(&app.ui).unwrap_or_default()),
+                        Err(e) => err(e),
+                    }
                 }
                 Err(e) => err(e),
             }
@@ -985,7 +1029,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
         }
         "app.quit" => {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            app.close_to_quit(ctx);
             ok(Value::Null)
         }
         other => err(format!("unknown method `{other}`")),
@@ -1030,7 +1074,7 @@ fn export_here(
     let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
     let items = prepare_batch(&mut app.session, ids, opts)?;
     let single = items.len() == 1;
-    let PublishedBatch { files, history } =
+    let PublishedBatch { files, history, .. } =
         run_batch_with_history(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true);
     let not_saved = app.session.record_history_exports(history).err().map(|e| e.to_string());
     if let Some(error) = &not_saved {
@@ -1104,7 +1148,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             None => app.session.after_export(&opts)?,
         };
         let (files, not_saved) = export_here(app, &ids, &opts, &to)?;
-        let mut out = json!({"files": files});
+        let mut out = json!({"files": files, "counts": lightcraft_engine::export::counts(&files)});
         if let Some(error) = not_saved {
             out["notSaved"] = json!(error);
         }

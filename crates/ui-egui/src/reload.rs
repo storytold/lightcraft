@@ -69,6 +69,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     let flag = cancel.clone();
     let stopped = cancel.clone();
     let upgrade = reload::upgrade_job(&mut app.session, &items);
+    let params = p.clone();
     let work = move |task: lightcraft_engine::activity::TaskHandle| {
         let total = items.len() as u64;
         task.progress(0, total);
@@ -90,6 +91,10 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
         let mut still_damaged = false;
         let mut failed = None;
         let mut held = None;
+        // the interaction the call named may have ended while the files were read (issue #7246)
+        if let Err(e) = app.check_interaction("photo.reload", &params) {
+            return report_error(app, ctx, e.message);
+        }
         // as the command: one undo step, the durable save and the automatic XMP sidecar write
         if let Err(e) = app.session.execute_fn("photo.reload", |s| {
             let out = reload::apply(s, items, results)?;

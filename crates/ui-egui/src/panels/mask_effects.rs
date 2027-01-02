@@ -10,7 +10,7 @@ use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Sense, vec2};
 use lightcraft_develop::Mask;
-use lightcraft_engine::cmd::mask_effects::{self as fx, FIELDS, MaskEffect};
+use lightcraft_engine::cmd::mask_effects::{self as fx, FIELDS, MIXER_FIELD, MaskEffect};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -24,13 +24,14 @@ use super::masking::controls::{Fill, Hit, measuring};
 pub fn field_label(k: &str) -> &'static str {
     match k {
         "color_hue" | "color_sat" => "Color",
+        MIXER_FIELD => "Color Mixer",
         _ => super::masking::LOCAL.iter().find(|s| s.id == k).map_or("", |s| s.label),
     }
 }
 
 /// The choices of the New Effect Preset checklist: each slider once (Color = hue + saturation).
 fn checklist() -> Vec<&'static str> {
-    FIELDS.iter().copied().filter(|k| *k != "color_hue").collect()
+    FIELDS.iter().copied().filter(|k| *k != "color_hue").chain([MIXER_FIELD]).collect()
 }
 
 /// "Exposure +0.50 · Clarity −20" — what an effect sets, for the lists.
@@ -48,6 +49,9 @@ pub fn summary(e: &MaskEffect) -> String {
             }
         })
         .collect();
+    if e.mixer.is_some() {
+        parts.push(crate::i18n::tr("Color Mixer").to_string());
+    }
     if e.with_amount {
         parts.push(format!("{} {:.0}", crate::i18n::tr("Amount"), e.adjust.amount));
     }
@@ -237,7 +241,7 @@ pub fn effect_row(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask) {
                 egui::Label::new(egui::RichText::new(crate::i18n::tr("Effect")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_label))
                     .selectable(false),
             );
-            let current = fx::matching_effect(&app.session, &mask.adjust);
+            let current = fx::matching_effect(&app.session, mask);
             let label = current.as_deref().map(display_name).unwrap_or_else(|| crate::i18n::tr("Custom").to_string());
             let font = Tokens::role(ui, TypeRole::Label);
             let r = crate::widgets::dropdown(ui, "maskEffect", &label, font, t.text);
@@ -375,7 +379,10 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
     let mut close = false;
     if action(ui, "maskEffectMenu:reset", "Reset Sliders", true, true).clicked {
         let zero: serde_json::Map<String, Value> = FIELDS.iter().map(|k| (k.to_string(), json!(0.0))).collect();
-        let _ = app.run("mask.adjust", json!({"id": mask.id, "values": zero}));
+        if let Err(error) = app.run("mask.adjust", json!({"id": mask.id, "values": zero, "resetMixer": true})) {
+            app.toast_error(ui.ctx(), error);
+            return true;
+        }
         if let Some(tool) = fx::mask_tool(mask) {
             let _ = app.run("mask.toolEffect", json!({"tool": tool}));
         }
@@ -416,7 +423,7 @@ fn preview(app: &mut LightcraftApp, mask: &Mask, name: &str) {
     let Some(d) = app.session.develop_of(id) else { return };
     let mut d = (*d).clone();
     let Some(m) = d.masks.iter_mut().find(|m| m.id == mask.id) else { return };
-    m.adjust = e.apply(&m.adjust);
+    e.apply_to(m);
     app.hover_preview = Some(crate::HoverPreview { label: crate::i18n::tr_format!("Effect: {name}", name = display_name(name)), settings: d });
 }
 
@@ -640,12 +647,12 @@ pub fn save_body(
         });
     }
     ui.label(egui::RichText::new(crate::i18n::tr("Settings to include")).color(t.text_dim));
-    let adjust = app
+    let changed = app
         .session
         .active()
         .and_then(|id| app.session.develop_of(id))
-        .and_then(|d| app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid).map(|m| m.adjust)));
-    let changed = adjust.as_ref().map(fx::changed_fields).unwrap_or_default();
+        .and_then(|d| app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid).map(fx::changed_mask_fields)))
+        .unwrap_or_default();
     let list = checklist();
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{FieldLayout, LabelKind, SideLabel};

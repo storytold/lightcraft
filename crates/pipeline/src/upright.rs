@@ -959,6 +959,33 @@ pub fn needs_resolution(s: &DevelopSettings) -> bool {
     !matches!(g.upright, Upright::Off | Upright::Guided) && g.upright_transform.is_none() && s.section_enabled("geometry")
 }
 
+/// The correction that [`resolve`] works out for settings that only name an automatic mode, for whoever has to know how the
+/// render laid out the photo.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Solved {
+    /// [`Self::settings_key`] of the settings it was worked out for.
+    settings: u64,
+    pub transform: Homography,
+}
+
+impl Solved {
+    /// `None` when a render of `src` with `s` has nothing to work out.
+    pub fn of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Self> {
+        needs_resolution(s).then(|| Self { settings: Self::settings_key(s), transform: auto_transform(src, info, s, s.geometry.upright) })
+    }
+
+    /// Whether a render with `s` works out this one too, from the same picture.
+    pub fn fits(&self, s: &DevelopSettings) -> bool {
+        needs_resolution(s) && self.settings == Self::settings_key(s)
+    }
+
+    fn settings_key(s: &DevelopSettings) -> u64 {
+        let mut read = DevelopSettings { optics: s.optics, orientation: s.orientation, ..Default::default() };
+        read.geometry.upright = s.geometry.upright;
+        read.hash64() ^ u64::from(s.section_enabled("optics"))
+    }
+}
+
 /// Fill in a missing automatic Upright transform (settings from XMP/CLI that name a mode but carry no analysis).
 pub fn resolve<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings) -> Cow<'a, DevelopSettings> {
     if !needs_resolution(s) {

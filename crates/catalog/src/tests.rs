@@ -1,3 +1,5 @@
+pub(crate) mod dedup;
+
 use std::sync::Arc;
 
 use lightcraft_develop::DevelopSettings;
@@ -191,6 +193,55 @@ fn albums_and_folders() {
     assert!(c.photo(a).is_none() && c.album(al).unwrap().photos.is_empty());
     c.apply(inv).unwrap();
     assert!(c.photo(a).is_some() && c.album(al).unwrap().photos == vec![a]);
+}
+
+/// Issue #6868: deleting an original photo permanently promotes its oldest surviving virtual copy
+/// by `PhotoId`, including copies in Recently Deleted, and points the remaining copies at it,
+/// all in one undoable batch.
+#[test]
+fn deleting_an_original_promotes_its_oldest_surviving_virtual_copy_and_undoes() {
+    let mut c = Catalog::new();
+    let add_copy = |c: &mut Catalog, src: PhotoId, name: &str, deleted: bool| {
+        let id = c.alloc_photo_id();
+        let mut v = (**c.photo(src).unwrap()).clone();
+        v.id = id;
+        v.copy_of = Some(src);
+        v.copy_name = Some(name.into());
+        v.deleted = deleted;
+        c.apply(Op::AddPhoto { photo: Box::new(v) }).unwrap();
+        id
+    };
+    let orig = photo(&mut c, "orig.jpg", "2026-05-01T10:00:00");
+    let c1 = add_copy(&mut c, orig, "Copy 1", false);
+    let c2 = add_copy(&mut c, orig, "Copy 2", false);
+    let other = photo(&mut c, "other.jpg", "2026-05-02T10:00:00");
+    let other_copy = add_copy(&mut c, other, "Copy 1", false);
+
+    // Single permanent delete: oldest copy (c1) becomes the photo; c2 points at c1.
+    let before = c.to_snapshot();
+    let inv = c.apply(c.delete_permanently_ops(orig)).unwrap();
+    assert!(c.photo(orig).is_none());
+    let p1 = c.photo(c1).unwrap();
+    assert_eq!((p1.copy_of, p1.copy_name.as_deref()), (None, None));
+    let p2 = c.photo(c2).unwrap();
+    assert_eq!((p2.copy_of, p2.copy_name.as_deref()), (Some(c1), Some("Copy 2")));
+    let po = c.photo(other_copy).unwrap();
+    assert_eq!((po.copy_of, po.copy_name.as_deref()), (Some(other), Some("Copy 1")));
+    c.apply(inv).unwrap();
+    assert_eq!(c.to_snapshot(), before);
+
+    // Batch permanent delete of orig + c1 when c2 is trashed and c3 is live: c2 is promoted.
+    let c3 = add_copy(&mut c, orig, "Copy 3", false);
+    c.apply(Op::SetDeleted { id: c2, deleted: true, deleted_at: None }).unwrap();
+    let before_batch = c.to_snapshot();
+    let inv_batch = c.apply(c.delete_photos_permanently_ops(&[orig, c1])).unwrap();
+    assert!(c.photo(orig).is_none() && c.photo(c1).is_none());
+    let p2 = c.photo(c2).unwrap();
+    assert_eq!((p2.copy_of, p2.copy_name.as_deref(), p2.deleted), (None, None, true));
+    let p3 = c.photo(c3).unwrap();
+    assert_eq!((p3.copy_of, p3.copy_name.as_deref()), (Some(c2), Some("Copy 3")));
+    c.apply(inv_batch).unwrap();
+    assert_eq!(c.to_snapshot(), before_batch);
 }
 
 #[test]
@@ -474,10 +525,10 @@ fn snapshot_and_log_replay() {
         log.push_str(&Catalog::op_to_log_line(&op));
         c.apply(op).unwrap();
     }
-    let mut r = Catalog::from_snapshot(&snap0).unwrap();
     // torn last line is tolerated
     let torn = format!("{log}{{\"op\":\"setRat");
-    assert_eq!(r.replay(&torn).unwrap(), 3);
+    let (r, replayed) = Catalog::from_snapshot_and_log(&snap0, &torn).unwrap();
+    assert_eq!(replayed, 3);
     assert_eq!(r.to_snapshot(), c.to_snapshot());
     assert!(Catalog::from_snapshot("{nope").is_err());
 }
@@ -659,6 +710,45 @@ fn folder_identity_ignores_spelling() {
     assert!(!folder_within("D:/Example/Photos2", "D:/Example/Photos"));
     assert!(folder_within("/a/b", "/"));
     assert!(folder_within("C:\\x", "c:\\"));
+}
+
+/// A sidecar can name tens of thousands of faces on one photo: each name is still kept once, as
+/// first seen and in order, with linear key work.
+#[test]
+fn many_named_faces_are_gathered_once_each_in_order() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    const N: usize = 40_000;
+    let face =
+        |name: String| Region { rect: Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 }, kind: RegionKind::Face, name: Some(name), description: None };
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+    p.meta.regions = (0..N).map(|i| face(format!("Person {i}"))).collect();
+    p.meta.regions.push(face(" PERSON 7 ".into()));
+    p.meta.regions.push(face("Zoë".into()));
+    p.meta.regions.push(face("ZOË".into()));
+    let before = dedup::key_work::<String>();
+    let people = p.people();
+    dedup::assert_work::<String>(before, p.meta.regions.len());
+    assert_eq!(people.len(), N + 1);
+    assert_eq!((people[0], people[7], people[N]), ("Person 0", "Person 7", "Zoë"));
+}
+
+/// The People view counts a photo once per person, with linear deduplication work in its faces.
+#[test]
+fn many_named_faces_count_once_per_photo_in_the_people_view() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    const N: usize = 100_000;
+    let rect = Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 };
+    let face = |i: usize| Region { rect, kind: RegionKind::Face, name: Some(format!("Person {i}")), description: None };
+    let mut c = Catalog::new();
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+    p.meta.regions = (0..N).chain([7]).map(face).collect();
+    let faces = p.meta.regions.len();
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let before = dedup::key_work::<String>();
+    let people = c.people();
+    dedup::assert_work::<String>(before, faces);
+    assert_eq!(people.len(), N);
+    assert!(people.iter().all(|p| p.count == 1), "a name given twice on one photo counts once");
 }
 
 /// People come from named *face* regions: counted once per photo, case-insensitive, most photos

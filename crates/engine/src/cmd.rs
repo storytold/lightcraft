@@ -28,6 +28,7 @@ mod focus;
 pub mod folder_metadata;
 pub mod geocode;
 mod grading;
+pub mod hide;
 pub mod immich;
 pub mod keywords;
 pub(crate) mod lens_choice;
@@ -224,6 +225,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(metadata::specs());
         v.extend(geocode::specs());
         v.extend(filters::specs());
+        v.extend(hide::specs());
         v.extend(denoise::specs());
         v.extend(aidefringe::specs());
         v.extend(face_models::specs());
