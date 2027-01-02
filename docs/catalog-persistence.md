@@ -5,9 +5,11 @@ the whole catalog, and `catalog.log`, one JSON line per change made since. Every
 its command returns; natively the log's own thread writes and fsyncs it right after, so appending a change never waits for the
 drive (a write that fails is held and retried, and switching the library or quitting waits for it). `library.compact` does
 wait: it writes and syncs its snapshot before it returns, and the first snapshot after a deferred upgrade copies the files
-it keeps on the caller's thread. Now and then the log is
-compacted into a new snapshot. This page covers when the log is compacted, what it costs, what a record in those files
-states, and what happens to a library's files when a newer version opens it.
+it keeps before that. Now and then the log is compacted into a new snapshot, natively on a worker thread, which copies
+those files too; the log's own thread then replaces the log with what was changed since. Native compaction attempts to
+flush the library directory after each rename. On Unix, it falls back to plain `fsync` if the full directory flush is
+unsupported. This page covers when the log is compacted, what it costs, what a record in those files states, and what
+happens to a library's files when a newer version opens it.
 
 ## When the log is compacted
 
@@ -33,6 +35,17 @@ Beyond it the cap is what makes a log due, and the snapshot is rewritten once pe
 In the browser (`Store::appends_in_place` is `false`) an append is not an append: IndexedDB reads the file's value and puts
 it back whole, and OPFS copies the file it extends, so every save costs the log's length. There the log is compacted by
 its length alone, as before (2000 records or 16 MB), whatever the snapshot's size.
+
+When replay leaves virtual copies whose original is missing, LightCraft promotes the oldest surviving copy and
+repoints the others after the complete log. It publishes the repair to the session when the snapshot is written.
+If an optional format upgrade or copy repair cannot be written and the previous snapshot is still in place,
+compatible edits can still be appended while the repair waits for a later snapshot. A compaction that retries the
+repair waits for the snapshot so subsequent edits use the saved copy relationships. Undo and Redo that restore
+copies from before the repair use the promoted original and preserve the restored copies' names.
+
+`Journal::snapshot`, `snapshot_with_unlogged`, and `snapshot_in_background` accept a shared catalog reference
+and decline pending repairs before writing. Use `snapshot_mut`, `snapshot_with_unlogged_mut`, or
+`snapshot_in_background_mut` to install a pending repair in the live catalog once the snapshot is written.
 
 ## Measurements
 
@@ -70,7 +83,7 @@ reference, so settings that hold such a mask are written whole in a snapshot; th
 difference, with the grid inline.
 
 Reading needs nothing of its own: a missing field reads as its default, so libraries of formats up to 38, which hold
-whole records, load as they are and are rewritten in format 39 when first opened. Builds before format 39 refuse a
+whole records, load as they are and are rewritten in the current format when first opened. Builds before format 39 refuse a
 format 39 library. `catalog.query` and the other commands still return every field. That public form of a photo is
 also what a Local record's fingerprint and the preview-cache key are made from, so neither changed.
 
@@ -162,13 +175,18 @@ copies of the files beside the library, byte for byte:
   room for a copy of its files. Changes carrying enabled infrared settings require a format 30 snapshot first. Changes carrying a
   country code require a format 32 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
   or from a metadata preset, at import too) is refused, so that later changes still save. Changes carrying a mask's
-  Grain, section eyes or Point Color require a format 33 snapshot first. Changes carrying a Lens Blur bokeh shape other
-  than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. The date a
+  Grain, section eyes or Point Color require a format 33 snapshot first. History control IDs and export boundaries
+  (format 40) don't wait: they are left out of the changes appended meanwhile (a step logged without a control ID is
+  kept by Compress History), while the open library keeps them for the snapshot. Changes carrying a Lens Blur bokeh shape other
+  than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. A folder made
+  in LightCraft (format 41) doesn't wait either: its record is logged under such a tag. The same applies to empty or
+  packed sidecar provenance records (format 45), so an older reader cannot treat one as a profile ID. The date a
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
   deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
-  carrying a mask's Curve require a format 38 snapshot first. If an older snapshot or a replayed log
-  record already contains enabled infrared settings, mask effects or mask Curves, or the snapshot
-  states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
+  carrying a mask's Curve, Color Grading, Color Mixer adjustments or Whole Photo mask require a snapshot in format 38,
+  42, 43 or 46, respectively. If an older snapshot or a replayed log record already contains enabled infrared settings,
+  mask effects, mask Curves, mask grading, mask Color Mixer adjustments or Whole Photo masks, or the snapshot states
+  other develop defaults than this version's, the library requires a successful upgrade to open. (If the
   session ends without that snapshot, the next open keeps the log as it is then, which holds those changes, and tells
   so; the files kept earlier stay beside it.)
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept

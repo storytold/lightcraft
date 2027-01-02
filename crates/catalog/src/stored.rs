@@ -164,7 +164,8 @@ type Stated = fn(&DevelopSettings) -> Value;
 /// rendering process: a record without one is on the first process in every build (a missing
 /// process never means "the default one"), so there is no default of it to state.
 /// A section comes before the settings inside it: [`state`] only inserts through objects that are there.
-pub(crate) const UNWRITTEN: [(&[&str], Stated); 35] = [
+pub(crate) const UNWRITTEN: [(&[&str], Stated); 36] = [
+    (&["effects", "glow"], |s| serde_json::to_value(s.effects.glow).unwrap_or(Value::Null)),
     (&["wb", "scale"], |s| serde_json::to_value(s.wb.scale).unwrap_or(Value::Null)),
     (&["hdr"], |s| serde_json::to_value(s.hdr).unwrap_or(Value::Null)),
     (&["profile", "camera_local_tone"], |s| Value::Bool(s.profile.camera_local_tone)),
@@ -185,7 +186,8 @@ pub(crate) const UNWRITTEN: [(&[&str], Stated); 35] = [
     (&["negative", "base"], |s| serde_json::to_value(s.negative.base).unwrap_or(Value::Null)),
     (&["negative", "gray"], |s| serde_json::to_value(s.negative.gray).unwrap_or(Value::Null)),
     (&["negative", "measured"], |s| serde_json::to_value(s.negative.measured).unwrap_or(Value::Null)),
-    (&["negative", "measure_neutral"], |s| Value::Bool(s.negative.measure_neutral)),
+    // (what a conversion that leaves it out reads as, which is not the choice of a photo with no conversion: see [`read_shared`])
+    (&["negative", "measure_neutral"], |_| Value::Bool(lightcraft_develop::MEASURE_NEUTRAL_UNSTATED)),
     (&["negative", "measure_border"], |s| serde_json::to_value(s.negative.measure_border).unwrap_or(Value::Null)),
     (&["negative", "separation"], |s| serde_json::to_value(s.negative.separation).unwrap_or(Value::Null)),
     (&["negative", "highlight_hue"], |s| serde_json::to_value(s.negative.highlight_hue).unwrap_or(Value::Null)),
@@ -347,7 +349,13 @@ fn read_shared<'de, D: Deserializer<'de>>(d: D, current: bool) -> Result<Arc<Dev
         return if current { crate::shared::deserialize_current(d) } else { crate::shared::deserialize(d) };
     };
     let mut v = Value::deserialize(d)?;
+    // (a library states the balance choice of a stored conversion that leaves it out. A photo without one has made no
+    // choice: it has this build's, or every such photo would count as edited)
+    let no_conversion = v.get("negative").is_none();
     fill(&mut v, &defaults);
+    if no_conversion {
+        state(&mut v, &["negative", "measure_neutral"], Value::Bool(lightcraft_develop::Negative::default().measure_neutral));
+    }
     let s = DevelopSettings::deserialize(v).map_err(serde::de::Error::custom)?;
     Ok(crate::shared::share(Arc::new(s), current))
 }
@@ -694,12 +702,14 @@ struct StoredStep<'a> {
     settings: StoredSettings<'a>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     start: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control: Option<&'a crate::HistoryControl>,
 }
 
 impl<'a> StoredStep<'a> {
     fn of(step: &'a HistoryStep) -> Self {
-        let HistoryStep { label, settings, start } = step;
-        StoredStep { label, settings: StoredSettings(settings), start: *start }
+        let HistoryStep { label, settings, start, control } = step;
+        StoredStep { label, settings: StoredSettings(settings), start: *start, control: control.as_ref() }
     }
 }
 
@@ -969,6 +979,8 @@ impl Serialize for StoredPhoto<'_> {
             history: Option<H>,
             #[serde(skip_serializing_if = "Option::is_none")]
             history_cursor: Option<usize>,
+            #[serde(skip_serializing_if = "<[u64]>::is_empty")]
+            history_exports: &'a [u64],
             #[serde(skip_serializing_if = "no")]
             deleted: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -1033,6 +1045,7 @@ impl Serialize for StoredPhoto<'_> {
             versions,
             history,
             history_cursor,
+            history_exports,
             deleted,
             deleted_at,
             local,
@@ -1075,6 +1088,7 @@ impl Serialize for StoredPhoto<'_> {
             versions: (!versions.is_empty()).then_some(StoredList(versions.as_slice(), StoredVersion::of)),
             history: (!history.is_empty()).then_some(StoredList(history.as_slice(), StoredStep::of)),
             history_cursor: *history_cursor,
+            history_exports,
             deleted: *deleted,
             deleted_at: deleted_at.as_deref(),
             local: *local,

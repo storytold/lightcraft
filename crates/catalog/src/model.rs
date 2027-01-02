@@ -383,6 +383,17 @@ pub struct HistoryStep {
     /// an ordinary step, trimmed like the others.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start: bool,
+    /// The control's stable string ID (such as `light.exposure`) and the serial of this occurrence,
+    /// supplied by the command that made this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<HistoryControl>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryControl {
+    pub id: String,
+    /// Identity of this occurrence, independent of the snapshot's settings and index.
+    pub serial: u64,
 }
 
 /// The file as it was when a native import read its raw headers without hashing the whole file.
@@ -430,6 +441,9 @@ pub struct Photo {
     /// them. `None` (and catalogs written before the cursor existed) = the latest step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_cursor: Option<usize>,
+    /// Recent exported control step serials. Kept independently of edit undo/redo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_exports: Vec<u64>,
     /// In "Recently Deleted".
     #[serde(default)]
     pub deleted: bool,
@@ -466,7 +480,9 @@ pub struct Photo {
     /// Database and lookup rules last used to read this raw without finding a profile or completing a partial one.
     /// An ordinary sweep skips a matching stamp (#3767). A pending replacement marker requests a retry
     /// even for a complete database profile. A pending replacement and a miss from another database
-    /// can coexist. Empty when neither applies.
+    /// can coexist. A DNG can also carry the result of checking its merge flag, independent
+    /// of the database version, or a mark that a lookup found its file changed, which leaves
+    /// the flag unknown. Empty in older catalogs or when none of these applies.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lens_checked: String,
     /// An Apple ProRAW carrying its camera's local tone mapping (DNG `ProfileGainTableMap`): new
@@ -489,8 +505,13 @@ pub struct Photo {
     /// The photo's profile id when another app's XMP sidecar (one without LightCraft's develop settings, `lc:settings`)
     /// was last read into it: an import, Read Metadata from File, a re-read. LightCraft's read never applies that
     /// sidecar's profile reference (`crs:Look`), so its first save beside it keeps the reference while the photo still
-    /// has this profile, and removes it once the profile changed (the engine's sidecar save). `None` when no such
-    /// sidecar was read, or a save has since written LightCraft's settings beside the reference.
+    /// has this profile, and removes it once the profile changed (the engine's sidecar save). `None`, or an empty id, when
+    /// no such sidecar was read, or a save has since written LightCraft's settings beside the reference. After `.xmp/` or
+    /// `.CR3.xmp/` when it was the sidecar beside the file that was read, named so after the photo's stem, not a packet in
+    /// the file or in a catalog (the engine's `sidecar_read`); then, after one more `/`, that of the other one when it was
+    /// read before that and not saved since (`sidecar_read_before`); then that of another one this library saved since (the
+    /// engine's `sidecar_saved`). An empty record names no sidecar read or saved beside the file, even after reading
+    /// the original's own LightCraft packet. Catalog format 45 records these endings and the empty record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_read_profile: Option<String>,
     /// Assisted culling scores (`None` until analysed).
@@ -638,6 +659,7 @@ impl Photo {
             versions: Vec::new(),
             history: Vec::new(),
             history_cursor: None,
+            history_exports: Vec::new(),
             deleted: false,
             deleted_at: None,
             local: false,
@@ -797,9 +819,12 @@ impl Photo {
     /// differ only in case are one person, as first seen). Pets and unnamed faces are not people.
     pub fn people(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
+        // the names kept so far, lowered: a search of `out` per face was quadratic in the faces a
+        // sidecar names (CWE-407)
+        let mut seen = crate::DedupSet::new();
         for r in self.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
             let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
-            if !out.iter().any(|o| o.to_lowercase() == name.to_lowercase()) {
+            if seen.insert(name.to_lowercase()) {
                 out.push(name);
             }
         }

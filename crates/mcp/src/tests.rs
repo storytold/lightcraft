@@ -1380,6 +1380,31 @@ fn a_batch_stops_at_copies_that_could_not_be_saved() {
 fn an_import_that_could_not_be_saved_counts_as_failed() {
     assert!(crate::result_failed(&json!({"imported": [{"name": "Glow"}], "failed": [], "notSaved": "disk full"})));
     assert!(!crate::result_failed(&json!({"imported": [{"name": "Glow"}], "failed": []})));
+    // so does an export that wrote its files or sheet but could not save their History boundaries
+    assert!(crate::result_failed(&json!({"files": [{"path": "a.jpg"}], "notSaved": "disk full"})));
+    assert!(crate::result_failed(&json!({"path": "sheet.pdf", "pages": 1, "notSaved": "disk full"})));
+}
+
+/// Edit In and Open Original answer with what they did when the editor doesn't open a file, or a photo gets no copy: a
+/// runner of several commands counts that as failed (#7405). A list of failed files, as an import has it, doesn't.
+#[test]
+fn an_editor_that_did_not_open_counts_as_failed() {
+    let copies = json!([{"id": 1, "path": "a.tif"}]);
+    for failed in [
+        json!({"copies": copies, "failed": "no such app"}),
+        json!({"opened": [{"id": 1}], "skipped": [], "failed": "no such app"}),
+        json!({"copies": copies, "notMade": [{"id": 2, "error": "can't be read"}], "failed": null}),
+    ] {
+        assert!(crate::result_failed(&failed), "{failed}");
+    }
+    for fine in [
+        json!({"copies": copies, "failed": null}),
+        json!({"copies": copies, "notMade": [], "failed": null}),
+        json!({"opened": [{"id": 1}], "skipped": [{"id": 2}], "failed": null}),
+        json!({"imported": [1], "failed": [["b.png", "invalid"]]}),
+    ] {
+        assert!(!crate::result_failed(&fine), "{fine}");
+    }
 }
 
 /// The report of files erased for good comes back with `notSaved` when the library can't be saved (#6624): a batch
@@ -1405,4 +1430,45 @@ fn a_batch_stops_at_erased_files_that_could_not_be_saved() {
     assert_eq!(v["failed"], 1, "{v}");
     assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
     assert_eq!(v["results"][0]["result"]["erased"], 1, "{v}");
+}
+
+/// A lost-file report keeps its recovery warning and counts as failed when the catalog save fails.
+#[test]
+fn lost_file_reports_are_kept_when_the_catalog_could_not_be_saved() {
+    struct Unsaved(Value);
+    impl Backend for Unsaved {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            Ok(self.0.clone())
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "unsaved".into()
+        }
+    }
+    for (command, report) in [
+        (
+            "library.emptyRecentlyDeleted",
+            json!({"removed": 1, "erased": 0, "sidecarsLost": [], "failed": [{"id": 7, "why": "Look for it in the Recycle Bin"}], "notSaved": "disk full"}),
+        ),
+        (
+            "photo.trashFiles",
+            json!({"removed": 1, "erased": 0, "sidecarsLost": [{"path": "a.xmp", "why": "Look for it in the Recycle Bin"}], "notSaved": "disk full"}),
+        ),
+        ("edit.redo", json!({"redone": "Look for it in the Recycle Bin", "notSaved": "disk full"})),
+        ("edit.undo", json!({"undone": "Look for it in the Recycle Bin", "notSaved": "disk full"})),
+    ] {
+        let steps = json!([{"id": command}, {"id": command}]);
+        let mut backend = Unsaved(report.clone());
+        let r = crate::tools::call_tool_with_access(&mut backend, "command_batch", &json!({"steps": steps}), true);
+        assert!(r.is_error);
+        let v = r.structured.expect("counts");
+        assert_eq!(v["failed"], 1, "{v}");
+        assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
+        assert_eq!(v["results"][0]["result"], report, "{v}");
+        let r = crate::tools::call_tool_with_access(&mut backend, "command_run", &json!({"id": command}), true);
+        assert!(r.is_error);
+        assert_eq!(r.structured, Some(report));
+    }
 }
