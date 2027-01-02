@@ -114,12 +114,15 @@ pub(crate) fn note_body_room(ui: &egui::Ui, room: f32) {
 /// the same bytes as one earlier in the list (no library photo) is a copy in the source.
 pub(super) fn dup_counts(d: &ImportDialog) -> (usize, usize, usize) {
     let trashed = d.trashed.iter().filter(|t| **t).count();
+    // (one that Restore refuses is no duplicate, so it isn't in the count below)
+    let trashed_dups = d.candidates.iter().zip(&d.trashed).filter(|(c, t)| **t && c.duplicate.is_some()).count();
     // (a copy of a browsed photo that copying brings in, because it leaves the browsed one out, is neither)
     let twins = (0..d.candidates.len()).filter(|i| d.is_copy_twin(*i)).count();
     let in_source = d.candidates.iter().filter(|c| c.duplicate.as_deref() == Some("content") && c.existing.is_none()).count() - twins;
     // (a browsed photo isn't offered while copying: it counts as already there)
     let browsed = if d.copy { (0..d.candidates.len()).filter(|i| d.is_browsed(*i)).count() } else { 0 };
-    let dups = (d.candidates.iter().filter(|c| c.duplicate.is_some()).count() + browsed).saturating_sub(trashed + twins).saturating_sub(in_source);
+    let dups =
+        (d.candidates.iter().filter(|c| c.duplicate.is_some()).count() + browsed).saturating_sub(trashed_dups + twins).saturating_sub(in_source);
     (dups, in_source, trashed)
 }
 
