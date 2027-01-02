@@ -276,11 +276,13 @@ impl Catalog {
     }
 
     /// `ids` with one photo per shot, in order: [`Catalog::one_per_file`], and of a raw and the JPEG (or other image)
-    /// beside it, the raw. An image whose raw isn't among `ids` is a shot of its own.
+    /// beside it, the best available form: live before Recently Deleted, and within each a usable raw, then a rendered
+    /// image, then a [`crate::Photo::preview_only`] raw. Distinct photos of the same best form (such as a JPEG and a
+    /// TIFF with no raw) are kept.
     pub fn one_per_shot(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
         let mut frames = self.one_per_file(ids);
-        let raws = self.raw_shots(&frames);
-        frames.retain(|id| self.raw_beside(*id, &raws).is_none());
+        let best = self.best_shot_ranks(&frames);
+        frames.retain(|&id| self.keeps_shot_rank(id, &best));
         frames
     }
 
@@ -340,45 +342,133 @@ impl Catalog {
         // a copy of a photo in a stacked bracket is no frame of another one
         let stacked = self.files_of(&sets);
         timed.retain(|x| !self.is_copy(x.2) || self.file_of(x.2).is_none_or(|path| !stacked.contains(path)));
-        // nor is the JPEG beside a raw that is a frame already or may become one
-        let raws = self.raw_shots(sets.iter().flatten().chain(timed.iter().map(|x| &x.2)));
-        timed.retain(|x| self.raw_beside(x.2, &raws).is_none());
-        // nor is a raw, or a copy of it, of a JPEG in a stack merged as its JPEGs (a raw of another one isn't here)
+        // nor is a photo whose shot is already claimed by a stacked bracket (a raw — usable or not — claims its shot
+        // against both raws and images; a stacked image claims its shot against raws)
         let shot = |id: PhotoId| self.file_of(id).and_then(shot_of);
-        let as_images: HashSet<_> = sets.iter().flatten().filter(|id| !self.is_raw(**id)).filter_map(|id| shot(*id)).collect();
-        timed.retain(|x| !self.is_raw(x.2) || shot(x.2).is_none_or(|of| !as_images.contains(&of)));
+        let stacked_raw_shots: HashSet<_> = sets.iter().flatten().copied().filter(|id| self.is_raw_kind(*id)).filter_map(shot).collect();
+        let stacked_image_shots: HashSet<_> = sets.iter().flatten().copied().filter(|id| self.is_image_kind(*id)).filter_map(shot).collect();
+        timed.retain(|x| {
+            let Some(of) = shot(x.2) else { return true };
+            if self.is_raw_kind(x.2) {
+                !stacked_raw_shots.contains(&of) && !stacked_image_shots.contains(&of)
+            } else if self.is_image_kind(x.2) {
+                !stacked_raw_shots.contains(&of)
+            } else {
+                true
+            }
+        });
+        // among the remaining loose photos, keep only the best form of each shot (usable raw > image > preview-only raw)
+        let best = self.best_shot_ranks(timed.iter().map(|x| &x.2));
+        timed.retain(|x| self.keeps_shot_rank(x.2, &best));
         sets.extend(self.loose_sets(timed));
         sets
     }
 
-    /// A stacked bracket (one of `sets`) of JPEGs whose raws are all in another stack or among the unstacked photos
-    /// `loose` is merged as those raws. A set whose shots are all in another one is then left out, whichever comes first.
+    /// A stacked bracket (one of `sets`) whose shots all have usable raws (in another stack or among `loose`) is merged
+    /// as those raws; one with unusable ([`crate::Photo::preview_only`] or deleted) raws switches each to a usable raw
+    /// or live image when all of them have one. A set whose photos are all in another one is then left out, whichever
+    /// comes first, and any shot shared across remaining stacked sets is kept once (sets that natively stayed with
+    /// images keep their shots before pure-raw or rewritten sets, and earlier sets before later ones), dropping sets
+    /// that fall below two frames.
     fn stacks_as_raws(&self, sets: &mut Vec<Vec<PhotoId>>, loose: &[PhotoId]) {
         let loose = self.one_per_file(loose);
         let raws = self.raw_shots(sets.iter().flatten().chain(&loose));
-        for set in sets.iter_mut() {
-            let as_raws = set.iter().map(|id| if self.is_raw(*id) { Some(*id) } else { self.raw_beside(*id, &raws) });
+        let images = self.image_shots(sets.iter().flatten().chain(&loose));
+        let mut tagged: Vec<(Vec<PhotoId>, bool)> = Vec::with_capacity(sets.len());
+        for set in sets.drain(..) {
+            let as_raws = set.iter().map(|id| if self.is_raw(*id) { Some(*id) } else { self.usable_raw_for(*id, &raws) });
             if let Some(as_raws) = as_raws.collect::<Option<Vec<PhotoId>>>() {
-                *set = self.one_per_file(&as_raws);
+                let upgraded = self.one_per_file(&as_raws);
+                if upgraded.len() >= 2 {
+                    tagged.push((upgraded, false));
+                }
+                continue;
+            }
+            let (upgraded, rewritten) = if set.iter().any(|id| self.is_unusable_raw(*id)) {
+                let mapped = set.iter().map(|&id| if self.is_unusable_raw(id) { self.upgrade_raw(id, &raws, &images) } else { Some(id) });
+                match mapped.collect::<Option<Vec<PhotoId>>>() {
+                    Some(photos) => (self.one_per_file(&photos), true),
+                    None => (set, false),
+                }
+            } else {
+                (set, false)
+            };
+            let native_image = !rewritten && upgraded.iter().any(|id| self.is_image_kind(*id));
+            // (two images of one shot are no bracket: its raw stays among the unstacked photos)
+            if upgraded.len() >= 2 {
+                tagged.push((upgraded, native_image));
             }
         }
-        // (two images of one shot are no bracket: its raw stays among the unstacked photos)
-        sets.retain(|set| set.len() >= 2);
         let mut sets_of: HashMap<PhotoId, Vec<usize>> = HashMap::new();
-        for (i, set) in sets.iter().enumerate() {
+        for (i, (set, _)) in tagged.iter().enumerate() {
             set.iter().for_each(|id| sets_of.entry(*id).or_default().push(i));
         }
-        // (of two equal sets the first stays)
-        let within = |(i, set): (usize, &Vec<PhotoId>), j: usize| {
-            sets.get(j).is_some_and(|other| (other.len(), i) > (set.len(), j) && set.iter().all(|id| other.contains(id)))
+        // (of two equal sets a natively image-bearing one stays before a rewritten one, else the first stays)
+        let within = |(i, (set, native)): (usize, &(Vec<PhotoId>, bool)), j: usize| {
+            tagged.get(j).is_some_and(|(other, other_native)| {
+                (other.len(), *other_native, i) > (set.len(), *native, j) && set.iter().all(|id| other.contains(id))
+            })
         };
-        let kept: Vec<Vec<PhotoId>> = sets
+        let kept: Vec<(Vec<PhotoId>, bool)> = tagged
             .iter()
             .enumerate()
-            .filter(|x| !x.1.first().and_then(|id| sets_of.get(id)).is_some_and(|others| others.iter().any(|j| within(*x, *j))))
-            .map(|(_, set)| set.clone())
+            .filter(|x| !x.1.0.first().and_then(|id| sets_of.get(id)).is_some_and(|others| others.iter().any(|j| within(*x, *j))))
+            .map(|(_, item)| item.clone())
             .collect();
-        *sets = kept;
+        *sets = self.dedup_stacked_shots(kept);
+    }
+
+    /// Resolve shots and files shared across stacked sets: sets that natively stayed with images keep their shots before
+    /// pure-raw (or rewritten-from-raw) sets (and earlier sets before later ones within each group), so a raw in another
+    /// stack doesn't reuse a shot already merged as its JPEG or steal a JPEG from an image stack, whichever order the
+    /// stacks were selected in. Any set that falls below two frames is dropped (without claiming its remaining frame),
+    /// and surviving sets keep their original order.
+    fn dedup_stacked_shots(&self, sets: Vec<(Vec<PhotoId>, bool)>) -> Vec<Vec<PhotoId>> {
+        let mut order: Vec<usize> = sets.iter().enumerate().filter(|(_, (_, native))| *native).map(|(i, _)| i).collect();
+        order.extend(sets.iter().enumerate().filter(|(_, (_, native))| !*native).map(|(i, _)| i));
+        let mut out: Vec<Option<Vec<PhotoId>>> = vec![None; sets.len()];
+        let mut claimed_ids: HashSet<PhotoId> = HashSet::new();
+        let mut claimed_files: HashSet<&str> = HashSet::new();
+        let mut claimed_raw_shots: HashSet<(String, String)> = HashSet::new();
+        let mut claimed_image_shots: HashSet<(String, String)> = HashSet::new();
+        for i in order {
+            let Some((set, _)) = sets.get(i) else { continue };
+            let trimmed: Vec<PhotoId> = set
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    if claimed_ids.contains(&id) || self.file_of(id).is_some_and(|path| claimed_files.contains(path)) {
+                        return false;
+                    }
+                    let Some(shot) = self.file_of(id).and_then(shot_of) else { return true };
+                    match self.photos.get(&id).map(|p| p.kind) {
+                        Some(MediaKind::Raw) => !claimed_raw_shots.contains(&shot) && !claimed_image_shots.contains(&shot),
+                        Some(MediaKind::Image) => !claimed_raw_shots.contains(&shot),
+                        _ => true,
+                    }
+                })
+                .collect();
+            if trimmed.len() < 2 {
+                continue;
+            }
+            for &id in &trimmed {
+                claimed_ids.insert(id);
+                if let Some(path) = self.file_of(id) {
+                    claimed_files.insert(path);
+                    if let Some(shot) = shot_of(path) {
+                        if self.is_raw_kind(id) {
+                            claimed_raw_shots.insert(shot);
+                        } else if self.is_image_kind(id) {
+                            claimed_image_shots.insert(shot);
+                        }
+                    }
+                }
+            }
+            if let Some(slot) = out.get_mut(i) {
+                *slot = Some(trimmed);
+            }
+        }
+        out.into_iter().flatten().collect()
     }
 
     /// The bracket sets among unstacked photos, in capture order. The photos' own brackets come first, looked for without
@@ -505,13 +595,66 @@ impl Catalog {
         self.photos.get(&id).is_some_and(|p| p.copy_of.is_some())
     }
 
-    /// A raw in Recently Deleted leaves its shot to the image beside it.
+    /// A decodable raw not in Recently Deleted: a deleted or [`crate::Photo::preview_only`] raw leaves its shot to the
+    /// image beside it.
     fn is_raw(&self, id: PhotoId) -> bool {
-        self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Raw && !p.deleted)
+        self.photos.get(&id).is_some_and(|p| p.develops_raw() && !p.deleted)
     }
 
-    /// The raws among `ids` by the shot ([`shot_of`]) they are of, the first one of each.
-    fn raw_shots<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> HashMap<(String, String), PhotoId> {
+    /// Any raw record, including one in Recently Deleted or marked [`crate::Photo::preview_only`].
+    fn is_raw_kind(&self, id: PhotoId) -> bool {
+        self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Raw)
+    }
+
+    /// A raw that cannot be merged as a raw: in Recently Deleted or marked [`crate::Photo::preview_only`].
+    fn is_unusable_raw(&self, id: PhotoId) -> bool {
+        self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Raw && (!p.develops_raw() || p.deleted))
+    }
+
+    /// Any rendered image record (JPEG, TIFF, PNG…).
+    fn is_image_kind(&self, id: PhotoId) -> bool {
+        self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Image)
+    }
+
+    /// A rendered image (JPEG, TIFF, PNG…) not in Recently Deleted.
+    fn is_live_image(&self, id: PhotoId) -> bool {
+        self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Image && !p.deleted)
+    }
+
+    /// Preference rank of a raw or image within a shot (lower wins): live before Recently Deleted, and within each:
+    /// usable raw (`develops_raw`), then rendered image, then `preview_only` raw. `None` for non-photo kinds (videos).
+    fn shot_rank(&self, id: PhotoId) -> Option<(bool, u8)> {
+        let p = self.photos.get(&id)?;
+        let tier = match p.kind {
+            MediaKind::Raw if p.develops_raw() => 0,
+            MediaKind::Image => 1,
+            MediaKind::Raw => 2,
+            MediaKind::Video => return None,
+        };
+        Some((p.deleted, tier))
+    }
+
+    /// The best [`Catalog::shot_rank`] present among `ids` for each shot ([`shot_of`]).
+    fn best_shot_ranks<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> HashMap<(String, String), (bool, u8)> {
+        let mut best: HashMap<(String, String), (bool, u8)> = HashMap::new();
+        for &id in ids {
+            if let (Some(rank), Some(shot)) = (self.shot_rank(id), self.file_of(id).and_then(shot_of)) {
+                best.entry(shot).and_modify(|b| *b = (*b).min(rank)).or_insert(rank);
+            }
+        }
+        best
+    }
+
+    /// Whether `id` matches the best rank in `best` for its shot (or isn't ranked / has no shot).
+    fn keeps_shot_rank(&self, id: PhotoId, best: &HashMap<(String, String), (bool, u8)>) -> bool {
+        match (self.shot_rank(id), self.file_of(id).and_then(shot_of)) {
+            (Some(rank), Some(shot)) => best.get(&shot) == Some(&rank),
+            _ => true,
+        }
+    }
+
+    /// The usable raws among `ids` by the shot ([`shot_of`]) they are of, the first one of each.
+    fn raw_shots<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> ShotMap {
         let mut raws = HashMap::new();
         for id in ids.into_iter().filter(|id| self.is_raw(**id)) {
             if let Some(shot) = self.file_of(*id).and_then(shot_of) {
@@ -521,10 +664,31 @@ impl Catalog {
         raws
     }
 
-    /// The one of `raws` that photo `id` is an image beside.
-    fn raw_beside(&self, id: PhotoId, raws: &HashMap<(String, String), PhotoId>) -> Option<PhotoId> {
-        let image = self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Image);
-        raws.get(&image.then(|| self.file_of(id).and_then(shot_of)).flatten()?).copied()
+    /// The non-deleted images among `ids` by the shot ([`shot_of`]) they are of, the first one of each.
+    fn image_shots<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> ShotMap {
+        let mut images = HashMap::new();
+        for id in ids.into_iter().filter(|id| self.is_live_image(**id)) {
+            if let Some(shot) = self.file_of(*id).and_then(shot_of) {
+                images.entry(shot).or_insert(*id);
+            }
+        }
+        images
+    }
+
+    /// The usable raw in `raws` that replaces `id` (an image or unusable raw of the same shot).
+    fn usable_raw_for(&self, id: PhotoId, raws: &ShotMap) -> Option<PhotoId> {
+        let replaceable = self.is_image_kind(id) || self.is_unusable_raw(id);
+        raws.get(&replaceable.then(|| self.file_of(id).and_then(shot_of)).flatten()?).copied()
+    }
+
+    /// The one of `images` that photo `id` is an unusable raw beside.
+    fn image_beside(&self, id: PhotoId, images: &ShotMap) -> Option<PhotoId> {
+        images.get(&self.is_unusable_raw(id).then(|| self.file_of(id).and_then(shot_of)).flatten()?).copied()
+    }
+
+    /// The usable raw in `raws`, else live image in `images`, that replaces an unusable raw `id`.
+    fn upgrade_raw(&self, id: PhotoId, raws: &ShotMap, images: &ShotMap) -> Option<PhotoId> {
+        self.usable_raw_for(id, raws).or_else(|| self.image_beside(id, images))
     }
 
     /// The files the photos of `sets` are of.
@@ -550,6 +714,9 @@ fn shot_of(path: &str) -> Option<(String, String)> {
     let folder = if cfg!(windows) { folder.to_string() } else { folder.replace('\\', "\0") };
     Some((crate::query::folder_key(&folder), stem.to_lowercase()))
 }
+
+/// Shots ([`shot_of`]) mapped to a representative photo of each.
+type ShotMap = HashMap<(String, String), PhotoId>;
 
 /// A photo in a capture run: capture second, file name, id, shutter seconds, EV.
 type Timed<'a> = (i64, &'a str, PhotoId, f64, f64);
@@ -1007,6 +1174,196 @@ mod tests {
         c.apply(Op::AddStack { stack: Stack { id: of_one_shot, photos: vec![jpegs[0], tiff], collapsed: false } }).unwrap();
         assert_eq!(c.bracket_sets(&[raws[0], jpegs[0]]), Vec::<Vec<PhotoId>>::new(), "two images of one shot");
         assert_eq!(c.bracket_sets(&all), vec![raws], "its raw is still a frame of the bracket");
+    }
+
+    /// A raw whose sensor data can't be decoded (`preview_only`) neither replaces a stacked JPEG bracket nor drops the
+    /// decodable JPEG beside it.
+    #[test]
+    fn preview_only_raw_leaves_its_shot_to_the_jpeg_beside_it() {
+        let mut c = Catalog::new();
+        let mut orf = |file: &str, iso: u32| {
+            let id = c.alloc_photo_id();
+            let mut p = Photo::new(id, Source::File { path: format!("/p/{file}") }, file, "ORF", 60, 40, "2026-01-01T00:00:00");
+            p.kind = MediaKind::Raw;
+            p.captured = Some("2026-08-01T10:00:00".into());
+            p.meta.shutter = "1/125".into();
+            p.meta.iso = Some(iso);
+            p.meta.aperture = Some(5.6);
+            p.set_preview_only(Some("compressed ORF".into()));
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            id
+        };
+        let (orf_a, orf_b) = (orf("A.orf", 640), orf("B.orf", 200));
+        let (jpg_a, jpg_b) = (frame(&mut c, "A.jpg", "10:00:00", 640, None), frame(&mut c, "B.jpg", "10:00:00", 200, None));
+        // selecting preview-only raws beside their JPEGs keeps the decodable JPEGs, not the undecodable raws
+        assert_eq!(c.one_per_shot(&[orf_a, jpg_a, orf_b, jpg_b]), vec![jpg_a, jpg_b]);
+        assert_eq!(c.bracket_sets(&[orf_a, jpg_a, orf_b, jpg_b]), vec![vec![jpg_a, jpg_b]]);
+        // without JPEGs, the preview-only raws stay as selected
+        assert_eq!(c.one_per_shot(&[orf_a, orf_b]), vec![orf_a, orf_b]);
+        // a stacked JPEG bracket beside unstacked preview-only raws stays merged as its JPEGs
+        let stack = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![jpg_a, jpg_b], collapsed: false } }).unwrap();
+        assert_eq!(c.bracket_sets(&[jpg_a, jpg_b, orf_a, orf_b]), vec![vec![jpg_a, jpg_b]]);
+        assert_eq!(c.bracket_sets(&[orf_a, orf_b, jpg_a, jpg_b]), vec![vec![jpg_a, jpg_b]]);
+    }
+
+    /// Two stacked brackets that share a shot (a JPEG stack that stays JPEG because another shot has no raw, and a raw
+    /// stack containing that shot's raw) merge the shared shot once, in either selection order: the raw stack drops the
+    /// shared shot and survives only if at least two frames remain.
+    #[test]
+    fn shared_shot_across_stacked_brackets_is_merged_once() {
+        let mut c = Catalog::new();
+        let jpg_a = frame(&mut c, "A.jpg", "10:00:00", 640, None);
+        let jpg_b = frame(&mut c, "B.jpg", "10:00:00", 200, None);
+        let raw_a = frame(&mut c, "A.NEF", "10:00:00", 640, None);
+        let raw_c = frame(&mut c, "C.NEF", "10:00:00", 2000, None);
+        let raw_d = frame(&mut c, "D.NEF", "10:00:00", 100, None);
+        let jpg_stack = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: jpg_stack, photos: vec![jpg_a, jpg_b], collapsed: false } }).unwrap();
+        let raw_stack = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: raw_stack, photos: vec![raw_a, raw_c], collapsed: false } }).unwrap();
+        // [A.jpg, B.jpg] + [A.NEF, C.NEF] with no B.NEF: raw stack falls below two frames and is dropped in both orders
+        assert_eq!(c.bracket_sets(&[jpg_a, jpg_b, raw_a, raw_c]), vec![vec![jpg_a, jpg_b]]);
+        assert_eq!(c.bracket_sets(&[raw_a, raw_c, jpg_a, jpg_b]), vec![vec![jpg_a, jpg_b]]);
+        // [A.jpg, B.jpg] + [A.NEF, C.NEF, D.NEF] with no B.NEF: raw stack drops A.NEF and survives as [C.NEF, D.NEF]
+        c.apply(Op::SetStack { id: raw_stack, photos: vec![raw_a, raw_c, raw_d], collapsed: false }).unwrap();
+        assert_eq!(c.bracket_sets(&[jpg_a, jpg_b, raw_a, raw_c, raw_d]), vec![vec![jpg_a, jpg_b], vec![raw_c, raw_d]]);
+        assert_eq!(c.bracket_sets(&[raw_a, raw_c, raw_d, jpg_a, jpg_b]), vec![vec![raw_c, raw_d], vec![jpg_a, jpg_b]]);
+    }
+
+    fn shot_frame(c: &mut Catalog, file: &str, iso: u32, kind: MediaKind, preview_only: bool, deleted: bool) -> PhotoId {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: format!("/p/{file}") }, file, "RAW", 60, 40, "2026-01-01T00:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-08-01T10:00:00".into());
+        p.meta.shutter = "1/125".into();
+        p.meta.iso = Some(iso);
+        p.meta.aperture = Some(5.6);
+        p.deleted = deleted;
+        if preview_only {
+            p.set_preview_only(Some("compressed ORF".into()));
+        }
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    }
+
+    /// `one_per_shot` ranks all live/deleted × usable-raw/image/preview-only-raw pairs cleanly while keeping distinct
+    /// same-tier images (such as a JPEG and a TIFF) when no higher-ranked raw is present.
+    #[test]
+    fn one_per_shot_ranks_live_and_deleted_raws_and_images() {
+        let mut c = Catalog::new();
+        let live_raw = shot_frame(&mut c, "A.NEF", 640, MediaKind::Raw, false, false);
+        let live_orf = shot_frame(&mut c, "A.orf", 640, MediaKind::Raw, true, false);
+        let live_jpg = shot_frame(&mut c, "A.jpg", 640, MediaKind::Image, false, false);
+        let live_tif = shot_frame(&mut c, "A.tif", 640, MediaKind::Image, false, false);
+        let del_raw = shot_frame(&mut c, "B.NEF", 640, MediaKind::Raw, false, true);
+        let del_orf = shot_frame(&mut c, "B.orf", 640, MediaKind::Raw, true, true);
+        let del_jpg = shot_frame(&mut c, "B.jpg", 640, MediaKind::Image, false, true);
+        let live_jpg_b = shot_frame(&mut c, "B.png", 640, MediaKind::Image, false, false);
+        let del_jpg_a = shot_frame(&mut c, "A.png", 640, MediaKind::Image, false, true);
+        // all 8 (live/deleted × usable/preview-only raw) vs (live/deleted image) combinations
+        assert_eq!(c.one_per_shot(&[live_raw, live_jpg]), vec![live_raw]);
+        assert_eq!(c.one_per_shot(&[live_raw, del_jpg_a]), vec![live_raw]);
+        assert_eq!(c.one_per_shot(&[live_orf, live_jpg]), vec![live_jpg]);
+        assert_eq!(c.one_per_shot(&[live_orf, del_jpg_a]), vec![live_orf]);
+        assert_eq!(c.one_per_shot(&[del_raw, live_jpg_b]), vec![live_jpg_b]);
+        assert_eq!(c.one_per_shot(&[del_raw, del_jpg]), vec![del_raw]);
+        assert_eq!(c.one_per_shot(&[del_orf, live_jpg_b]), vec![live_jpg_b]);
+        assert_eq!(c.one_per_shot(&[del_orf, del_jpg]), vec![del_jpg]);
+        // distinct same-tier images stay; usable raw beats preview-only raw
+        assert_eq!(c.one_per_shot(&[live_jpg, live_tif]), vec![live_jpg, live_tif]);
+        assert_eq!(c.one_per_shot(&[live_raw, live_orf]), vec![live_raw]);
+    }
+
+    /// An unusable-raw stack (`preview_only` or deleted) upgrades to usable raws when available, never duplicates a
+    /// shot into a loose JPEG bracket when it stays unusable, and never steals a JPEG from an image stack in either
+    /// selection order.
+    #[test]
+    fn unusable_raw_stacks_upgrade_and_respect_shared_shots_in_both_orders() {
+        // 1. Unusable-raw stack stays unusable (no B.jpg): loose [A.jpg, C.jpg] must not reuse shot A
+        {
+            let mut c = Catalog::new();
+            let orf_a = shot_frame(&mut c, "A.orf", 640, MediaKind::Raw, true, false);
+            let orf_b = shot_frame(&mut c, "B.orf", 200, MediaKind::Raw, true, false);
+            let jpg_a = shot_frame(&mut c, "A.jpg", 640, MediaKind::Image, false, false);
+            let jpg_c = shot_frame(&mut c, "C.jpg", 2000, MediaKind::Image, false, false);
+            let st = c.alloc_stack_id();
+            c.apply(Op::AddStack { stack: Stack { id: st, photos: vec![orf_a, orf_b], collapsed: false } }).unwrap();
+            assert_eq!(c.bracket_sets(&[orf_a, orf_b, jpg_a, jpg_c]), vec![vec![orf_a, orf_b]]);
+
+            let del_a = shot_frame(&mut c, "D.NEF", 640, MediaKind::Raw, false, true);
+            let del_b = shot_frame(&mut c, "E.NEF", 200, MediaKind::Raw, false, true);
+            let jpg_d = shot_frame(&mut c, "D.jpg", 640, MediaKind::Image, false, false);
+            let jpg_f = shot_frame(&mut c, "F.jpg", 2000, MediaKind::Image, false, false);
+            let st2 = c.alloc_stack_id();
+            c.apply(Op::AddStack { stack: Stack { id: st2, photos: vec![del_a, del_b], collapsed: false } }).unwrap();
+            assert_eq!(c.bracket_sets(&[del_a, del_b, jpg_d, jpg_f]), vec![vec![del_a, del_b]]);
+        }
+        // 2a. Preview-only raw stack upgrades to loose usable raws of the same shots
+        {
+            let mut c = Catalog::new();
+            let orf_a = shot_frame(&mut c, "A.orf", 640, MediaKind::Raw, true, false);
+            let orf_b = shot_frame(&mut c, "B.orf", 200, MediaKind::Raw, true, false);
+            let dng_a = shot_frame(&mut c, "A.dng", 640, MediaKind::Raw, false, false);
+            let dng_b = shot_frame(&mut c, "B.dng", 200, MediaKind::Raw, false, false);
+            let st = c.alloc_stack_id();
+            c.apply(Op::AddStack { stack: Stack { id: st, photos: vec![orf_a, orf_b], collapsed: false } }).unwrap();
+            assert_eq!(c.bracket_sets(&[orf_a, orf_b, dng_a, dng_b]), vec![vec![dng_a, dng_b]]);
+        }
+        // 2b. Stack with a deleted raw upgrades to its live virtual copy (not deleted raw or JPEG)
+        {
+            let mut c = Catalog::new();
+            let del_a = shot_frame(&mut c, "A.NEF", 640, MediaKind::Raw, false, true);
+            let raw_b = shot_frame(&mut c, "B.NEF", 200, MediaKind::Raw, false, false);
+            let copy_a = frame(&mut c, "A.NEF", "10:00:00", 640, Some(del_a));
+            let jpg_a = shot_frame(&mut c, "A.jpg", 640, MediaKind::Image, false, false);
+            let st = c.alloc_stack_id();
+            c.apply(Op::AddStack { stack: Stack { id: st, photos: vec![del_a, raw_b], collapsed: false } }).unwrap();
+            assert_eq!(c.bracket_sets(&[del_a, raw_b, copy_a, jpg_a]), vec![vec![copy_a, raw_b]]);
+        }
+        // 3. Unusable-raw stack overlapping a JPEG stack is order-independent
+        {
+            let mut c = Catalog::new();
+            let jpg_a = shot_frame(&mut c, "A.jpg", 640, MediaKind::Image, false, false);
+            let jpg_b = shot_frame(&mut c, "B.jpg", 200, MediaKind::Image, false, false);
+            let orf_a = shot_frame(&mut c, "A.orf", 640, MediaKind::Raw, true, false);
+            let orf_b = shot_frame(&mut c, "B.orf", 200, MediaKind::Raw, true, false);
+            let raw_c = shot_frame(&mut c, "C.NEF", 2000, MediaKind::Raw, false, false);
+            let raw_d = shot_frame(&mut c, "D.NEF", 100, MediaKind::Raw, false, false);
+            let jpg_stack = c.alloc_stack_id();
+            c.apply(Op::AddStack { stack: Stack { id: jpg_stack, photos: vec![jpg_a, jpg_b], collapsed: false } }).unwrap();
+            let raw_stack = c.alloc_stack_id();
+            // 3a. Same shots [A.orf, B.orf] + [A.jpg, B.jpg] collapse to one [A.jpg, B.jpg] in both orders
+            c.apply(Op::AddStack { stack: Stack { id: raw_stack, photos: vec![orf_a, orf_b], collapsed: false } }).unwrap();
+            assert_eq!(c.bracket_sets(&[jpg_a, jpg_b, orf_a, orf_b]), vec![vec![jpg_a, jpg_b]]);
+            assert_eq!(c.bracket_sets(&[orf_a, orf_b, jpg_a, jpg_b]), vec![vec![jpg_a, jpg_b]]);
+            // 3b. Partial overlap [A.orf, C.NEF] + [A.jpg, B.jpg]: JPEG stack keeps A in both orders
+            c.apply(Op::SetStack { id: raw_stack, photos: vec![orf_a, raw_c], collapsed: false }).unwrap();
+            assert_eq!(c.bracket_sets(&[jpg_a, jpg_b, orf_a, raw_c]), vec![vec![jpg_a, jpg_b]]);
+            assert_eq!(c.bracket_sets(&[orf_a, raw_c, jpg_a, jpg_b]), vec![vec![jpg_a, jpg_b]]);
+            // 3b with enough remaining frames: [A.orf, C.NEF, D.NEF] survives as [C.NEF, D.NEF] in both orders
+            c.apply(Op::SetStack { id: raw_stack, photos: vec![orf_a, raw_c, raw_d], collapsed: false }).unwrap();
+            assert_eq!(c.bracket_sets(&[jpg_a, jpg_b, orf_a, raw_c, raw_d]), vec![vec![jpg_a, jpg_b], vec![raw_c, raw_d]]);
+            assert_eq!(c.bracket_sets(&[orf_a, raw_c, raw_d, jpg_a, jpg_b]), vec![vec![raw_c, raw_d], vec![jpg_a, jpg_b]]);
+            // 3c. Superset [A.orf, B.orf, C.NEF] + [A.jpg, B.jpg]: upgrades to [A.jpg, B.jpg, C.NEF] in both orders
+            c.apply(Op::SetStack { id: raw_stack, photos: vec![orf_a, orf_b, raw_c], collapsed: false }).unwrap();
+            assert_eq!(c.bracket_sets(&[jpg_a, jpg_b, orf_a, orf_b, raw_c]), vec![vec![jpg_a, jpg_b, raw_c]]);
+            assert_eq!(c.bracket_sets(&[orf_a, orf_b, raw_c, jpg_a, jpg_b]), vec![vec![jpg_a, jpg_b, raw_c]]);
+            // Deleted raw [A.NEF (deleted), C.NEF] + [A.jpg, B.jpg]: JPEG stack keeps A in both orders
+            let del_a = shot_frame(&mut c, "A.NEF", 640, MediaKind::Raw, false, true);
+            c.apply(Op::SetStack { id: raw_stack, photos: vec![del_a, raw_c], collapsed: false }).unwrap();
+            assert_eq!(c.bracket_sets(&[jpg_a, jpg_b, del_a, raw_c]), vec![vec![jpg_a, jpg_b]]);
+            assert_eq!(c.bracket_sets(&[del_a, raw_c, jpg_a, jpg_b]), vec![vec![jpg_a, jpg_b]]);
+            // Mixed unusable-raw + JPEG stack [A.orf, C.jpg] / [A.orf, C.jpg, D.jpg]: JPEG stack keeps A in both orders
+            let jpg_c = shot_frame(&mut c, "C.jpg", 2000, MediaKind::Image, false, false);
+            let jpg_d = shot_frame(&mut c, "D.jpg", 100, MediaKind::Image, false, false);
+            c.apply(Op::SetStack { id: raw_stack, photos: vec![orf_a, jpg_c], collapsed: false }).unwrap();
+            assert_eq!(c.bracket_sets(&[jpg_a, jpg_b, orf_a, jpg_c]), vec![vec![jpg_a, jpg_b]]);
+            assert_eq!(c.bracket_sets(&[orf_a, jpg_c, jpg_a, jpg_b]), vec![vec![jpg_a, jpg_b]]);
+            c.apply(Op::SetStack { id: raw_stack, photos: vec![orf_a, jpg_c, jpg_d], collapsed: false }).unwrap();
+            assert_eq!(c.bracket_sets(&[jpg_a, jpg_b, orf_a, jpg_c, jpg_d]), vec![vec![jpg_a, jpg_b], vec![jpg_c, jpg_d]]);
+            assert_eq!(c.bracket_sets(&[orf_a, jpg_c, jpg_d, jpg_a, jpg_b]), vec![vec![jpg_c, jpg_d], vec![jpg_a, jpg_b]]);
+        }
     }
 
     #[test]
