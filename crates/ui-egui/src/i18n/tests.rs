@@ -12,6 +12,20 @@ fn the_exit_full_screen_label_is_a_message_the_gaps_report_asks_for() {
     );
 }
 
+/// The tooltips of the faces on a person's page are messages the translation-gaps report asks every
+/// language for, so a catalog can translate them.
+#[test]
+fn the_face_tooltips_on_a_persons_page_are_messages_the_gaps_report_asks_for() {
+    let messages = format_messages();
+    for tooltip in [
+        "Looks like {name} (similarity {score:.2}). Click to confirm.",
+        "{name} — click to open this photo",
+        "All above: confirm {above_count} faces as {name} (this face and every shown face with equal or higher similarity). Press A.",
+    ] {
+        assert!(messages.contains(tooltip), "the gaps report never asks for {tooltip:?}");
+    }
+}
+
 /// Each language through its menu command and the control channel's locale tags, saved by its
 /// code: built-in labels follow it, user values and ids don't, the window paints its text and
 /// the bundled fonts have its letters.
