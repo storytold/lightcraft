@@ -1479,6 +1479,9 @@ mod tests {
         let got = denoise_linear_rgb(&img, Some(&clip_from), &DimLinear(MockLinearRgb { scale: 1.0 }), &p, &Control::default()).unwrap();
         let camera_clipped = got.data[48 * w + 20];
         assert!(camera_clipped.iter().all(|&v| (v - 0.4).abs() < 0.01), "sensor-clipped pixel kept undenoised: {camera_clipped:?}");
+        // the second tile (from x = 24) reads its own part of the clip map
+        let later_tile = got.data[48 * w + 35];
+        assert!(later_tile.iter().all(|&v| (v - 0.4).abs() < 0.01), "sensor-clipped pixel of a later tile kept undenoised: {later_tile:?}");
         let converted_white = got.data[48 * w + 60];
         assert!(converted_white.iter().all(|&v| (v - 0.9).abs() < 0.01), "unclipped pixel denoised: {converted_white:?}");
         let plain = got.data[48 * w + 5];

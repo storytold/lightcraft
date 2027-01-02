@@ -383,6 +383,33 @@ fn a_set_up_does_not_start_after_its_coordination_deadline() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The wait for another process's set-up and this one's own share one deadline: a lock released inside it does not give the
+/// card the whole limit again.
+#[test]
+fn a_set_up_that_ends_after_the_deadline_it_shares_with_its_wait_is_not_used() {
+    let dir = folder("shared-deadline");
+    let marker = dir.join(GPU_SETUP_MARKER);
+    let other = std::fs::OpenOptions::new().read(true).write(true).truncate(false).create(true).open(dir.join(super::gpu::GPU_SETUP_LOCK)).unwrap();
+    other.lock().unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        drop(other);
+    });
+    // the wait and the set-up each fit in the limit, together they do not
+    let (ended, end) = std::sync::mpsc::channel();
+    let card = move || {
+        std::thread::sleep(Duration::from_millis(800));
+        let _ = ended.send(());
+        Ok(1)
+    };
+    let r = set_up_card(&marker, Duration::from_millis(1000), card, || 2);
+    holder.join().unwrap();
+    assert!(r.as_ref().is_err_and(|e| worth_retrying(e)), "the card came after the deadline: {r:?}");
+    // (the set-up goes on by itself, so the folder stays until it has ended)
+    let _ = end.recv_timeout(Duration::from_secs(10));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Choosing where denoise runs clears a marker a crash left behind, but not one a set-up that is under way owns: that
 /// set-up's own end removes its marker, and clearing it would let a second set-up start beside it. A reset that cannot
 /// have the lock says so instead of reporting a clean card.

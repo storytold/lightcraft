@@ -334,9 +334,6 @@ fn read_raw(spec: &JobSpec) -> Result<(Vec<u8>, lightcraft_raw::RawInfo), MakeEr
                             .into(),
                     ));
                 }
-                if info.active_area.width.saturating_mul(info.active_area.height) > lightcraft_denoise::run::MAX_PIXELS {
-                    return Err(MakeError::Failed("the picture is too large for denoise".into()));
-                }
             } else if info.cpp != 1 || !info.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer) {
                 return Err(MakeError::Unsupported(
                     if builtin {
@@ -353,6 +350,10 @@ fn read_raw(spec: &JobSpec) -> Result<(Vec<u8>, lightcraft_raw::RawInfo), MakeEr
                 return Err(MakeError::Unsupported("only raw files with 1 or 3 samples per pixel can be denoised".into()));
             }
         }
+    }
+    // every way of denoising has this limit: a larger picture is refused before its samples and its RGB are allocated
+    if info.active_area.width.saturating_mul(info.active_area.height) > lightcraft_denoise::run::MAX_PIXELS {
+        return Err(MakeError::Failed("the picture is too large for denoise".into()));
     }
     Ok((bytes, info))
 }

@@ -418,7 +418,8 @@ locally otherwise. If it is slower, nothing is sent, so a photo never waits for 
 `denoise.status` → `device.remote.state` is `slower`, with both times (`remoteMs`, `localMs`). Measured with
 RawNIND: an Apple M3 laptop does a tile in 116 ms, an RTX 3060 Ti reached over Tailscale 345 ms there and back,
 so that laptop keeps its tiles; one without a fast card hands them over. A tile the server fails runs locally; after
-three failures the server is no longer used for that model. Both ends must
+three failures the server is no longer used for that model. Only Bayer
+models (`bayerToRgb`) can use a server: the protocol has no `linearRgb` tiles, so those run on this computer. Both ends must
 run the same model file: the client compares the manifest's SHA-256 (or the file's) when it first greets the server,
 and the server checks it again for every tile. `denoise.status` → `device.remote` reports the server's address, its
 device and whether it is used, or why not.

@@ -251,7 +251,6 @@ pub(super) fn set_up_card<T: Send + 'static, R>(
         drop(ended);
         return Err(GPU_STUCK.into());
     }
-    let started = web_time::Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("denoise-gpu-setup".into())
@@ -263,7 +262,8 @@ pub(super) fn set_up_card<T: Send + 'static, R>(
         })
         .map_err(|e| format!("could not start setting up the graphics card: {e}"))?;
     let here = meanwhile();
-    match rx.recv_timeout(limit.saturating_sub(started.elapsed())) {
+    // what is left of the one deadline: the wait for another process's set-up has used some of it
+    match rx.recv_timeout(limit.saturating_sub(coordination_began.elapsed())) {
         Ok(r) => r.map(|t| (t, here)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!("{GPU_SLOW} {} s, so it is not used", limit.as_secs_f64())),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the GPU runner gave up".into()),

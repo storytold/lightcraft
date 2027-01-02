@@ -1957,6 +1957,59 @@ fn an_xtrans_photo_denoised_by_linear_rec2020_model_transforms_and_exports_clean
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With a model that works in Rec. 2020, what is clipped is still told by the sensor's own values: a patch at sensor white
+/// keeps what the camera recorded, and one the sensor did not clip is denoised though its converted colour is above white.
+#[test]
+fn a_linear_rec2020_model_keeps_what_the_sensor_clipped_and_nothing_else() {
+    use crate::denoise::{JobSpec, RunOn, make_product};
+    const DIM: f32 = 0.8;
+    let dir = temp_dir("xtrans-rec2020-clip");
+    let (w, h) = (192usize, 96usize);
+    let cfa = lightcraft_raw::Cfa::xtrans();
+    // left: sensor white; right: a red below sensor white that the white balance takes above it
+    let (clipped, bright) = ([1.0, 1.0, 1.0], [0.8, 0.3, 0.1]);
+    let data: Vec<u16> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let patch = if x < w / 2 { clipped } else { bright };
+            (256.0 + patch[usize::from(cfa.color_at(x, y))] * (16000.0 - 256.0)) as u16
+        })
+        .collect();
+    let bytes = synthetic_xtrans_dng_of(w, h, data);
+    let path = dir.join("patches.dng");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let raw = lightcraft_raw::decode(&bytes).unwrap();
+    let (matrix, wb) = lightcraft_raw::color::camera_to_rec2020(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
+    let m = matrix.to_f32();
+    let converted = m.iter().map(|r| (0..3).map(|c| r[c] * bright[c] * wb[c]).sum::<f32>()).fold(f32::MIN, f32::max);
+    assert!(converted > 1.05, "the patch tells the two domains apart: {converted}");
+
+    let mut manifest = linear_manifest("dimming");
+    manifest.space = LinearSpace::LinRec2020;
+    let job = JobSpec {
+        path: path.to_string_lossy().into_owned(),
+        read: None,
+        product: dir.join("patches.lcdn"),
+        key: "k".into(),
+        manifest,
+        onnx: dir.join("model.onnx"),
+        model: Default::default(),
+        warm_model: Default::default(),
+        loader: gains_linear_loader(&Default::default(), [DIM; 3]),
+        parallel: 2,
+        run_on: RunOn::Auto,
+        hot_pixels: None,
+    };
+    assert_eq!(make_product(&job, None), Ok(true));
+    let product = lightcraft_denoise::product::read(&job.product, "k", 1).unwrap();
+    let white = product.data[h / 2 * w + w / 4];
+    assert!(white.iter().all(|v| (v - 1.0).abs() < 0.01), "the clipped patch keeps the sensor's white: {white:?}");
+    let red = product.data[h / 2 * w + w * 3 / 4][0];
+    assert!((red - bright[0] * DIM).abs() < 0.01, "the patch the sensor did not clip is denoised: {red}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A linear model whose answer is the same negative value everywhere, to see what the engine does with values below zero.
 struct BelowZeroLinear {
     runs: Arc<AtomicUsize>,
