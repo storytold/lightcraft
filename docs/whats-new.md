@@ -39,6 +39,8 @@
 - When a Denoise or face recognition model is removed while its settings can't be saved (a full or read-only drive), or
   while another program has the model open, the model stays installed and can be removed again. Before, its files could
   be gone while the settings still named it, and removing it again said that it isn't installed (issue #7469).
+- If cleanup fails after the model's weights are deleted, Settings shows the incomplete removal with a Retry removal
+  button so leftover files can be cleared once the obstruction is gone.
 
 ### Convert Negative keeps the scene's color by default
 - A new conversion makes only the film's black and white points neutral (Measure: Scene Color in Advanced). Before, it
