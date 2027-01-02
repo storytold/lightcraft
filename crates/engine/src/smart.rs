@@ -279,9 +279,8 @@ impl PreviewPath {
         {
             std::fs::create_dir(dir)?;
         }
-        if crate::file_access::current().is_some() {
-            copy_proxy(&from, target)?;
-        } else if std::fs::hard_link(&from, target).is_err() {
+        // under the roots a link would be a second name: copy (`||` short-circuits, so no link is tried there)
+        if crate::file_access::current().is_some() || std::fs::hard_link(&from, target).is_err() {
             copy_proxy(&from, target)?;
         }
         Ok(true)
