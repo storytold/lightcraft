@@ -2,7 +2,7 @@
 //! only talks to a running app and the lists of commands and controls work, and work on photos in this
 //! process says why it can't run.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -70,29 +70,67 @@ fn says_why(result: &Value) -> bool {
     result["isError"] == true && result["content"][0]["text"].as_str().is_some_and(|t| t.contains("worker threads could not start"))
 }
 
+/// A folder that this test made, only its user's, removed with what is in it when dropped.
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let temp = std::env::temp_dir();
+        let name = || format!("lightcraft-cli-no-pool-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+        Self::first_free(std::iter::repeat_with(|| temp.join(name())))
+    }
+
+    /// The first of `candidates` that nobody has made yet: one that exists, a link included, is left alone.
+    fn first_free(mut candidates: impl Iterator<Item = PathBuf>) -> Self {
+        let made = candidates.find(|dir| match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+            Err(e) => panic!("{}: {e}", dir.display()),
+        });
+        PrivateDir(made.unwrap())
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A folder left by an earlier process with this one's id is neither used nor removed.
+#[test]
+fn a_private_folder_is_never_one_that_exists() {
+    let parent = PrivateDir::new();
+    let (taken, free) = (parent.0.join("taken"), parent.0.join("free"));
+    std::fs::create_dir(&taken).unwrap();
+    std::fs::write(taken.join("sentinel"), b"sentinel").unwrap();
+    let made = PrivateDir::first_free([taken.clone(), free.clone()].into_iter());
+    assert_eq!(made.0, free);
+    drop(made);
+    assert!(!free.exists(), "the folder made here is removed");
+    assert_eq!(std::fs::read(taken.join("sentinel")).unwrap(), b"sentinel");
+}
+
 /// A stand-in for the app: it answers every request, and `ui.render` writes the picture a CLI run with
 /// [`App::temp`] as its temporary folder asks for, and no other file. Dropped, it stops listening
 /// and its folder is removed; the CLIs it serves end first, so declare them after it.
 struct App {
     addr: String,
     /// A folder of this app's own, holding `temp`.
-    dir: PathBuf,
+    dir: PrivateDir,
     stop: Arc<AtomicBool>,
     listener: Option<JoinHandle<()>>,
 }
 
 impl App {
     fn start() -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!("lightcraft-cli-app-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        // never recursive: a folder someone else made isn't used
-        let mut private = std::fs::DirBuilder::new();
-        private.mode(0o700).create(&dir).unwrap();
-        private.create(dir.join("tmp")).unwrap();
+        let dir = PrivateDir::new();
+        std::fs::create_dir(dir.0.join("tmp")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let stop = Arc::new(AtomicBool::new(false));
-        let (stopped, temp) = (stop.clone(), dir.join("tmp"));
+        let (stopped, temp) = (stop.clone(), dir.0.join("tmp"));
         let listener = std::thread::spawn(move || {
             for stream in listener.incoming().take_while(|_| !stopped.load(Ordering::SeqCst)) {
                 serve(stream.unwrap(), &temp);
@@ -103,7 +141,7 @@ impl App {
 
     /// The temporary folder for the CLIs that render through this app.
     fn temp(&self) -> PathBuf {
-        self.dir.join("tmp")
+        self.dir.0.join("tmp")
     }
 }
 
@@ -116,7 +154,6 @@ impl Drop for App {
         {
             let _ = listener.join();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -165,13 +202,13 @@ fn the_stand_in_app_leaves_existing_files_alone() {
         writeln!(stream, "{}", json!({"id": 1, "method": "ui.render", "params": {"path": path}})).unwrap();
         serde_json::from_str(&answers.next().unwrap().unwrap()).unwrap()
     };
-    for path in [app.dir.join("render.png"), app.temp().join("render.png"), made.join("other.png"), made.join("render.png")] {
+    for path in [app.dir.0.join("render.png"), app.temp().join("render.png"), made.join("other.png"), made.join("render.png")] {
         std::fs::write(&path, b"sentinel").unwrap();
         let answer = render(&path);
         assert_eq!(answer["ok"], false, "{}: {answer}", path.display());
         assert_eq!(std::fs::read(&path).unwrap(), b"sentinel", "{}", path.display());
     }
-    let elsewhere = app.dir.join("new.png");
+    let elsewhere = app.dir.0.join("new.png");
     assert_eq!(render(&elsewhere)["ok"], false);
     assert!(!elsewhere.exists(), "nor does it make a file elsewhere");
     std::fs::remove_file(made.join("render.png")).unwrap();
@@ -225,9 +262,8 @@ fn a_session_without_a_window_says_each_time_that_it_cannot_start() {
         lightcraft_testkit::skip!(System, "`ulimit -v` can't set the address space limit that keeps rayon's threads from starting");
         return;
     }
-    let config = std::env::temp_dir().join(format!("lightcraft-cli-no-pool-{}", std::process::id()));
-    std::fs::create_dir_all(&config).unwrap();
-    let mut mcp = Mcp::start(cli(&["mcp", "--when-closed", "headless"]).env("CRAFT_FLAGS", "AI-MCP").env("LIGHTCRAFT_CONFIG_DIR", &config));
+    let config = PrivateDir::new();
+    let mut mcp = Mcp::start(cli(&["mcp", "--when-closed", "headless"]).env("CRAFT_FLAGS", "AI-MCP").env("LIGHTCRAFT_CONFIG_DIR", &config.0));
     // listing the tools does no work here
     assert!(mcp.rpc("tools/list", json!({}))["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()));
     for _ in 0..2 {
@@ -235,5 +271,4 @@ fn a_session_without_a_window_says_each_time_that_it_cannot_start() {
         assert!(says_why(&r), "{r}");
     }
     mcp.end();
-    let _ = std::fs::remove_dir_all(&config);
 }
