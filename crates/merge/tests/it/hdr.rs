@@ -303,6 +303,127 @@ fn scaled_log_error(r: &Rgb32f, t: &Rgb32f) -> f32 {
 
 const NO_ALIGN: HdrOptions = HdrOptions { align: false, deghost: Deghost::None };
 
+/// In a low-key bracket, clipped highlights and a small surviving bright patch must not reverse
+/// the exposure order estimated without metadata or pixel pairs that are well exposed in both frames.
+#[test]
+fn sparse_positive_samples_do_not_reverse_exposure_order() {
+    let dark = Rgb32f::from_fn(100, 100, |x, y| if y == 0 { [if x == 0 { 0.9 } else { 0.5 }; 3] } else { [0.0; 3] });
+    let bright = Rgb32f::from_fn(100, 100, |_, y| if y == 0 { [1.0; 3] } else { [0.000004; 3] });
+    let frame = |img| {
+        let mut f = Frame::from_linear_rec2020(img, None);
+        f.clip = 1.0;
+        f
+    };
+    let shot = [frame(dark), frame(bright)];
+    for order in [[0usize, 1], [1, 0]] {
+        let result = merge_hdr(order.iter().map(|&i| shot[i].clone()).collect(), &NO_ALIGN, &no_progress).unwrap();
+        let dark_pos = order.iter().position(|&i| i == 0).unwrap();
+        let bright_pos = order.iter().position(|&i| i == 1).unwrap();
+        assert_eq!(result.reference, bright_pos, "{order:?}: reference, EV {:?}", result.ev);
+        assert!(result.ev[dark_pos] < result.ev[bright_pos], "{order:?}: EV {:?}", result.ev);
+        assert!(result.ev_exif.is_none());
+    }
+}
+
+/// When most of the subject clips, its small surviving dim patch is not representative of the
+/// whole subject. The black border is identical in both frames and there are too few usable pairs.
+#[test]
+fn partially_clipped_subject_keeps_bracket_exposure_order() {
+    let dark = Rgb32f::from_fn(100, 100, |_, y| {
+        [if y < 60 {
+            0.0
+        } else if y == 99 {
+            0.1
+        } else {
+            0.5
+        }; 3]
+    });
+    let bright = Rgb32f::from_fn(100, 100, |_, y| {
+        [if y < 60 {
+            0.0
+        } else if y == 99 {
+            0.2
+        } else {
+            1.0
+        }; 3]
+    });
+    let frame = |img| {
+        let mut f = Frame::from_linear_rec2020(img, None);
+        f.clip = 1.0;
+        f
+    };
+    let shot = [frame(dark), frame(bright)];
+    for order in [[0usize, 1], [1, 0]] {
+        let result = merge_hdr(order.iter().map(|&i| shot[i].clone()).collect(), &NO_ALIGN, &no_progress).unwrap();
+        let dark_pos = order.iter().position(|&i| i == 0).unwrap();
+        let bright_pos = order.iter().position(|&i| i == 1).unwrap();
+        assert_eq!(result.reference, bright_pos, "{order:?}: reference, EV {:?}", result.ev);
+        let stops = result.ev[bright_pos] - result.ev[dark_pos];
+        assert!((stops - 1.0).abs() < 1e-6, "{order:?}: EV {:?}", result.ev);
+        assert!(result.ev_exif.is_none());
+    }
+}
+
+fn assert_no_exif_one_stop(dark: Rgb32f, bright: Rgb32f) {
+    let frame = |img| {
+        let mut f = Frame::from_linear_rec2020(img, None);
+        f.clip = 1.0;
+        f
+    };
+    let shot = [frame(dark), frame(bright)];
+    for order in [[0usize, 1], [1, 0]] {
+        let result = merge_hdr(order.iter().map(|&i| shot[i].clone()).collect(), &NO_ALIGN, &no_progress).unwrap();
+        let dark_pos = order.iter().position(|&i| i == 0).unwrap();
+        let bright_pos = order.iter().position(|&i| i == 1).unwrap();
+        assert_eq!(result.reference, bright_pos, "{order:?}: reference, EV {:?}", result.ev);
+        let stops = result.ev[bright_pos] - result.ev[dark_pos];
+        assert!((stops - 1.0).abs() < 1e-6, "{order:?}: EV {:?}", result.ev);
+        assert!(result.ev_exif.is_none());
+    }
+}
+
+/// The bright exposure makes a black background slightly positive, but the same saturated
+/// highlights cannot move the estimator to different parts of the two luminance distributions.
+#[test]
+fn no_exif_clipped_support_with_background_signal_keeps_exposure_order() {
+    let dark = Rgb32f::from_fn(100, 100, |_, y| {
+        [if y < 94 {
+            0.0
+        } else if y < 99 {
+            1.0
+        } else {
+            0.1
+        }; 3]
+    });
+    let bright = Rgb32f::from_fn(100, 100, |_, y| {
+        [if y < 94 {
+            0.000004
+        } else if y < 99 {
+            1.0
+        } else {
+            0.2
+        }; 3]
+    });
+    assert_no_exif_one_stop(dark, bright);
+}
+
+/// A clipped red channel does not make the luminance of the entire red pixel 1.0. There are
+/// only 400 usable neutral pairs, so this exercises the no-EXIF brightness fallback.
+#[test]
+fn no_exif_clipped_red_channel_keeps_weighted_luminance() {
+    let dark = Rgb32f::from_fn(100, 100, |_, y| {
+        if y < 60 {
+            [0.0; 3]
+        } else if y < 96 {
+            [0.5, 0.0, 0.0]
+        } else {
+            [0.125; 3]
+        }
+    });
+    let bright = dark.map(|c| c.map(|v| v * 2.0));
+    assert_no_exif_one_stop(dark, bright);
+}
+
 /// Gap 29 (#4853): JPEG brackets were merged as if their decoded values were linear light, so the camera's tone curve
 /// stayed in the radiance. The curve recovered from the bracket brings the merge far closer to the scene.
 #[test]

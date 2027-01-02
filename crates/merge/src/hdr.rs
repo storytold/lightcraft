@@ -1,7 +1,7 @@
 //! HDR merge of exposure brackets.
 //!
 //! 1. **Order and reference.** Frames are ordered by brightness (EXIF exposure, or median
-//!    luminance without EXIF; ties by content); the middle one is the reference (geometry, colour
+//!    luminance at a common rank without EXIF; ties by content); the middle one is the reference (geometry, colour
 //!    and the output's default brightness come from it). Everything below runs in that order, so
 //!    the result is the same whatever order the frames come in.
 //! 2. **Auto align** ([`crate::align`]): each frame is registered to the reference and resampled
@@ -216,7 +216,10 @@ pub fn align_bracket(mut frames: Vec<Frame>, opts: &HdrOptions, progress: &Progr
 
     // 1. brightness order and reference
     let exif: Option<Vec<f64>> = frames.iter().map(|f| f.exposure).collect();
-    let medians: Vec<f32> = frames.par_iter().map(|f| align::median_luma(&f.image, f.clip)).collect();
+    let medians = match &exif {
+        Some(e) if e.iter().any(|v| (v - e[0]).abs() > 0.1) => frames.par_iter().map(|f| align::median_luma(&f.image, f.clip)).collect(),
+        _ => align::bracket_luma(&frames),
+    };
     let brightness: Vec<f64> = match &exif {
         Some(e) if e.iter().any(|v| (v - e[0]).abs() > 0.1) => e.clone(),
         _ => medians.iter().map(|m| (*m as f64).log2()).collect(),
