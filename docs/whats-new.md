@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Waiting exports are still there after a restart
+- Exports that wait their turn are kept in the library when you quit or LightCraft stops unexpectedly. At the next start
+  a message counts them, and nothing starts by itself: File → Start Waiting Exports runs them, and File → Discard Waiting
+  Exports removes them. Each uses the edits the photos had when you asked for it. If an original or the folder is
+  missing, LightCraft says so and keeps the export. The export that was running when you quit is not kept (#7310).
+
 ### Sort people by name
 - The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
   A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.

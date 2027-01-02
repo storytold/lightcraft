@@ -705,6 +705,18 @@ impl MediaCache {
         self.source_ref_for(q, level, true, wanted, for_look)
     }
 
+    /// [`Self::source_ref_uncached`] of `p` holding the settings an export was queued with, which may not be the
+    /// photo's now: with the denoised picture `denoise` those settings ask for, never the one the photo has now.
+    pub(crate) fn source_ref_as_queued(&mut self, p: &Photo, level: SourceLevel, denoise: Option<(DenoiseSpec, PairLoader)>) -> SourceRef {
+        let wanted = self.camera_profile_of(p);
+        let for_look = self.look_loader.is_some() && lightcraft_pipeline::looks::is_look_profile(&p.develop.profile.id) && denoise.is_none();
+        let mut r = self.source_ref_plain(p, level, false, wanted, for_look);
+        if let SourceRef::File { denoise: d, .. } = &mut r {
+            *d = denoise;
+        }
+        r
+    }
+
     fn source_ref_with(&mut self, p: &Photo, level: SourceLevel, cached: bool) -> SourceRef {
         let wanted = self.camera_profile_of(p);
         let for_look = self.for_look(p);

@@ -2664,6 +2664,7 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             Some(prev) => export_previous(app, ctx, prev),
             None => Err("nothing exported yet — use Export…".into()),
         },
+        "app.exportWaiting" => crate::export_task::start_held(app, ctx, p),
         _ => return None,
     };
     Some(r)

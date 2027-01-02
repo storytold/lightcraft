@@ -62,6 +62,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         }
         "photo.editInPhotoCraft" | "photo.editInExternal" => app.session.active().is_some() && app.services.open_with.is_some(),
         "app.exportPrevious" => app.session.active().is_some() && app.session.last_export.is_some(),
+        "app.exportWaiting" => app.services.write_shared.is_some() && crate::export_task::held(app) > 0,
         "app.copyPhoto" => crate::export_task::can_copy_photo(app),
         "dialog.pasteSettings" => app.session.active().is_some() && app.session.clipboard.is_some(),
         "photo.openOriginalInExternal" => {

@@ -215,6 +215,62 @@ fn photos_imports(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+/// `export.queue`: the kept exports, each with what stands in its way.
+fn queue(s: &mut Session, _: &Value) -> Result<Value> {
+    let queue = s.export_queue();
+    let batches: Vec<Value> = queue
+        .batches()
+        .map(|(b, waiting)| {
+            let mut v = json!({
+                "id": b.id,
+                "state": if waiting { "waiting" } else { "held" },
+                "queuedAt": b.queued_at,
+                "photos": b.photos.len(),
+                "format": b.options.format,
+                "dir": b.dir,
+                "problems": s.export_problems(b),
+            });
+            if let Some(path) = &b.exact {
+                v["exact"] = json!(path);
+            }
+            v
+        })
+        .collect();
+    let mut reply = json!({"batches": batches});
+    if let Some(why) = queue.not_read() {
+        reply["notRead"] = json!(why);
+    }
+    Ok(reply)
+}
+
+/// An export is kept: one that waits, or one held from an earlier session.
+fn has_kept_export(s: &Session) -> std::result::Result<(), String> {
+    let queue = s.export_queue();
+    if queue.batches().next().is_some() { Ok(()) } else { Err(queue.not_read().unwrap_or("no exports are waiting").to_string()) }
+}
+
+/// `export.queue.clear {id?}`.
+fn clear_queue(s: &mut Session, p: &Value) -> Result<Value> {
+    const ID: &str = "export.queue.clear";
+    // (a mistyped `id` must not clear everything)
+    if let Some(k) = p.as_object().and_then(|o| o.keys().find(|k| *k != "id")) {
+        return Err(bad(ID, format!("unknown parameter `{k}` (only id)")));
+    }
+    let id = match p.get("id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(ID, "`id` must be a batch number"))?),
+    };
+    let cleared = s.clear_exports(id);
+    if let Some(id) = id.filter(|_| cleared == 0) {
+        return Err(bad(ID, format!("no waiting export {id} (see export.queue)")));
+    }
+    let mut reply = json!({"cleared": cleared});
+    if let Some(why) = s.export_queue_unsaved() {
+        reply["notSaved"] = json!(why);
+    }
+    Ok(reply)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
@@ -270,6 +326,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 s.check_write_target(path).map_err(|e| bad("export.checkTarget", e))?;
                 Ok(json!({"path": path}))
             }
+        ),
+        cmd!(
+            read "export.queue",
+            "Waiting Exports",
+            [],
+            None,
+            "{} → {batches: [{id, state: waiting|held, queuedAt, photos: count, format, dir, exact?, problems: [{kind: photoGone|originalMissing|destinationMissing, photo?, path}]}], notRead?: why} (oldest first; waiting: behind an export of this session, held: kept from an earlier one, starts only when asked; notRead: the library's export-queue.json couldn't be read or replaced, so waiting exports aren't kept)",
+            always,
+            queue
+        ),
+        cmd!(
+            query "export.queue.clear",
+            "Discard Waiting Exports",
+            ["File"],
+            None,
+            "{id?: batch (default all)} → {cleared, notSaved?}: removes waiting and held exports; one that waits behind an export of this session no longer starts. `notSaved` is the error when the library's export-queue.json couldn't be written (tried again with the next change)",
+            has_kept_export,
+            clear_queue
         ),
     ];
     // Apple Events to Photos' import command (macOS); not in the web build. Not journaled: a

@@ -199,6 +199,8 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "app.copyPhoto",
             "app.exportPrevious",
             "@Export with Preset",
+            "app.exportWaiting",
+            "export.queue.clear",
             "---",
             "dialog.print",
             "dialog.contactSheet",
@@ -1362,6 +1364,8 @@ fn says_why_it_refused(app: &LightcraftApp, id: &str) -> bool {
         id,
         "app.export"
             | "app.exportPrevious"
+            | "app.exportWaiting"
+            | "export.queue.clear"
             | "app.copyPhoto"
             | "photo.locate"
             | "file.backupLibrary"

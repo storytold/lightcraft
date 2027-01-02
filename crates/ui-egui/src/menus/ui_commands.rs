@@ -374,6 +374,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // the active photo is a film negative: switch the conversion on and open its panel
     ("photo.convertNegative", "Convert Negative", None, "Photo"),
     ("app.exportPrevious", "Export with Previous", Some("Cmd+Alt+Shift+E"), "File"),
+    // {id?, anyway?}: the exports kept from an earlier session (`crate::export_task::start_held` documents the reply)
+    ("app.exportWaiting", "Start Waiting Exports", None, "File"),
     // the rating keys (0–5) and the color-label keys (6–9), a command each so each can have another key in Help ▸ Keyboard
     // Shortcuts; they run `photo.rate` / `photo.label` as the Photo menu's rows do (`crate::shortcuts::culling_command`)
     ("photo.rate0", "Clear rating", Some("0"), ""),

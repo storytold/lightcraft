@@ -21,6 +21,8 @@ use crate::LightcraftApp;
 
 mod clipboard;
 pub(crate) use clipboard::{can_copy_photo, clipboard_option, copy_photo, is_copying};
+mod held;
+pub(crate) use held::{held, kept_note, library_opened, start_held};
 
 pub struct ExportTask {
     pub total: usize,
@@ -66,6 +68,9 @@ pub struct Queued {
     cancel: Arc<AtomicBool>,
     /// The waiting row; dropped (gone from the stack) when the export starts or is dropped.
     row: TaskGuard,
+    /// Its record in the library's `export-queue.json` (issue #7310): released when it leaves the line, left there when the
+    /// app goes away. `None`: it isn't kept.
+    kept: Option<u64>,
 }
 
 /// Start exporting `items` in the background, then do `after` with the files written (Add to Apple
@@ -73,7 +78,8 @@ pub struct Queued {
 /// fatal. `warning` is added to what the finished export says. While another export runs, it is queued
 /// behind it ([`Queued`]) and `{queued: n}` says how many are waiting with it; a waiting export works out
 /// `after` from `opts` when it starts, so it reserves Apple Photos only then (the export in front of it may
-/// hold it), and keeps `warning` until it ends.
+/// hold it), and keeps `warning` until it ends. It is kept in the library for the next start (`kept`), or the reply says
+/// why not (`notKept`), and so does a toast when a library on disk is open.
 pub fn start(
     app: &mut LightcraftApp,
     items: Vec<PreparedExport>,
@@ -85,17 +91,58 @@ pub fn start(
     if exports_waiting_or_running(app) {
         app.services.write_shared.as_ref().ok_or("no background writer")?;
         // ✕ pressed on waiting exports since the last frame: they no longer count
-        app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
+        drop_cancelled(app);
         check_room(app)?;
         let total = items.len();
         let cancel = Arc::new(AtomicBool::new(false));
-        // English, like every row's label (the panel translates it); the count is its progress, "0 of n"
-        let guard = app.session.activity.start("export", "Waiting to export", Cancel::Flag(cancel.clone()));
-        guard.progress(0, total as u64);
-        app.export_queue.push_back(Queued { items, opts, to, warning, cancel, row: guard });
-        return Ok(json!({"background": true, "total": total, "queued": app.export_queue.len()}));
+        let kept = app.session.hold_export(&items, &opts, &to, warning.as_deref(), cancel.clone());
+        wait_in_line(app, items, opts, to, warning, cancel, kept.as_ref().ok().copied());
+        let mut reply = json!({"background": true, "total": total, "queued": app.export_queue.len(), "kept": kept.is_ok()});
+        if let Err(why) = kept {
+            // (without a library on disk nobody expects it to be kept)
+            if app.session.library.as_ref().is_some_and(|l| l.on_disk) {
+                app.toast_error_now(crate::i18n::tr_format!(
+                    "This export waits its turn, but is lost if LightCraft quits before that: {why}",
+                    why = why
+                ));
+            }
+            reply["notKept"] = json!(why);
+        }
+        return Ok(reply);
     }
     start_now(app, items, opts, to, after, warning)
+}
+
+/// Put an export at the end of the line. `cancel` takes it out again; `kept` is its record in the library.
+fn wait_in_line(
+    app: &mut LightcraftApp,
+    items: Vec<PreparedExport>,
+    opts: ExportOptions,
+    to: Destination,
+    warning: Option<String>,
+    cancel: Arc<AtomicBool>,
+    kept: Option<u64>,
+) {
+    // English, like every row's label (the panel translates it); the count is its progress, "0 of n"
+    let row = app.session.activity.start("export", "Waiting to export", Cancel::Flag(cancel.clone()));
+    row.progress(0, items.len() as u64);
+    app.export_queue.push_back(Queued { items, opts, to, warning, cancel, row, kept });
+}
+
+/// The waiting exports whose ✕ was pressed leave the line, and their records the library. Quitting presses every ✕
+/// too, but its records are held by then ([`lightcraft_engine::Session::cancel_tasks_for_quit`]) and stay.
+fn drop_cancelled(app: &mut LightcraftApp) {
+    let mut released = Vec::new();
+    app.export_queue.retain(|q| {
+        let stays = !q.cancel.load(Ordering::Relaxed);
+        if !stays {
+            released.extend(q.kept);
+        }
+        stays
+    });
+    for id in released {
+        app.session.release_export(id);
+    }
 }
 
 /// Each waiting export holds its prepared photos: as many wait as the activity line takes, no more. Asked before an
@@ -147,7 +194,7 @@ fn photos_busy(app: &LightcraftApp) -> bool {
 /// library it was asked for in (another may be open by now). One that can't start says why in `export.last`
 /// (`error`) and in a toast that stays longer, one for all that failed in this pass, and the one after it is tried.
 fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
-    app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
+    drop_cancelled(app);
     let mut failed: Vec<String> = Vec::new();
     while let Some(q) = app.export_queue.front() {
         if q.opts.add_to_photos && photos_busy(app) {
@@ -155,7 +202,11 @@ fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             break;
         }
-        let Some(Queued { mut items, opts, to, warning, .. }) = app.export_queue.pop_front() else { break };
+        let Some(Queued { mut items, opts, to, warning, kept, .. }) = app.export_queue.pop_front() else { break };
+        // (also when it can't start: that is said below, and the same start would fail again)
+        if let Some(id) = kept {
+            app.session.release_export(id);
+        }
         let total = items.len();
         lightcraft_engine::export::refresh_guards(&mut items, app.session.original_guard());
         match start_now(app, items, opts, to, None, warning.clone()) {
@@ -521,7 +572,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             task.guard.progress(done as u64, task.total as u64);
             task.guard.detail(&current);
             // a waiting export whose ✕ was pressed leaves the queue (and its row the stack)
-            app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
+            drop_cancelled(app);
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
             app.export = None;

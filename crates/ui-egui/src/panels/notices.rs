@@ -336,7 +336,12 @@ fn close_answer(app: &mut LightcraftApp, check_tasks: bool) -> bool {
             names.push(crate::i18n::tr("Importing from Photo Server"));
         }
         if !names.is_empty() {
-            app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
+            let mut text = tasks_message(names.len(), &names.join(", "));
+            // (stopped here too, but listed again at the next start)
+            if let Some(kept) = crate::export_task::kept_note(app) {
+                text = format!("{text} {kept}");
+            }
+            app.quit_prompt = Some(QuitPrompt::Tasks(text));
             return false;
         }
     }
