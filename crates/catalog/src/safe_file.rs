@@ -1304,6 +1304,34 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     compare_files(a, b, false).unwrap_or(false)
 }
 
+/// How many directory entries name the file `path` opens.
+///
+/// Symbolic links are followed, so the count is the file a read would open, not the link itself.
+/// On Unix this is `nlink`. On Windows it is the link count from `GetFileInformationByHandle`
+/// through `winapi-util` (already used here for file identity; this crate has no `unsafe`).
+/// Anywhere else the count cannot be read and this returns [`io::ErrorKind::Unsupported`].
+///
+/// A directory's count is not a hard-link count: on Unix it includes `.`, `..` and each child
+/// directory. Callers that mean "does this file have another name" skip directories.
+pub fn link_count(path: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(path)?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use winapi_util::{Handle, file::information};
+        let handle = Handle::from_path_any(path)?;
+        Ok(information(&handle)?.number_of_links())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "the number of names of a file cannot be read on this system"))
+    }
+}
+
 /// [`same_file`] for a check that must not let an unknown identity pass: `Err` when the metadata
 /// of either path cannot be read for a reason other than the path not existing (for example a
 /// folder it cannot enter), or when both paths exist with the same length but the file identity
@@ -1311,6 +1339,34 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 /// exist is still `Ok(false)`.
 pub fn same_file_strict(a: &Path, b: &Path) -> io::Result<bool> {
     compare_files(a, b, true)
+}
+
+/// Whether `a` and `b` are one file by identity alone: the device and inode, or on Windows the volume serial number and
+/// file index. Unlike [`same_file_strict`] it never falls back to comparing spellings, so two files whose names differ
+/// only in case are not taken for one. `Err` when an identity cannot be read; a path that does not exist is `Ok(false)`.
+pub fn same_identity(a: &Path, b: &Path) -> io::Result<bool> {
+    let missing = |e: &io::Error| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
+    let (ma, mb) = match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => (ma, mb),
+        (Err(e), _) | (_, Err(e)) if !missing(&e) => return Err(e),
+        _ => return Ok(false),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(windows)]
+    {
+        let _ = (ma, mb);
+        let (ia, ib) = file_identities(a, b)?;
+        same_windows_identity(ia, ib).ok_or_else(|| io::Error::other("cannot compare Windows file identities"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (ma, mb);
+        Ok(false)
+    }
 }
 
 fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
@@ -1505,20 +1561,28 @@ pub fn has_multiple_links(path: &Path) -> bool {
 /// collisions cannot alias distinct files.
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WindowsIdentity {
-    full: Option<(u64, [u8; 16])>,
-    legacy: (u64, u64),
+pub(crate) struct WindowsIdentity {
+    pub(crate) full: Option<(u64, [u8; 16])>,
+    pub(crate) legacy: (u64, u64),
 }
 
 /// Compare two Windows file identities, preferring full 128-bit `FileIdInfo` when both handles
 /// provide it; otherwise fall back to the non-zero legacy 64-bit volume/index pair.
 #[cfg(any(windows, test))]
-fn same_windows_identity(a: WindowsIdentity, b: WindowsIdentity) -> Option<bool> {
+pub(crate) fn same_windows_identity(a: WindowsIdentity, b: WindowsIdentity) -> Option<bool> {
     match (a.full, b.full) {
         (Some(fa), Some(fb)) => Some(fa == fb),
         (None, None) => (a.legacy.1 != 0 && b.legacy.1 != 0).then_some(a.legacy == b.legacy),
         _ => None,
     }
+}
+
+/// The full and legacy Windows identity of one path, read while its handle is open.
+#[cfg(windows)]
+pub(crate) fn windows_file_identity(path: &Path) -> io::Result<WindowsIdentity> {
+    use winapi_util::Handle;
+    let handle = Handle::from_path_any(path)?;
+    Ok(WindowsIdentity { full: lightcraft_wincolor::open_file_id(handle.as_file()), legacy: windows_file_id(&handle)? })
 }
 
 /// The full and legacy Windows file identities of `a` and `b`, read while both handles are open.
@@ -2153,6 +2217,22 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// Detects when two different names refer to the same file.
+    /// Identity tells a second name from a copy with the same bytes.
+    #[test]
+    fn same_identity_is_not_fooled_by_equal_files() {
+        let d = temp("identity");
+        let (a, copy, link) = (d.join("a"), d.join("b"), d.join("link"));
+        fs::write(&a, b"same").unwrap();
+        fs::write(&copy, b"same").unwrap();
+        assert!(!same_identity(&a, &copy).unwrap());
+        assert!(!same_identity(&a, &d.join("gone")).unwrap());
+        if fs::hard_link(&a, &link).is_ok() {
+            assert!(same_identity(&a, &link).unwrap());
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// Publishes a single file, then an image with its sidecar, into the empty folder `dir`, checks
     /// the lengths the folder lists before any of them is opened, and returns the syncs made.
     fn publish_groups_listed_at_full_length(dir: &Path) -> u64 {
@@ -2278,6 +2358,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A hard link is the same file under another name.
     #[test]
     fn same_file_sees_a_hard_link_under_another_name() {
         let d = temp("same-link");
@@ -2295,6 +2376,9 @@ mod tests {
             }
         }
         fs::write(d.join("copy.png"), b"original").unwrap();
+        assert_eq!(link_count(&p).unwrap(), 2, "the original and the link are two names");
+        assert_eq!(link_count(&linked).unwrap(), 2);
+        assert_eq!(link_count(&d.join("copy.png")).unwrap(), 1, "a copy is one name");
         assert!(same_file(&p, &linked), "a hard link is the same file");
         assert!(same_file(&linked, &p));
         assert!(!same_file(&p, &d.join("copy.png")), "a copy with the same content and length is another file");

@@ -26,7 +26,11 @@ fn existing_dng_names(path: &str) -> Vec<PathBuf> {
     let p = Path::new(path);
     let dir = p.parent().unwrap_or(Path::new(""));
     let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
-    let Ok(entries) = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) else { return Vec::new() };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    if crate::file_access::check_read(dir).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut found: Vec<(u64, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
@@ -108,7 +112,9 @@ fn write_or_find_dng_for(
     write_verified_dng(path, &dng).map(|written| (written, false, input_hash, image, has_offset))
 }
 
+/// Probe and write a verified DNG beside `path` under the current automation write root.
 fn write_verified_dng(path: &str, dng: &[u8]) -> std::result::Result<WrittenDng, String> {
+    crate::file_access::check_write_container(crate::merge::output_dir(path))?;
     let info = crate::files::probe_bytes("converted.dng", dng)?;
     let (out, file) = lightcraft_catalog::safe_file::write_new_unique_open(&mut dng_names(path), dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
@@ -233,7 +239,10 @@ fn find_same_dng(
     let mut first_taken = None;
     for cand in existing_dng_names(path) {
         let cand = cand.to_string_lossy().to_string();
-        if Path::new(&cand) == Path::new(path) || !std::fs::symlink_metadata(&cand).is_ok_and(|m| m.is_file()) {
+        if Path::new(&cand) == Path::new(path)
+            || crate::file_access::check_read(&cand).is_err()
+            || !std::fs::symlink_metadata(&cand).is_ok_and(|m| m.is_file())
+        {
             continue;
         }
         let bytes = match file_bytes {
@@ -254,7 +263,9 @@ fn find_same_dng(
     first_taken
 }
 
+/// Read and hash the raw input file at `path` under the current automation read root.
 fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::result::Result<(Vec<u8>, String), String> {
+    crate::file_access::check_read(path)?;
     let bytes = match file_bytes {
         Some(r) => r(path)?,
         None => crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?,
@@ -296,11 +307,25 @@ struct PlannedConversion {
     ops: Vec<Op>,
 }
 
+/// May each photo's file be read, and a new file be written next to it? Asked of them all before
+/// any work starts, so a refusal leaves nothing behind for the photos before it.
+fn check_beside_originals(s: &Session, ids: &[lightcraft_catalog::PhotoId], c: &str) -> Result<()> {
+    for id in ids {
+        if let Some(Source::File { path }) = s.catalog.photo(*id).map(|ph| &ph.source) {
+            crate::file_access::check_read(path).map_err(|e| bad(c, e))?;
+            crate::file_access::check_write_container(crate::merge::output_dir(path)).map_err(|e| bad(c, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Convert selected supported raw photos to DNG beside their originals.
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
     s.refuse_while_trashing(C)?;
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
+    check_beside_originals(s, &ids, C)?;
     let mut prepared = false;
     let mut batch: Vec<PlannedConversion> = Vec::new();
     // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
@@ -527,7 +552,7 @@ fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(dir) = s.media.smart_dir.as_deref() {
             let target = crate::smart::PreviewPath::new(dir, &new);
-            match crate::smart::PreviewPath::new(dir, old).carry_to(&target) {
+            match crate::smart::PreviewPath::new(dir, old).carry_to(&target, s.smart_previews_dir.is_none()) {
                 Ok(true) => s.media.smart_availability.invalidate(&target.candidates()),
                 Ok(false) => {}
                 Err(e) => warnings.push(json!([
@@ -661,6 +686,13 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         conflict: crate::export::Conflict::Unique,
         ..Default::default()
     };
+    check_beside_originals(s, &ids, C)?;
+    // `dir` is only written for demo photos (a file photo is copied beside its original, checked above). The
+    // command's path table does not list it, so the demo folder is checked here, and only when it is used.
+    let demo_dir = super::str_param(p, "dir").unwrap_or("");
+    if !demo_dir.is_empty() && ids.iter().any(|id| matches!(s.catalog.photo(*id).map(|ph| &ph.source), Some(Source::Demo { .. }))) {
+        crate::file_access::check_write_container(std::path::Path::new(demo_dir)).map_err(|e| bad(C, e))?;
+    }
     // An edit in progress on any of the photos is committed before the first copy is rendered: Auto Sync carries it to
     // other photos of the selection, and a copy made before would hold the look they no longer have.
     s.prepare_settled(&ids, |_| Ok(())).map_err(|e| bad(C, e))?;
@@ -733,7 +765,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
             });
         // that photo's file can be the render itself, whatever the spelling of its path (#6158): then it must stay
         let is_render = found.as_ref().is_some_and(|(_, path)| *path == out || (crate::export::Disk::native().same_file)(path, &out));
-        if !is_render {
+        if !is_render && crate::file_access::check_write(&out).is_ok() {
             let _ = std::fs::remove_file(&out);
         }
         // else only a copy this command could have made (next to the original, named `<name>-Edit…`): same bytes alone
@@ -1480,21 +1512,37 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.duplicate";
     s.refuse_while_trashing(C)?;
-    let mut made = Vec::new();
-    for id in s.targets(p)? {
+    let ids = s.targets(p)?;
+    check_beside_originals(s, &ids, C)?;
+    // Plan and check every destination before copying or committing any photo so a later refusal leaves no partial copies.
+    let mut planned = std::collections::HashSet::new();
+    let mut plan = Vec::with_capacity(ids.len());
+    for id in ids {
         let Some(ph) = s.catalog.photo(id).map(|p| (**p).clone()) else { continue };
         let Source::File { path } = &ph.source else { return Err(bad(C, "a generated demo photo has no file to duplicate")) };
-        let src = Path::new(path);
+        let path = path.clone();
+        let src = Path::new(&path);
         let stem = src.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
         let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let dir = src.parent().unwrap_or(Path::new(""));
-        let mut dst = dir.join(format!("{stem}-copy{ext}"));
+        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut name = format!("{stem}-copy{ext}");
+        let mut dst = dir.join(&name);
+        let mut key = canon_dir.join(name.to_lowercase());
         let mut n = 2;
-        while dst.exists() {
-            dst = dir.join(format!("{stem}-copy-{n}{ext}"));
+        while dst.symlink_metadata().is_ok() || planned.contains(&key) {
+            name = format!("{stem}-copy-{n}{ext}");
+            dst = dir.join(&name);
+            key = canon_dir.join(name.to_lowercase());
             n += 1;
         }
-        std::fs::copy(src, &dst).map_err(|e| bad(C, format!("{path}: {e}")))?;
+        crate::file_access::check_write(&dst).map_err(|e| bad(C, e))?;
+        planned.insert(key);
+        plan.push((id, ph, path, dst));
+    }
+    let mut made = Vec::new();
+    for (id, ph, path, dst) in plan {
+        std::fs::copy(Path::new(&path), &dst).map_err(|e| bad(C, format!("{path}: {e}")))?;
         let new = s.catalog.alloc_photo_id();
         let mut q = ph.clone();
         q.id = new;
@@ -2336,6 +2384,7 @@ mod tests {
         assert!(undone.embedded_lens.is_none() && !undone.develop.optics.lens_profile, "one undo step");
     }
 
+    /// Reload reclassifies only copies that point to the probed file path.
     #[test]
     fn reload_classifies_only_copies_using_the_probed_file() {
         let mut cat = lightcraft_catalog::Catalog::new();
@@ -2361,5 +2410,67 @@ mod tests {
         }
         let other = cat.photo(PhotoId(3)).unwrap();
         assert_eq!((other.kind, other.format.as_str()), (lightcraft_catalog::MediaKind::Raw, "DNG"));
+    }
+
+    /// Duplicating two records that name the same directory through a symlink alias creates two distinct files.
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_through_directory_alias_creates_distinct_copies() {
+        let base = crate::tests::TestDir::new("dup-dir-alias");
+        let real_dir = base.join("photos");
+        let alias_dir = base.join("alias");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &alias_dir).unwrap();
+        let src_real = real_dir.join("shot.png");
+        let src_alias = alias_dir.join("shot.png");
+        let img = lightcraft_raster::Rgba8 { width: 2, height: 2, data: vec![[100, 120, 140, 255]; 4] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(&src_real, png).unwrap();
+        let mut s = Session::new();
+        let p1 = Photo::new(PhotoId(1), Source::File { path: src_real.to_string_lossy().into_owned() }, "shot.png", "PNG", 2, 2, "");
+        let mut p2 = Photo::new(PhotoId(2), Source::File { path: src_alias.to_string_lossy().into_owned() }, "shot.png", "PNG", 2, 2, "");
+        p2.copy_of = Some(PhotoId(1));
+        s.catalog.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(p1) }, Op::AddPhoto { photo: Box::new(p2) }] }).unwrap();
+        let res = duplicate(&mut s, &json!({"ids": [1, 2]})).unwrap();
+        let made: Vec<PhotoId> = res["ids"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+        assert_eq!(made.len(), 2);
+        let path_a = std::fs::canonicalize(match &s.catalog.photo(made[0]).unwrap().source {
+            Source::File { path } => path,
+            _ => panic!("expected file source"),
+        })
+        .unwrap();
+        let path_b = std::fs::canonicalize(match &s.catalog.photo(made[1]).unwrap().source {
+            Source::File { path } => path,
+            _ => panic!("expected file source"),
+        })
+        .unwrap();
+        assert_ne!(path_a, path_b, "duplicates reached via alias must not overwrite each other");
+        assert!(path_a.is_file() && path_b.is_file());
+    }
+
+    /// Duplicating two records whose paths differ only by letter case reserves distinct copy names.
+    #[test]
+    fn duplicate_with_different_case_creates_distinct_copies() {
+        let base = crate::tests::TestDir::new("dup-case");
+        std::fs::create_dir_all(&*base).unwrap();
+        let lower = base.join("shot.png");
+        let upper = base.join("SHOT.png");
+        let img = lightcraft_raster::Rgba8 { width: 2, height: 2, data: vec![[100, 120, 140, 255]; 4] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(&lower, &png).unwrap();
+        if !upper.exists() {
+            std::fs::write(&upper, &png).unwrap();
+        }
+        let mut s = Session::new();
+        let p1 = Photo::new(PhotoId(1), Source::File { path: lower.to_string_lossy().into_owned() }, "shot.png", "PNG", 2, 2, "");
+        let mut p2 = Photo::new(PhotoId(2), Source::File { path: upper.to_string_lossy().into_owned() }, "SHOT.png", "PNG", 2, 2, "");
+        p2.copy_of = Some(PhotoId(1));
+        s.catalog.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(p1) }, Op::AddPhoto { photo: Box::new(p2) }] }).unwrap();
+        let res = duplicate(&mut s, &json!({"ids": [1, 2]})).unwrap();
+        let made: Vec<PhotoId> = res["ids"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+        assert_eq!(made.len(), 2);
+        let name_a = s.catalog.photo(made[0]).unwrap().file_name.to_lowercase();
+        let name_b = s.catalog.photo(made[1]).unwrap().file_name.to_lowercase();
+        assert_ne!(name_a, name_b, "copies differing only by case must not collide");
     }
 }

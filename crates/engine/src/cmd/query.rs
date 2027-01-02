@@ -450,10 +450,8 @@ pub fn specs() -> Vec<CommandSpec> {
             let lightcraft_catalog::Source::File { path } = &ph.source else {
                 return Ok(json!({"catalog":catalog,"exif": [], "xmp": [], "note": "a generated demo photo has no file"}));
             };
-            let bytes = match match &s.media.file_bytes {
-                Some(r) => r(path),
-                None => std::fs::read(path).map_err(|e| format!("{path}: {e}")),
-            } {
+            crate::file_access::check_read(path).map_err(|e| super::bad("photo.allMetadata", e))?;
+            let bytes = match crate::merge::read_file(s.media.file_bytes.as_ref(), path) {
                 Ok(bytes) => bytes,
                 // what LightCraft saved is still worth showing when the original is offline or gone
                 Err(e) => return Ok(json!({"catalog": catalog, "exif": [], "xmp": [], "note": format!("the file can't be read: {e}")})),
@@ -464,7 +462,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 .collect();
             // Keep sidecar precedence; reuse the loaded bytes for embedded XMP.
             let packet = match s.sidecar_lookup(ph.id).find(path) {
-                Some(sc) => std::fs::read_to_string(sc).ok(),
+                Some(sc) => crate::file_access::check_read(&sc).ok().and_then(|()| std::fs::read_to_string(sc).ok()),
                 None => lightcraft_meta::embedded(&bytes).xmp,
             };
             let xmp: Vec<Value> = packet
@@ -489,6 +487,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if !ph.meta.fuji_recipe_recheck && !lightcraft_meta::might_hold_fuji_recipe(&ph.meta.camera, &ph.format, &ph.file_name) {
                 return Ok(json!({"present": false}));
             }
+            crate::file_access::check_read(path).map_err(|e| super::bad("photo.fujiRecipe", e))?;
             let recipe = if let Some(read) = &s.media.file_bytes {
                 let bytes = read(path).map_err(|e| super::bad("photo.fujiRecipe", e))?;
                 lightcraft_meta::recipe_from_bytes(&bytes)

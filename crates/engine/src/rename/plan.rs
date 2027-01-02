@@ -274,6 +274,12 @@ impl Session {
         // Never move a path from an obsolete preview. It may already belong to another photo.
         let mut sources = HashSet::new();
         for plan in plans {
+            if let Some(ref from) = plan.from_path {
+                crate::file_access::check_write(from).map_err(crate::EngineError::Other)?;
+            }
+            if let Some(ref to) = plan.to_path {
+                crate::file_access::check_write(to).map_err(crate::EngineError::Other)?;
+            }
             if let Some(from) = &plan.from_path
                 && (!sources.insert(Path::new(from))
                     || plan.to_path.is_none()

@@ -793,10 +793,11 @@ impl PreparedExport {
         use std::sync::mpsc::{RecvTimeoutError, channel};
         let (tx, rx) = channel();
         let flag = cancel.clone();
+        let roots = crate::file_access::handoff();
         std::thread::Builder::new()
             .name("lc-clipboard-render".into())
             .spawn(move || {
-                let _ = tx.send(self.render_clipboard(&flag));
+                let _ = tx.send(roots.run(|| self.render_clipboard(&flag)));
             })
             .map_err(|e| format!("could not start the render: {e}"))?;
         loop {
@@ -832,6 +833,7 @@ impl PreparedExport {
         })?
     }
 
+    /// Run the prepared export work and return its completed output.
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
@@ -844,10 +846,7 @@ impl PreparedExport {
                         "{label}: a DNG of the raw data can't hold the Infrared camera look; export the rendered photo instead, or turn off Infrared camera look first"
                     ));
                 }
-                let bytes = match &read {
-                    Some(r) => r(&path)?,
-                    None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
-                };
+                let bytes = crate::merge::read_file(read.as_ref(), &path)?;
                 let Some(dng) = dng else {
                     // the file is copied byte for byte: refuse rather than leak a location it embeds
                     if remove_location {
@@ -1044,6 +1043,10 @@ impl crate::Session {
     pub fn check_after_export(&self, o: &ExportOptions) -> Result<(), String> {
         if !o.add_to_photos {
             return Ok(());
+        }
+        // what `export.addToPhotos` is refused for, and a preset can ask for it too
+        if crate::file_access::current().is_some() {
+            return Err("automation command refused: adding to Apple Photos hands files to another application".into());
         }
         if let Some(why) = apple_photos_unsupported() {
             return Err(why.into());

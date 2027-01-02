@@ -286,12 +286,14 @@ pub(crate) fn keep_stamp(op: Op, photo: &Photo, held: bool) -> Op {
     }
 }
 
+/// Relink the selected missing photo to an existing file.
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     s.refuse_while_trashing(C)?;
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo (give `id`)"))?;
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
     let abs = std::path::absolute(path).map_err(|e| bad(C, e.to_string()))?;
+    crate::file_access::check_read(&abs).map_err(|e| bad(C, e))?;
     if !abs.is_file() {
         return Err(bad(C, format!("{path}: no such file")));
     }
@@ -471,6 +473,7 @@ pub(crate) fn stored_hash(p: &Photo) -> Option<&str> {
 pub(crate) fn file_hash(path: &str) -> Option<String> {
     use std::io::Read;
     // the opened file must be regular (a FIFO or device would never end), and no more than its size at open is read
+    crate::file_access::check_read(path).ok()?;
     let file = crate::read_file::open_for_read(path).ok()?;
     let meta = file.metadata().ok().filter(|m| m.is_file())?;
     hash_reader(file.take(meta.len()))

@@ -1,5 +1,4 @@
-//! 3D LUT profiles, backed by `craft_develop::lut`.
-
+//! 3D colour LUT profiles.
 //!
 //! An imported `.cube` profile's table is resolved through the render's
 //! [`crate::SourceInfo::profiles`] ([`crate::imported`]), never through a process-wide registry.

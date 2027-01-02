@@ -22,3 +22,7 @@ log = { workspace = true }
 craft-control = { workspace = true }
 # The challenge sign-in to the window's agent server (`craft_automation::client`; no egui without `ui`).
 craft-automation = { workspace = true }
+
+[dev-dependencies]
+# tests record why they skip (`cargo xtask ci` lists the skips)
+lightcraft-testkit = { workspace = true }

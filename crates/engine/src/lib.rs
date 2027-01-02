@@ -50,6 +50,7 @@ mod faces_arrange;
 mod faces_index;
 #[cfg(not(target_arch = "wasm32"))]
 mod faces_worker;
+pub mod file_access;
 pub mod files;
 #[cfg(not(target_arch = "wasm32"))]
 mod focus_scan;
@@ -1171,6 +1172,8 @@ pub struct Session {
     pub library: Option<library::Library>,
     /// Identity of current library opening; refreshed only after a successful open.
     pub(crate) library_identity: Arc<()>,
+    /// The folder of the library being opened, while its profiles are registered (it is not `library` yet).
+    pub(crate) opening_folder: Option<lightcraft_catalog::OpenedFolder>,
     /// XMP sidecar preferences (persisted with the library).
     pub xmp: sidecar::XmpPrefs,
     /// Parameters of the last export (`app.export` params, minus targets), persisted in prefs.json.
@@ -1383,10 +1386,12 @@ impl Session {
         self.trash_busy.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// The generation of the library this session has open (bumped on every open).
     pub fn library_generation(&self) -> u64 {
         self.library_generation
     }
 
+    /// An empty session with its own number and no library.
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1494,6 +1499,7 @@ impl Session {
             active_spot: None,
             library: None,
             library_identity: Arc::new(()),
+            opening_folder: None,
             trash_busy: Arc::default(),
             trash_library: Arc::default(),
             trash_history_apart: false,
@@ -1600,6 +1606,7 @@ impl Session {
     /// (not for a task that waited: the call that asked for it is recorded already).
     fn dispatch(&mut self, id: &str, params: &Value, journal: bool) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        file_access::check_command(id, params).map_err(|e| EngineError::BadParams { cmd: id.to_string(), msg: e })?;
         // a command that validates the photos a call names isn't held back by the selection
         if !(spec.explicit_targets && cmd::names_photos(id, params)) {
             (spec.enabled)(self).map_err(|why| EngineError::Disabled(id.to_string(), why))?;
@@ -1739,6 +1746,8 @@ impl Session {
         }
     }
 
+    /// Run `f` as command `id` with the guard, the auto versions, the sidecar auto-write and the durable save (see
+    /// [`Session::execute_fn`]), journaling `journal` when given.
     fn run_command(&mut self, id: &str, journal: Option<&Value>, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
         let sequence = |s: &Session| s.library.as_ref().map(|lib| lib.journal().seq());
         let before = sequence(self);

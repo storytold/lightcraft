@@ -348,6 +348,9 @@ pub(crate) type Listing = (Vec<(std::ffi::OsString, EntryKind)>, bool, Option<st
 /// The names in folder `dir` alone, with no question to the disk about any of them: no folder is entered, and a link is
 /// named without a look at where it leads. `None` when it can't be listed, or `cancel` was set meanwhile.
 pub(crate) fn list_folder(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> Option<Listing> {
+    if crate::file_access::check_read(dir).is_err() {
+        return None;
+    }
     let modified = settled_time(dir);
     let mut names = Vec::new();
     let mut complete = true;
@@ -371,6 +374,28 @@ pub(crate) fn list_folder(dir: &Path, cancel: &std::sync::atomic::AtomicBool) ->
         names.push((entry.file_name(), kind));
     }
     Some((names, complete, modified))
+}
+
+/// Classify a directory entry's type and optional file size for a folder listing.
+fn entry_kind(ft: &std::io::Result<std::fs::FileType>, size: Option<u64>) -> EntryKind {
+    match ft {
+        Ok(t) if t.is_symlink() => EntryKind::Other,
+        Ok(t) if t.is_dir() => EntryKind::Folder,
+        Ok(t) if t.is_file() => EntryKind::File(size),
+        _ => EntryKind::Other,
+    }
+}
+
+/// Record a non-directory entry from the walk stack when permitted by the active read roots.
+fn visit_file(path: PathBuf, keep: &mut impl FnMut(&Path) -> bool, out: &mut Walked) {
+    if crate::file_access::check_read(&path).is_err() {
+        return;
+    }
+    if keep(&path) {
+        out.files.push(path);
+    } else {
+        out.skipped = out.skipped.saturating_add(1);
+    }
 }
 
 /// [`files_in`] that asks the disk for nothing more once `cancel` is set (what it found is part of it then).
@@ -397,6 +422,7 @@ struct Asked<'a> {
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
+/// Walk a folder tree while applying the supplied inclusion and traversal rules.
 fn walk(
     root: &Path,
     library: Option<&Path>,
@@ -407,6 +433,11 @@ fn walk(
     Asked { list_only, cancel }: Asked,
 ) -> Walked {
     let mut out = Walked::default();
+    // (nothing about a root the roots refuse is asked of the disk, not even where it leads)
+    if crate::file_access::check_read(root).is_err() {
+        out.unreadable = out.unreadable.saturating_add(1);
+        return out;
+    }
     let stopped = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     // canonical folders reached through a link, so a link loop is walked at most once
     let mut linked: HashSet<PathBuf> = HashSet::new();
@@ -419,11 +450,11 @@ fn walk(
     let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, true)];
     while let Some((path, depth, is_dir)) = stack.pop().filter(|_| !stopped()) {
         if !is_dir {
-            if keep(&path) {
-                out.files.push(path);
-            } else {
-                out.skipped = out.skipped.saturating_add(1);
-            }
+            visit_file(path, &mut keep, &mut out);
+            continue;
+        }
+        if crate::file_access::check_read(&path).is_err() {
+            out.unreadable = out.unreadable.saturating_add(1);
             continue;
         }
         if library.as_ref().is_some_and(|l| l.keeps_out(&path)) {
@@ -475,13 +506,7 @@ fn walk(
             }
             let ft = e.file_type();
             if let Some(listed) = listed.as_mut() {
-                let kind = match &ft {
-                    Ok(t) if t.is_symlink() => EntryKind::Other,
-                    Ok(t) if t.is_dir() => EntryKind::Folder,
-                    Ok(t) if t.is_file() => EntryKind::File(size),
-                    _ => EntryKind::Other,
-                };
-                listed.push((e.file_name(), kind));
+                listed.push((e.file_name(), entry_kind(&ft, size)));
             }
             if is_hidden {
                 continue;
@@ -494,7 +519,8 @@ fn walk(
                 }
             };
             let dir = if ft.is_symlink() {
-                if library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
+                // (a link out of the automation roots is passed over, whatever it leads to)
+                if crate::file_access::check_read(&p).is_err() || library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
                     continue;
                 }
                 // a link (or a Windows junction): a folder is entered once, a file is a file

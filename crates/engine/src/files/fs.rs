@@ -59,6 +59,7 @@ pub(super) fn quick_image_srgb(header: &[u8], window: &[u8], adobe_rgb: bool, ma
 /// denoised picture. It holds two pictures at once, so it counts for more at the memory gate than a plain load.
 pub fn fs_pair_loader() -> PairLoader {
     Arc::new(|path: &str, max_edge: usize, spec: &DenoiseSpec, with: RawDecode<'_>| {
+        crate::file_access::check_read(path).map_err(|e| format!("{path}: {e}"))?;
         let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
         let weight = len * if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 4 } else { 10 };
         let gate = crate::memory::work_gate();
@@ -85,6 +86,7 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
 
 /// Probe a whole file (its bytes are read once, and hashed).
 pub(super) fn probe_file(path: &str) -> Result<ProbeInfo, String> {
+    crate::file_access::check_read(path).map_err(|e| format!("{path}: {e}"))?;
     // one open, then everything from the open file: its size and modification time are not
     // round trips of their own (on a network share each of them is one)
     let file = crate::read_file::open_for_read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -118,6 +120,7 @@ const PARTIAL_SHARE: u64 = 6;
 /// the file — is probed whole, with its hash.
 pub fn fs_header_probe() -> FileProbe {
     Arc::new(|path: &str| {
+        crate::file_access::check_read(path).map_err(|e| format!("{path}: {e}"))?;
         let info = match probe_partial(path) {
             Ok(Some(info)) => Ok(info),
             Ok(None) | Err(_) => probe_file(path),
@@ -131,6 +134,7 @@ pub fn fs_header_probe() -> FileProbe {
 /// [`fs_header_probe`]'s partial read: `None` when the file has to be probed whole.
 pub(super) fn probe_partial(path: &str) -> std::io::Result<Option<ProbeInfo>> {
     use lightcraft_raw::sparse::{Ranges, header_plan, preview_plan};
+    crate::file_access::check_read(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     let mut file = crate::read_file::open_regular(path)?;
     // (its size and modification time from the open file: no round trips of their own)
     let meta = file.metadata()?;
@@ -223,6 +227,7 @@ pub fn fs_look_loader() -> FileLoader {
 
 /// Read `path` and `load` it, waiting on [`crate::memory::work_gate`] as [`fs_hooks`] explains.
 fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
+    crate::file_access::check_read(path).map_err(|e| format!("{path}: {e}"))?;
     let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
     let weight = len.saturating_mul(if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 3 } else { 6 });
     let gate = crate::memory::work_gate();

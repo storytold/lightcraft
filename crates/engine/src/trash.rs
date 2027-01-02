@@ -73,12 +73,14 @@ pub trait Bin: Send + Sync {
 
     /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now.
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(to).map_err(std::io::Error::other)?;
         move_back(at, to)
     }
 
     /// Erase the file at `path` for good: only for a file on a disk without a Trash, after the
     /// person was asked about exactly that.
     fn erase(&self, path: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(path).map_err(std::io::Error::other)?;
         std::fs::remove_file(path)
     }
 
@@ -101,7 +103,9 @@ pub trait Bin: Send + Sync {
 pub struct SystemBin;
 
 impl Bin for SystemBin {
+    /// Move `path` to the system Trash after verifying write-root access.
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        crate::file_access::check_write(path).map_err(BinError::Failed)?;
         system_trash(path)
     }
 
@@ -119,11 +123,15 @@ impl Bin for SystemBin {
         available()
     }
 
+    /// Whether the system's Trash is on the disk `folder` is on, asked through the system's own rules ([`system_trash_here`]).
     fn trash_here(&self, folder: &Path) -> TrashHere {
         system_trash_here(folder)
     }
+
+    /// Move a trashed file from `at` back to `to` after verifying write-root access on `to`, removing the XDG Trash note.
     #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(to).map_err(std::io::Error::other)?;
         move_back(at, to)?;
         // (the file is back either way, readable for the person who put it there)
         #[cfg(windows)]

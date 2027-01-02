@@ -144,6 +144,7 @@ fn injected(f: Fault) -> bool {
 /// Create each level of a watched layout only after checking its parent.
 /// The chosen root can itself be a link. A layout must stay below its target.
 pub(crate) fn prepare_directory(root: &Path, dir: &Path) -> io::Result<()> {
+    crate::file_access::check_write_container(root).map_err(io::Error::other)?;
     let outside = || io::Error::other(format!("{} is outside the chosen import folder {}", dir.display(), root.display()));
     let relative = dir.strip_prefix(root).map_err(|_| outside())?;
     fs::create_dir_all(root)?;
@@ -334,7 +335,8 @@ pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
         .filter_map(|e| {
             let n = e.file_name().to_string_lossy().to_string();
             let (base, ext) = n.rsplit_once('.')?;
-            if !ext.eq_ignore_ascii_case("xmp") || !e.path().is_file() {
+            // (a name the roots refuse is kept, for the preflight to refuse, and is not asked about)
+            if !ext.eq_ignore_ascii_case("xmp") || (crate::file_access::may_probe(e.path()) && !e.path().is_file()) {
                 return None;
             }
             // `IMG_1.cr3.xmp` names `IMG_1.CR3` too: some apps lower-case the photo's extension
@@ -358,6 +360,17 @@ pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
 /// only when `owns_stem`: a file whose sibling owns it (a JPEG beside its raw, issue #4713) never
 /// takes a copy of the sibling's packet under its own new name; the owner takes it.
 pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Result<Placed, String> {
+    crate::file_access::check_read(src)?;
+    crate::file_access::check_write(src)?;
+    crate::file_access::check_write_container(dir)?;
+    // before anything is placed, so a refusal leaves nothing behind
+    // (the place only: a sidecar a sibling's move placed has two names, and is judged with its pair below)
+    for (sc, shared) in sidecars_of(src) {
+        if !shared || owns_stem {
+            crate::file_access::check_place(&sc, crate::file_access::Access::Read)?;
+            crate::file_access::check_place(&sc, crate::file_access::Access::Write)?;
+        }
+    }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -381,14 +394,31 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
         let sc_ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
         let sc_dst =
             if stem_named { placed.dst.with_extension(&sc_ext) } else { PathBuf::from(format!("{}.{sc_ext}", placed.dst.to_string_lossy())) };
-        let r = if sc_dst.exists() {
-            match same_bytes(&sc, &sc_dst) {
-                Ok(true) => Ok(false),
-                Ok(false) => Err(format!("a different sidecar is already at {} (the original is kept)", sc_dst.display())),
-                Err(e) => Err(format!("{}: {e} (the original is kept)", sc_dst.display())),
+        // (nothing asks the disk about a name the roots refuse: a link there could lead anywhere)
+        let r = if let Err(e) = crate::file_access::check_place(&sc_dst, crate::file_access::Access::Read)
+            .and_then(|()| crate::file_access::check_place(&sc_dst, crate::file_access::Access::Write))
+        {
+            Err(e)
+        } else if sc_dst.exists() {
+            if lightcraft_catalog::safe_file::same_file_strict(&sc, &sc_dst).unwrap_or(false) {
+                // A sibling's move placed it: two names of one file, which is no third name. Nothing to compare.
+                crate::file_access::check_write_pair(&sc, &sc_dst).map(|()| false)
+            } else {
+                // one already there is compared, so it has to be readable: a link out of the roots isn't
+                match crate::file_access::check_read(&sc)
+                    .and_then(|()| crate::file_access::check_read(&sc_dst))
+                    .and_then(|()| same_bytes(&sc, &sc_dst).map_err(|e| format!("{}: {e} (the original is kept)", sc_dst.display())))
+                {
+                    Ok(true) => Ok(false),
+                    Ok(false) => Err(format!("a different sidecar is already at {} (the original is kept)", sc_dst.display())),
+                    Err(e) => Err(e),
+                }
             }
         } else {
-            link_or_copy(&sc, &sc_dst).map(|()| true).map_err(|e| format!("move {}: {e} (the original is kept)", sc.display()))
+            // a new name for it, so it has to be an ordinary file with one name
+            crate::file_access::check_read(&sc)
+                .and_then(|()| link_or_copy(&sc, &sc_dst).map_err(|e| format!("move {}: {e} (the original is kept)", sc.display())))
+                .map(|()| true)
         };
         match r {
             Ok(created) => placed.sidecars.push(PlacedSidecar {
@@ -418,6 +448,8 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
 /// (whose recorded metadata and hash would be stale). Without one the copy is compared byte for
 /// byte with the source.
 pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, File), String> {
+    crate::file_access::check_read(src)?;
+    crate::file_access::check_write_container(dir)?;
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -443,12 +475,28 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
 /// file on disk as `file` (same identity: a hard link, or the file reached through a second mount)
 /// is refused, whatever its bytes. Returns the backup's path, and whether this call made
 /// it (`false`: an identical file was already there).
+#[cfg(test)]
 pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, bool), String> {
+    backup_copy_paired(file, root, backup, expect, None)
+}
+
+/// [`backup_copy`] carrying an optional Move source (`paired_src`) so an exact two-name hard-link
+/// pair `(paired_src, file)` can be read for backup while rejecting any extra name.
+pub(crate) fn backup_copy_paired(
+    file: &Path,
+    root: &Path,
+    backup: &Path,
+    expect: Option<lightcraft_preview::Hash128>,
+    paired_src: Option<&Path>,
+) -> Result<(PathBuf, bool), String> {
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
     let dst = backup.join(rel);
     if let Some(dir) = dst.parent() {
+        crate::file_access::check_write_container(dir)?;
         fs::create_dir_all(dir).map_err(|e| format!("backup copy: {}: {e}", dir.display()))?;
     }
+    // (a name already there may be a link out of the roots: judged before it is compared or written)
+    crate::file_access::check_write(&dst)?;
     // (tests: the backup's copy comes out bad, not the main one)
     #[cfg(test)]
     let corrupt = injected(Fault::CorruptBackup);
@@ -456,7 +504,7 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     if corrupt {
         inject(Fault::Corrupt);
     }
-    let r = copy_verified(file, &dst, expect);
+    let r = copy_verified_paired(file, &dst, expect, paired_src);
     #[cfg(test)]
     if corrupt {
         inject(Fault::CorruptBackup);
@@ -467,7 +515,7 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
             if lightcraft_catalog::safe_file::same_file_identity(file, &dst) == Some(true) {
                 return Err(format!("the backup's place {} is the file being imported or its copy: no backup copy was made", dst.display()));
             }
-            match same_bytes(file, &dst) {
+            match same_bytes_paired(file, &dst, paired_src) {
                 Ok(true) => Ok((dst, false)),
                 Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
                 Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
@@ -482,21 +530,23 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
 /// beside it with the same bytes as its own (the backup mirrors the destination, so they share a
 /// folder there too). `Err`: what is missing or changed.
 pub(crate) fn backup_intact(p: &Placed, backup: &Path) -> Result<(), String> {
-    same_backup(&p.dst, backup)?;
+    same_backup(&p.dst, backup, Some(&p.src))?;
     p.sidecars.iter().try_for_each(|sc| sidecar_backup_intact(sc, backup))
 }
 
 /// The backup of a placed sidecar, beside its photo's (`backup`), as [`backup_intact`] checks it.
 fn sidecar_backup_intact(sc: &PlacedSidecar, backup: &Path) -> Result<(), String> {
     let dir = backup.parent().unwrap_or(backup);
-    sc.dst.file_name().map_or(Ok(()), |name| same_backup(&sc.dst, &dir.join(name)))
+    sc.dst.file_name().map_or(Ok(()), |name| same_backup(&sc.dst, &dir.join(name), Some(&sc.src)))
 }
 
-fn same_backup(placed: &Path, copy: &Path) -> Result<(), String> {
+/// Verify that backup `copy` is distinct from `placed` and holds the same bytes (allowing an exact
+/// two-name Move pair with `paired_src`).
+fn same_backup(placed: &Path, copy: &Path, paired_src: Option<&Path>) -> Result<(), String> {
     if lightcraft_catalog::safe_file::same_file_identity(placed, copy) == Some(true) {
         return Err(format!("the backup copy {} is the placed file itself", copy.display()));
     }
-    match same_bytes(placed, copy) {
+    match same_bytes_paired(placed, copy, paired_src) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!("the backup copy {} changed", copy.display())),
         Err(e) => Err(format!("the backup copy {} can't be read: {e}", copy.display())),
@@ -547,7 +597,13 @@ impl HeldOriginal {
         if fs::canonicalize(copy).ok()? == real {
             return None;
         }
-        let (file, _) = open_input(&real).ok()?;
+        let file = match open_input(&real) {
+            Ok((file, _)) => file,
+            Err(_) if crate::file_access::check_write_pair(path, copy).is_ok() => {
+                lightcraft_catalog::safe_file::open_regular_max(&real, u64::MAX).ok()?.0
+            }
+            Err(_) => return None,
+        };
         let stamp = crate::import::RestoreStamp::from_metadata(file.metadata().ok()?)?;
         Some(HeldOriginal { path: path.to_path_buf(), real, file, stamp })
     }
@@ -592,10 +648,12 @@ impl Spare {
     }
 }
 
+/// Log that `path` was left in place because it could not be verified as a spare copy.
 fn log_left(path: &Path) {
     log::warn!("import: {} is not known to be a spare copy the import made: left in place", path.display());
 }
 
+/// Whether `path` no longer exists without following a final symlink.
 fn is_gone(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
@@ -711,8 +769,12 @@ fn find_orphan(w: &Written) -> Option<Spare> {
 
 /// Verify that a placed photo's destination is still a regular file matching its source bytes.
 pub(crate) fn destination_intact(p: &Placed) -> Result<(), String> {
+    // The paths first: comparing the bytes opens both files, and either may have become a link out
+    // of the roots since the copy was placed.
+    crate::file_access::check_write_pair(&p.src, &p.dst)?;
+    // compare the bytes now: either file may have changed since the copy was verified
     let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
-        (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
+        (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_pair_bytes(&p.src, &p.dst).unwrap_or(false),
         _ => false,
     };
     if !same {
@@ -725,6 +787,8 @@ pub(crate) fn destination_intact(p: &Placed) -> Result<(), String> {
 /// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
 /// go afterwards ([`finish_sidecars`]).
 pub(crate) fn finish(p: &Placed) -> Result<(), String> {
+    // the paths first: the byte comparison opens both files, and either may be a link out of the roots
+    crate::file_access::check_write_pair(&p.src, &p.dst)?;
     // compare the bytes now: either file may have changed since the copy was verified
     destination_intact(p)?;
     if injected(Fault::FailRemove) {
@@ -743,7 +807,11 @@ pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String,
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
-        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
+        if let Err(e) = crate::file_access::check_write_pair(&sc.src, &sc.dst) {
+            kept.push((path, format!("could not remove the sidecar ({e})")));
+            continue;
+        }
+        if !same_pair_bytes(&sc.src, &sc.dst).unwrap_or(false) {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
         }
@@ -767,6 +835,9 @@ pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String,
 
 /// A photo (by extension) still beside a stem-named sidecar, sharing its stem.
 pub(crate) fn sibling_photo(sidecar: &Path) -> Option<String> {
+    // listing a folder says what is in it: not one the roots refuse (its place only: a sidecar being
+    // moved has a second name, its placed copy)
+    crate::file_access::may_probe(sidecar).then_some(())?;
     let dir = sidecar.parent()?;
     let stem = sidecar.file_stem()?.to_string_lossy().to_string();
     fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find_map(|f| {
@@ -775,10 +846,13 @@ pub(crate) fn sibling_photo(sidecar: &Path) -> Option<String> {
     })
 }
 
-/// `dst` = `src` without touching `src`: a hard link, else a verified copy. Never overwrites
-/// (`AlreadyExists` when `dst` is taken).
+/// `dst` = `src` without touching `src`: a hard link when unconfined, else a verified single-name
+/// copy. Under automation roots, copying trades extra disk space so prepared Auto white-balance and
+/// negative-conversion reads via `fs_load` and any kept-source Move destination remain readable
+/// under the single-name rule without relaxing `check_read`. Never overwrites (`AlreadyExists`
+/// when `dst` is taken).
 fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt);
+    let force_copy = crate::file_access::current().is_some() || injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt);
     if !force_copy && !is_symlink(src) {
         match fs::hard_link(src, dst) {
             Ok(()) => {
@@ -802,9 +876,14 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
 /// source) when given, else byte for byte against the source. On any failure the partial copy is
 /// removed.
 pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<File> {
+    copy_verified_paired(src, dst, expect, None)
+}
+
+/// [`copy_verified`] allowing `src` to be read when it forms an exact two-name hard-link pair with `paired_src`.
+fn copy_verified_paired(src: &Path, dst: &Path, expect: Option<lightcraft_preview::Hash128>, paired_src: Option<&Path>) -> io::Result<File> {
     let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(dst)?;
     let r = (|| {
-        let (mut inp, _) = open_input(src)?;
+        let (mut inp, _) = open_input_paired(src, paired_src)?;
         if injected(Fault::FailWrite) {
             out.write_all(b"partial")?;
             return Err(io::Error::other("write failed (injected)"));
@@ -829,7 +908,7 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
                 Err(io::Error::other("the copy differs from the original as it was read for the import (a bad copy, or the file changed meanwhile)"))
             }
             Some(_) => Ok(()),
-            None if !same_bytes(src, dst)? => Err(io::Error::other("the copy differs from the original")),
+            None if !same_bytes_paired(src, dst, paired_src)? => Err(io::Error::other("the copy differs from the original")),
             None => Ok(()),
         }
     })();
@@ -926,9 +1005,45 @@ fn open_input(path: &Path) -> io::Result<(File, u64)> {
     Ok((file, meta.len()))
 }
 
+/// [`open_input`] allowing an exact two-name Move hard-link pair when `paired_src` is given.
+fn open_input_paired(path: &Path, paired_src: Option<&Path>) -> io::Result<(File, u64)> {
+    let file = match paired_src {
+        Some(src) => {
+            crate::file_access::check_read_pair(src, path).map_err(io::Error::other)?;
+            crate::read_file::open_for_read_unchecked(path)?
+        }
+        None => crate::read_file::open_for_read(path)?,
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok((file, meta.len()))
+}
+
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.
 pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     same_probed_bytes(a, b, None)
+}
+
+/// [`same_bytes`] allowing `a` to be read when it forms an exact two-name hard-link pair with `paired_src`.
+fn same_bytes_paired(a: &Path, b: &Path, paired_src: Option<&Path>) -> io::Result<bool> {
+    let (mut fa, len_a) = open_input_paired(a, paired_src)?;
+    let (mut fb, len_b) = open_input(b)?;
+    if len_a != len_b {
+        return Ok(false);
+    }
+    same_open_bytes(&mut fa, &mut fb, None)
+}
+
+/// Compare two files after their paths have passed `check_write_pair`, which permits an exact two-name hard-link pair.
+fn same_pair_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let (mut fa, len_a) = lightcraft_catalog::safe_file::open_regular_max(a, u64::MAX)?;
+    let (mut fb, len_b) = lightcraft_catalog::safe_file::open_regular_max(b, u64::MAX)?;
+    if len_a != len_b {
+        return Ok(false);
+    }
+    same_open_bytes(&mut fa, &mut fb, None)
 }
 
 /// When the probe supplied a hash, verify it in the same pass. Two matching

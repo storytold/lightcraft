@@ -137,6 +137,7 @@ fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Work out what the model file `path` is: a known model by its hash, or an `.onnx` with its manifest beside it.
 fn identify(path: &Path, c: &str) -> Result<Source> {
     let meta = std::fs::metadata(path).map_err(|e| bad(c, format!("cannot read `{}`: {e}", path.display())))?;
     if !meta.is_file() {
@@ -149,7 +150,7 @@ fn identify(path: &Path, c: &str) -> Result<Source> {
     let file_name = file_name(path);
     let onnx = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
     let sibling = path.with_file_name("denoise-model.json");
-    let local = (onnx && sibling.is_file()).then(|| local_manifest(&sibling, c));
+    let local = (onnx && crate::file_access::check_read(&sibling).is_ok() && sibling.is_file()).then(|| local_manifest(&sibling, c));
     let declares_hash = matches!(&local, Some(Ok(manifest)) if manifest.sha256.is_some());
     let hash = (declares_hash || known::matches_known_file_size(size_bytes))
         .then(|| std::fs::File::open(path).and_then(|file| sha256_reader(file.take(size_bytes + 1))))

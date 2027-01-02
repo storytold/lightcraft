@@ -219,6 +219,7 @@ pub fn browse_report(input: &ScanInput, root: &str, subfolders: bool) -> std::io
     // one spelling for the folder, and so for its files: `lib/../outside` lists `outside`'s files as
     // the catalog stores them, not as new photos under another name
     let root_path = browse_path(Path::new(root))?;
+    crate::file_access::check_read(&root_path).map_err(std::io::Error::other)?;
     let root = root_path.to_string_lossy().to_string();
     // one of the library's data folders, or the library under another name: nothing to browse
     // (the library compared in the root's spelling; a folder that is not there is an error)
@@ -246,7 +247,9 @@ pub fn browse_report(input: &ScanInput, root: &str, subfolders: bool) -> std::io
         let f = entry.path();
         let kind = entry.file_type()?;
         let is_file = if kind.is_symlink() {
-            if library.as_ref().is_some_and(|l| l.keeps_file_out(&f)) {
+            // (a link out of the automation roots is passed over, as the walk does;
+            // the check first: a link to another computer is asked about by `metadata`, which would contact it)
+            if crate::file_access::check_read(&f).is_err() || library.as_ref().is_some_and(|l| l.keeps_file_out(&f)) {
                 continue;
             }
             match std::fs::metadata(&f) {
@@ -260,7 +263,7 @@ pub fn browse_report(input: &ScanInput, root: &str, subfolders: bool) -> std::io
         } else {
             kind.is_file()
         };
-        if is_file && is_supported(&f) {
+        if is_file && is_supported(&f) && crate::file_access::check_read(&f).is_ok() {
             report.files.push(f.to_string_lossy().to_string());
         }
     }

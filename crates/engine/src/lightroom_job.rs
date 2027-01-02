@@ -131,6 +131,7 @@ impl LightroomLibraryToken {
             && self.library_dir == s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.clone())
     }
 
+    /// The library folder this token was taken for (`None`: no library on disk).
     pub fn library_dir(&self) -> Option<&Path> {
         self.library_dir.as_deref()
     }
@@ -144,6 +145,8 @@ pub struct LightroomStart {
     photos: usize,
     token: LightroomLibraryToken,
     now: String,
+    /// The library folder as it was opened, asked again right before the index is written.
+    library_folder: Option<lightcraft_catalog::OpenedFolder>,
     progress: LightroomProgress,
 }
 
@@ -210,15 +213,21 @@ impl LightroomBatch {
 pub struct LightroomArchiveFinalization {
     path: Option<PathBuf>,
     bytes: Option<Vec<u8>>,
+    /// The library folder as it was opened: the index is written only while the path still leads to it.
+    folder: Option<lightcraft_catalog::OpenedFolder>,
 }
 
 impl LightroomArchiveFinalization {
+    /// Write the import index, if there is one, once the library folder is still the one that was opened.
     pub fn finish(self) -> crate::Result<()> {
         let (Some(path), Some(bytes)) = (self.path, self.bytes) else { return Ok(()) };
         let failed =
             |e: &dyn std::fmt::Display| crate::EngineError::Other(format!("could not write the Lightroom import index {}: {e}", path.display()));
         if bytes.len() > MAX_INDEX_BYTES {
             return Err(failed(&"it exceeds 16 MiB"));
+        }
+        if let Some(folder) = &self.folder {
+            folder.check().map_err(|e| failed(&e))?;
         }
         // the archive refuses a linked `Interop` folder; now that its failure no longer stops the
         // import, the index must refuse it too, or it would be written outside the library
@@ -351,6 +360,8 @@ pub struct LightroomJob {
     import: ImportJob,
     token: LightroomLibraryToken,
     archive_dir: Option<PathBuf>,
+    /// The library folder as it was opened, to tell whether its `Interop` is still the library's own.
+    library_folder: Option<lightcraft_catalog::OpenedFolder>,
     /// Photos already in the library, by path: the shape each catalog record's mapping is for.
     existing: HashMap<String, Shape>,
     progress: LightroomProgress,
@@ -398,6 +409,7 @@ impl LightroomJob {
             import,
             token: LightroomLibraryToken::capture(s),
             archive_dir,
+            library_folder: s.library.as_ref().and_then(|l| l.opened_folder()),
             existing,
             progress,
             queue: VecDeque::new(),
@@ -441,6 +453,11 @@ impl LightroomJob {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
+        // (the library's Interop folder is the library's own only while its folder is still the one that was opened: asked
+        // before anything is extracted into it)
+        if let Some(f) = &self.library_folder {
+            f.check().map_err(|e| error(e.to_string()))?;
+        }
         if let Some(dir) = self.archive_dir.as_deref() {
             // A backup is unpacked here before the archive is staged.
             require_index_folder(dir).map_err(|e| crate::EngineError::Other(format!("cannot import into this library: {e}")))?;
@@ -459,14 +476,15 @@ impl LightroomJob {
             return Err(cancelled());
         }
         let selected = self.file_types.as_ref().map(|types| data.selected_masters(types)).transpose().map_err(error)?;
-        let index_path = self.archive_dir.as_ref().map(|dir| dir.join("lightroom-index.json"));
-        let index = lightroom_catalog::load_index(index_path.as_deref())?;
+        let index_path = self.archive_dir.as_ref().map(|dir| dir.join(lightroom_catalog::INDEX_FILE));
+        let index = lightroom_catalog::load_index_checked(index_path.as_deref(), self.library_folder.as_ref())?;
         // Keep the full catalog in the recovery archive, including images outside this import's selection.
         let archive_path = stage_archive(self.archive_dir.as_deref(), &mut data)?;
         let excluded_images = selected.map_or(0, |ids| data.keep_masters(ids));
         self.ready(data, index, archive_path, excluded_images, cancel)
     }
 
+    /// Prepare the initial [`LightroomStart`] handoff after reading the catalog and index.
     fn ready(
         &mut self,
         mut data: CatalogImport,
@@ -515,6 +533,7 @@ impl LightroomJob {
             photos: n,
             token: self.token.clone(),
             now: self.import.now().to_string(),
+            library_folder: self.library_folder.clone(),
             progress: self.progress.clone(),
         })
     }
@@ -645,6 +664,7 @@ pub struct LightroomImport {
     archive_path: Option<PathBuf>,
     excluded_images: usize,
     token: LightroomLibraryToken,
+    library_folder: Option<lightcraft_catalog::OpenedFolder>,
     steps: lightroom_catalog::ImportSteps,
     photos: usize,
     now: String,
@@ -663,6 +683,7 @@ impl LightroomImport {
             archive_path: start.archive_path,
             excluded_images: start.excluded_images,
             token: start.token,
+            library_folder: start.library_folder,
             steps: lightroom_catalog::ImportSteps::default(),
             photos: start.photos,
             now: start.now,
@@ -746,7 +767,7 @@ impl LightroomImport {
     fn index_write(&self) -> crate::Result<LightroomArchiveFinalization> {
         let path = self.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
         let bytes = if path.is_some() { Some(serde_json::to_vec(&self.apply.index).map_err(|e| error(e.to_string()))?) } else { None };
-        Ok(LightroomArchiveFinalization { path, bytes })
+        Ok(LightroomArchiveFinalization { path, bytes, folder: self.library_folder.clone() })
     }
 
     /// Finish the import: its collections become albums when `complete` (every batch was added;
@@ -949,6 +970,7 @@ mod tests {
         start_with_photos(s, empty_data(), &[], count)
     }
 
+    /// Build a [`LightroomStart`] fixture from prebuilt catalog data and photos for tests.
     fn start_with_photos(s: &crate::Session, data: CatalogImport, photos: &[CatalogPhoto], count: usize) -> LightroomStart {
         LightroomStart {
             apply: LightroomApply::new(data, photos, false, ImportIndex::default()),
@@ -957,6 +979,7 @@ mod tests {
             photos: count,
             token: LightroomLibraryToken::capture(s),
             now: "2026-01-01T00:00:00".into(),
+            library_folder: None,
             progress: LightroomProgress::default(),
         }
     }
@@ -2000,7 +2023,7 @@ mod tests {
     #[test]
     fn an_index_write_failure_names_the_index_file() {
         let path = std::env::temp_dir().join(format!("lightcraft-lr-index-missing-{}", std::process::id())).join("lightroom-index.json");
-        let e = LightroomArchiveFinalization { path: Some(path.clone()), bytes: Some(b"{}".to_vec()) }.finish().unwrap_err();
+        let e = LightroomArchiveFinalization { path: Some(path.clone()), bytes: Some(b"{}".to_vec()), folder: None }.finish().unwrap_err();
         assert!(matches!(e, crate::EngineError::Other(_)), "{e:?}");
         assert!(e.to_string().starts_with(&format!("could not write the Lightroom import index {}", path.display())), "{e}");
     }
@@ -2018,7 +2041,7 @@ mod tests {
         std::fs::write(outside.join("lightroom-index.json"), b"not ours").unwrap();
         std::os::unix::fs::symlink(&outside, library.join("Interop")).unwrap();
         let path = library.join("Interop/lightroom-index.json");
-        let e = LightroomArchiveFinalization { path: Some(path), bytes: Some(b"{}".to_vec()) }.finish().unwrap_err();
+        let e = LightroomArchiveFinalization { path: Some(path), bytes: Some(b"{}".to_vec()), folder: None }.finish().unwrap_err();
         assert!(e.to_string().contains("is a link or a file, not a folder"), "{e}");
         assert_eq!(std::fs::read(outside.join("lightroom-index.json")).unwrap(), b"not ours");
         // preparation refuses the link before anything is imported

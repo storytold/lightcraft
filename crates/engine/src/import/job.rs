@@ -357,6 +357,7 @@ pub(crate) struct CopyOutput {
 }
 
 impl CopyOutput {
+    /// Record a copied output file handle and optional verified content hash.
     pub(crate) fn new(file: std::fs::File, expected: Option<&str>, path: &str) -> Self {
         #[cfg(not(windows))]
         let _ = path;
@@ -368,12 +369,14 @@ impl CopyOutput {
             // Last-write time settles when the writer closes. Deny writes, check identity
             // during the worker's readback and through the catalog decision.
             drop(file);
-            std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
-                .open(path)
-                .ok()
-                .filter(|f| identity.is_some() && lightcraft_catalog::safe_file::open_file_id(f) == identity)
+            crate::file_access::check_read(path).ok().and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
+                    .open(path)
+                    .ok()
+                    .filter(|f| identity.is_some() && lightcraft_catalog::safe_file::open_file_id(f) == identity)
+            })
         };
         #[cfg(windows)]
         let stamp = guard.as_ref().and_then(|f| f.metadata().ok()).and_then(RestoreStamp::from_metadata);
@@ -412,6 +415,7 @@ impl CopyOutput {
         use std::{fs, io};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let source = Path::new(path);
+        crate::file_access::check_write(source).map_err(io::Error::other)?;
         // Keep only the stamp between preparation and commit, even for a whole card in
         // one batch. Pin the inode again for this one removal, including the rename.
         #[cfg(unix)]
@@ -944,11 +948,12 @@ pub(crate) fn check_dng_redo(path: String, hash: String, image: &crate::cmd::con
     (copy_path_stamp(&checked.path) == Some(before)).then_some((before, checked, actual))
 }
 
+/// Verify that a restored file still matches its expected hash and read stamp.
 fn check_file(path: String, hash: String) -> RestoreCheck {
     #[cfg(windows)]
     let read_guard = {
         use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).ok()
+        crate::file_access::check_read(&path).ok().and_then(|()| std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).ok())
     };
     let stamp = restore_stamp(&path);
     #[cfg(windows)]
@@ -1110,6 +1115,7 @@ fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: 
     lightcraft_raw::decode(&reference).ok()
 }
 
+/// Parse embedded and external XMP sidecars for an imported photo, respecting automation read roots.
 fn import_sidecar(
     path: &str,
     info: &mut ProbeInfo,
@@ -1134,6 +1140,7 @@ fn import_sidecar(
             sc.warnings.clear();
         }
         let external = found_sidecar
+            .filter(|f| crate::file_access::check_read(f).is_ok())
             .and_then(|f| Some((crate::sidecar::read_import_sidecar(&f)?, crate::sidecar::SidecarEnding::of(&f, path))))
             .and_then(|(x, ending)| {
                 let sc = crate::sidecar::parse_sidecar_with(&x, target, frame).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok()?;

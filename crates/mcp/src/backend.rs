@@ -25,6 +25,10 @@ pub trait Backend {
     fn describe(&self) -> String;
     /// Progress/cancellation for the next headless batch export. Other backends ignore it.
     fn set_progress(&mut self, _hook: Option<ProgressHook>) {}
+    /// The automation roots a tool call runs under (`lightcraft-cli mcp --automation-read-root …`).
+    fn automation_roots(&self) -> Option<std::sync::Arc<lightcraft_engine::file_access::AutomationRoots>> {
+        None
+    }
     /// Start what waited for a task that has ended since. True while something still waits: the server asks again in a
     /// moment, as the next call may be long in coming. Only a session in this process needs it.
     fn pump(&mut self) -> bool {

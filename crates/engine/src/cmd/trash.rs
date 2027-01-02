@@ -65,6 +65,7 @@ pub(crate) fn trash_files(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_
     trash_files_with_scope(s, ids, no_trash, command, false)
 }
 
+/// Move or erase the originals for `ids`, checking write access under any active automation roots.
 fn trash_files_with_scope(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_>, command: &str, include_local: bool) -> Result<Value> {
     let previous = TrashRetryReports::for_library(s);
     if let NoTrash::Retry(report) = no_trash
@@ -72,6 +73,11 @@ fn trash_files_with_scope(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_
             || !previous.is_some_and(|p| ids.iter().all(|id| p.contains(report, *id, include_local) && s.catalog.photo(*id).is_some())))
     {
         return Err(bad(command, "`retryOf` does not match the requested photos in this library session"));
+    }
+    for &id in ids {
+        if let Some(lightcraft_catalog::Source::File { path }) = s.catalog.photo(id).map(|p| &p.source) {
+            crate::file_access::check_write(path).map_err(|e| bad(command, e))?;
+        }
     }
     let plan = if include_local { TrashPlan::including_local(s, ids, command) } else { TrashPlan::new(s, ids, command) }?;
     let report = new_report_id(command)?;

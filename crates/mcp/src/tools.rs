@@ -11,7 +11,7 @@ use lightcraft_engine::REDO_WITHOUT_TRASH;
 use serde_json::{Map, Value, json};
 
 use crate::backend::Backend;
-use crate::base64::base64_encode;
+use crate::base64::{base64_decode, base64_encode};
 use crate::headless::{encode_image, expand_paths};
 
 /// Prefix of the tools generated from the command registry.
@@ -741,6 +741,11 @@ fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to:
         Err(e) => return ToolResult::error(format!("cannot read rendered image {}: {e}", file.display())),
     };
     let _ = std::fs::remove_file(file);
+    image_result_from_bytes(bytes, max, format, save_to, meta)
+}
+
+/// Wrap image bytes as MCP image content, optionally re-encoding or writing to disk.
+fn image_result_from_bytes(bytes: Vec<u8>, max: Option<u32>, format: &str, save_to: Option<&str>, meta: Value) -> ToolResult {
     let jpeg = matches!(format, "jpeg" | "jpg");
     let (w, h) = (meta["width"].as_u64().unwrap_or(0) as u32, meta["height"].as_u64().unwrap_or(0) as u32);
     let too_big = max.is_some_and(|m| w.max(h) > m);
@@ -775,6 +780,9 @@ fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to:
     let mut info = meta;
     info["width"] = json!(w);
     info["height"] = json!(h);
+    if let Some(o) = info.as_object_mut() {
+        o.remove("data"); // it is the image block, not a second copy in the text
+    }
     if let Some(p) = save_to {
         info["path"] = json!(p);
     } else if let Some(o) = info.as_object_mut() {
@@ -802,6 +810,7 @@ fn check_save_path(b: &mut dyn Backend, args: &Value) -> Result<Option<String>, 
     Ok(Some(abs))
 }
 
+/// Render a photo with current develop settings and return as image or write to disk.
 fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
     let save_to = match check_save_path(b, args) {
         Ok(p) => p,
@@ -816,18 +825,34 @@ fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
         },
     };
     let Some(id) = id else { return ToolResult::error("no active photo: import or select one, or pass `id`") };
-    let tmp = match TempPng::new("render") {
-        Ok(t) => t,
-        Err(e) => return ToolResult::error(e),
+    let format = args.get("format").and_then(Value::as_str).unwrap_or("png");
+    // The desktop app can only hand a render over in a file. A headless render comes back in
+    // memory, so it needs no temp folder (which is outside any automation roots).
+    let tmp = if b.has_ui() {
+        match TempPng::new("render") {
+            Ok(t) => Some(t),
+            Err(e) => return ToolResult::error(e),
+        }
+    } else {
+        None
     };
-    let path = tmp.file.to_string_lossy().to_string();
-    let meta = match b.call("ui.render", json!({"id": id, "size": size, "path": path})) {
+    let params = match &tmp {
+        Some(t) => json!({"id": id, "size": size, "path": t.file.to_string_lossy()}),
+        None => json!({"id": id, "size": size}),
+    };
+    let meta = match b.call("ui.render", params) {
         Ok(m) => m,
         Err(e) => return ToolResult::error(e),
     };
     let mut meta = meta;
     meta["id"] = json!(id);
-    image_result(&tmp.file, None, args.get("format").and_then(Value::as_str).unwrap_or("png"), save_to.as_deref(), meta)
+    if let Some(tmp) = &tmp {
+        return image_result(&tmp.file, None, format, save_to.as_deref(), meta);
+    }
+    let Some(bytes) = meta.get("data").and_then(Value::as_str).and_then(base64_decode) else {
+        return ToolResult::error("render did not return image data");
+    };
+    image_result_from_bytes(bytes, None, format, save_to.as_deref(), meta)
 }
 
 fn screenshot(b: &mut dyn Backend, args: &Value) -> ToolResult {
@@ -889,7 +914,14 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
     call_tool_with_access(b, name, args, false)
 }
 
+/// Run one tool with explicit Trash permission, under the backend's automation roots.
 pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Value, allow_trash: bool) -> ToolResult {
+    let roots = b.automation_roots();
+    lightcraft_engine::file_access::confine(roots.as_ref(), || run_tool_with_access(b, name, args, allow_trash))
+}
+
+/// Run one tool; [`call_tool_with_access`] has already put the backend's roots in force.
+fn run_tool_with_access(b: &mut dyn Backend, name: &str, args: &Value, allow_trash: bool) -> ToolResult {
     // All user-specified command IDs, including generated tools and batch steps, go through here.
     let run_command = |b: &mut dyn Backend, id: &str, mut params: Value| {
         if !allow_trash
@@ -1010,9 +1042,29 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
                 Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
                 _ => return ToolResult::error("missing `paths`"),
             };
-            let files = expand_paths(&paths);
+            for p in &paths {
+                if let Err(e) = lightcraft_engine::file_access::check_read(p) {
+                    return ToolResult::error(e);
+                }
+            }
+            // (a file found inside a folder that the roots refuse, such as one reached through a link, is left out without
+            // being named: the reply must not reveal what lies outside)
+            let files: Vec<String> = expand_paths(&paths).into_iter().filter(|f| lightcraft_engine::file_access::check_read(f).is_ok()).collect();
             if files.is_empty() {
                 return ToolResult::error(format!("no photos found in {paths:?}"));
+            }
+            if matches!(args.get("mode").and_then(Value::as_str), Some("copy" | "move"))
+                && let Some(dest) = args.get("destination").and_then(Value::as_str).filter(|d| !d.trim().is_empty())
+                && let Err(e) = lightcraft_engine::file_access::check_write_container(dest)
+            {
+                return ToolResult::error(e);
+            }
+            if args.get("mode").and_then(Value::as_str) == Some("move") {
+                for f in &files {
+                    if let Err(e) = lightcraft_engine::file_access::check_write(f) {
+                        return ToolResult::error(e);
+                    }
+                }
             }
             let mut p = json!({"paths": files});
             for k in ["album", "mode", "destination", "backup", "organize", "missingDate", "rename", "event", "onDeleted"] {

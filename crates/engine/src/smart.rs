@@ -23,6 +23,70 @@ pub use availability::Availability;
 
 const MAGIC: &[u8] = b"LCSP1\n";
 
+thread_local! {
+    /// Non-symlink default Smart Previews directory exempted from read-root checks for the current call scope.
+    static DEFAULT_SMART_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previous [`DEFAULT_SMART_DIR`] value on scope exit, including during unwind.
+struct DefaultFolderGuard(Option<PathBuf>);
+
+impl Drop for DefaultFolderGuard {
+    /// Restores the prior thread-local default Smart Previews directory.
+    fn drop(&mut self) {
+        DEFAULT_SMART_DIR.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+/// Runs `f` with `dir` treated as the library's own default Smart Previews folder for preview/marker reads.
+///
+/// Pass `Some(dir)` only for a non-custom, non-symlinked default folder; custom and linked folders stay under the roots.
+pub(crate) fn with_default_folder<T>(dir: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    let previous = DEFAULT_SMART_DIR.with(|slot| slot.replace(dir.map(Path::to_path_buf)));
+    let _guard = DefaultFolderGuard(previous);
+    f()
+}
+
+/// Whether `path` lies directly inside the non-symlinked directory `default_dir` with no symlink along the path.
+fn is_exempt_default_path(default_dir: &Path, path: &Path) -> bool {
+    let Ok(dir_meta) = std::fs::symlink_metadata(default_dir) else { return false };
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(rel) = path.strip_prefix(default_dir) else { return false };
+    let mut current = default_dir.to_path_buf();
+    let mut saw_component = false;
+    for component in rel.components() {
+        let std::path::Component::Normal(name) = component else { return false };
+        saw_component = true;
+        current.push(name);
+        let Ok(meta) = std::fs::symlink_metadata(&current) else { return false };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    if !saw_component {
+        return false;
+    }
+    let (Ok(canon_dir), Ok(canon_path)) = (std::fs::canonicalize(default_dir), std::fs::canonicalize(path)) else {
+        return false;
+    };
+    canon_path.starts_with(&canon_dir)
+}
+
+/// Opens a regular preview or marker file, exempting only non-symlinked files under [`DEFAULT_SMART_DIR`].
+fn open_preview_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let exempt = DEFAULT_SMART_DIR.with(|slot| slot.borrow().as_deref().is_some_and(|dir| is_exempt_default_path(dir, path)));
+    if exempt {
+        crate::file_access::reject_other_names(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        crate::read_file::open_regular_unchecked(path)
+    } else {
+        crate::read_file::open_regular(path)
+    }
+}
+
 /// Raw proxies retain their sensor/preview interpretation; rendered-image identities stay unchanged.
 pub(crate) fn raw_interpretation(p: &Photo) -> Option<bool> {
     (p.kind == lightcraft_catalog::MediaKind::Raw).then(|| p.develops_raw())
@@ -193,24 +257,30 @@ impl PreviewPath {
 
     /// Give the file this identity's usable proxy holds to `to`, for a photo whose raw data are unchanged under
     /// another identity (a lossless conversion): the same interpretation only, and nothing that `to` already has.
-    /// The proxy is linked, or copied where links are not possible; the old name stays for Undo.
+    /// The proxy is copied to `to` (never linked under the automation roots: a hard link is a second name the
+    /// single-name rule refuses). `owned` says the cache is the app's own default folder, which is read even when
+    /// it lies outside the roots; a cache the operator chose is read under the roots. The old name stays for Undo.
+    /// The target is checked for writing before anything is created.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn carry_to(&self, to: &PreviewPath) -> std::io::Result<bool> {
+    pub(crate) fn carry_to(&self, to: &PreviewPath, owned: bool) -> std::io::Result<bool> {
         if self.raw != to.raw || self.infrared != to.infrared || to.load().is_ok() {
             return Ok(false);
         }
-        let Ok((from, source)) = self.load_with_path() else { return Ok(false) };
+        let loaded = if owned { crate::file_access::unconfined(|| self.load_with_path()) } else { self.load_with_path() };
+        let Ok((from, source)) = loaded else { return Ok(false) };
         // A pre-facts sensor proxy is usable only at its content-only identity.
         if self.raw.is_some() && source.info.is_none() {
             return Ok(false);
         }
         let target = to.write_path();
+        crate::file_access::check_write(target).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         if let Some(dir) = target.parent()
             && !dir.is_dir()
         {
             std::fs::create_dir(dir)?;
         }
-        if std::fs::hard_link(&from, target).is_err() {
+        // under the roots a link would be a second name: copy (`||` short-circuits, so no link is tried there)
+        if crate::file_access::current().is_some() || std::fs::hard_link(&from, target).is_err() {
             copy_proxy(&from, target)?;
         }
         Ok(true)
@@ -336,9 +406,10 @@ fn compatible_header(path: &Path, compatibility: Compatibility) -> bool {
     compatible_facts(path, compatibility).unwrap_or(false)
 }
 
+/// Checks framing and declared facts without decoding JPEG pixels or copying matte planes.
 fn compatible_facts(path: &Path, compatibility: Compatibility) -> std::io::Result<bool> {
     use std::io::{ErrorKind, Read, Seek, SeekFrom};
-    let mut file = match crate::read_file::open_regular(path) {
+    let mut file = match open_preview_file(path) {
         Ok(file) => file,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => return Ok(false),
         Err(e) => return Err(e),
@@ -902,6 +973,11 @@ enum Held {
 /// complete preview). The check reads a few bytes, and the header and the JPEG end marker of a
 /// preview.
 fn held(path: &Path) -> std::io::Result<Held> {
+    held_with(path, None)
+}
+
+/// [`held`] allowing an exact two-name preview recovery pair `(path, paired_with)` when `paired_with` is given.
+fn held_with(path: &Path, paired_with: Option<&Path>) -> std::io::Result<Held> {
     use std::io::{Read, Seek, SeekFrom};
     let status = match std::fs::symlink_metadata(path) {
         Ok(status) => status,
@@ -915,7 +991,13 @@ fn held(path: &Path) -> std::io::Result<Held> {
     if !status.is_file() || path.file_name().and_then(preview_name).is_none() {
         return Err(not_ours());
     }
-    let mut file = crate::read_file::open_regular(path)?;
+    let mut file = match paired_with {
+        Some(other) => {
+            crate::file_access::check_read_pair(path, other).map_err(std::io::Error::other)?;
+            crate::read_file::open_regular_unchecked(path)?
+        }
+        None => open_preview_file(path)?,
+    };
     let mut head = Vec::with_capacity(MAGIC.len());
     (&mut file).take(MAGIC.len() as u64).read_to_end(&mut head)?;
     if head != MAGIC {
@@ -975,6 +1057,14 @@ impl Existing {
 /// mount), and then the file found at the destination is the preview itself (issue #6896).
 pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
     let (mut done, mut failed) = (0, Vec::new());
+    if let Err(err) = crate::file_access::check_read(from) {
+        // Leave keeps the old folder and nothing moves out of it, so an unreadable old folder is not a
+        // failure there: its previews are simply not recovered (they stay where they are).
+        if what == Existing::Leave {
+            return (0, Vec::new());
+        }
+        return (0, vec![format!("{}: {err}", from.display())]);
+    }
     let (mut previews, aside) = scan(from);
     // previews set aside that can't go back: handled first, as one is in the way of its name's proof
     let mut stuck = Vec::new();
@@ -983,8 +1073,14 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
         let Some(name) = a.file_name().and_then(|n| n.to_str()).map(|n| a.with_file_name(without_aside(n).0)) else {
             continue;
         };
+        // A crash between the hard link and removing `.aside` leaves an exact two-name pair;
+        // `check_write_pair` allows only that pair while still rejecting links or a third name.
+        if let Err(err) = crate::file_access::check_write_pair(&a, &name) {
+            failed.push(format!("{}: {err}", a.display()));
+            continue;
+        }
         // a file that isn't ours stays, whatever its name, and is reported ([`held`])
-        let back = match held(&a) {
+        let back = match held_with(&a, Some(&name)) {
             Ok(Held::Free) => continue, // gone meanwhile (another session recovered it)
             Ok(kind) => recover(&a, &name, kind == Held::Complete),
             Err(err) => Err(err),
@@ -1007,6 +1103,13 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
         let dst = to.join(shard).join(name);
         // where `to` would show this very file if it were `from` by another name
         let mirror = src.strip_prefix(from).map_or_else(|_| dst.clone(), |rel| to.join(rel));
+        // a link among the shards can lead out of the automation roots: judged before it is touched
+        if let Err(err) = crate::file_access::check_write(&src)
+            .and_then(|()| if what == Existing::Discard { Ok(()) } else { crate::file_access::check_write(&dst) })
+        {
+            failed.push(format!("{}: {err}", src.display()));
+            continue;
+        }
         // a file that isn't ours is never moved or deleted: it stays and is reported ([`held`])
         if let Err(err) = held(&src) {
             failed.push(format!("{}: {err}", src.display()));
@@ -1133,7 +1236,7 @@ fn remove_if_second_copy(src: &Path, others: &[&Path]) -> std::io::Result<bool> 
     // waits on a FIFO, and anything but a regular file is an error, not taken for a missing file
     let mut unreadable = None;
     for o in &present {
-        match crate::read_file::open_regular(o) {
+        match open_preview_file(o) {
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
                 // a name before this one that couldn't be opened is still said
@@ -1234,7 +1337,7 @@ fn header_encode_version(head: &serde_json::Value) -> u64 {
 
 /// The header of the structurally complete proxy at `path` ([`is_valid`]), or `None`.
 fn complete_header(path: &Path) -> Option<serde_json::Value> {
-    let mut file = crate::read_file::open_regular(path).ok()?;
+    let mut file = open_preview_file(path).ok()?;
     let len = file.metadata().ok()?.len();
     framed_header(&mut file, len).ok().flatten().map(|(header, _)| header)
 }
@@ -1315,7 +1418,7 @@ const PROXY_LAYOUT: u64 = 2;
 /// stops at the first word that is not a number.
 fn marker(dir: &Path, name: &str) -> Vec<u64> {
     use std::io::Read;
-    let Ok(f) = crate::read_file::open_regular(dir.join(name)) else { return Vec::new() };
+    let Ok(f) = open_preview_file(&dir.join(name)) else { return Vec::new() };
     let mut text = String::new();
     if f.take(64).read_to_string(&mut text).is_err() {
         return Vec::new();
@@ -1402,9 +1505,10 @@ pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
     load_proxy(path, Compatibility::Rendered)
 }
 
+/// Loads and validates a size-bounded smart preview using `compatibility`.
 fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media::DecodedSource, String> {
     use std::io::Read;
-    let file = crate::read_file::open_regular(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = open_preview_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     if len > FILE_MAX as u64 {
         return Err("smart preview exceeds the file-size budget".into());

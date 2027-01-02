@@ -85,7 +85,9 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
+    /// Read a file's size and modification time when permitted by the active read roots.
     pub(crate) fn read(path: &str) -> Option<Self> {
+        crate::file_access::check_read(path).ok()?;
         Self::of(&std::fs::metadata(path).ok()?).ok()
     }
 
@@ -449,7 +451,9 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
         let library = (&*labels, &*luts);
         let probe = probe.as_ref();
         let frames = &frames;
-        let checks = sc.spawn(move || check_photos(photos, library, listing, probe, frames, progress));
+        // (the checker thread is under the roots of the thread that asked)
+        let roots = crate::file_access::handoff();
+        let checks = sc.spawn(move || roots.run(|| check_photos(photos, library, listing, probe, frames, progress)));
         let out = crate::import::scan_files(scan, files, &progress.files);
         // (a check that panicked counts as nothing found; the scan still reports the rest)
         (out, checks.join().unwrap_or_default())
@@ -746,6 +750,7 @@ impl Listing {
         }
     }
 
+    /// Whether `path`'s current size differs from `recorded`, probing disk only when permitted.
     fn size_changed(&self, path: &Path, recorded: u64) -> bool {
         use crate::walk::EntryKind;
         let known = match self.kind(path) {
@@ -753,7 +758,7 @@ impl Listing {
             Some(None | Some(EntryKind::Folder)) => Some(false),
             _ => None,
         };
-        self.or_ask(known, || std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() != recorded))
+        self.or_ask(known, || crate::file_access::may_probe(path) && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() != recorded))
     }
 
     /// The listing's answer, or the disk's where it has none.
@@ -765,6 +770,7 @@ impl Listing {
     }
 }
 
+/// Inspect one catalogued photo against `listing`, sidecars, and `may_probe` before touching disk.
 fn check_photo(
     p: &Photo,
     naming: SidecarLookup,
@@ -775,7 +781,9 @@ fn check_photo(
 ) -> Check {
     let Some(path) = p.library_file() else { return Check::Nothing };
     let file = Path::new(path);
-    if !listing.or_ask(listing.exists(file), || file.exists()) {
+    if !crate::file_access::may_probe(file) {
+        Check::Nothing
+    } else if !listing.or_ask(listing.exists(file), || file.exists()) {
         Check::Missing
     } else if p.copy_of.is_some() {
         Check::Nothing
@@ -822,17 +830,20 @@ fn check_photos(
         if n > 1 {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let found = std::sync::Mutex::new(vec![(Check::Nothing, false); photos.len()]);
+            let roots = crate::file_access::handoff();
             std::thread::scope(|sc| {
                 for _ in 0..n {
                     sc.spawn(|| {
-                        while !cancel.load(Relaxed) {
-                            let i = next.fetch_add(1, Relaxed);
-                            let Some((p, naming)) = photos.get(i) else { break };
-                            let c = check(p, *naming);
-                            if let Some(slot) = found.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
-                                *slot = c;
+                        roots.run(|| {
+                            while !cancel.load(Relaxed) {
+                                let i = next.fetch_add(1, Relaxed);
+                                let Some((p, naming)) = photos.get(i) else { break };
+                                let c = check(p, *naming);
+                                if let Some(slot) = found.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
+                                    *slot = c;
+                                }
                             }
-                        }
+                        })
                     });
                 }
             });
@@ -935,7 +946,9 @@ fn sidecar_has_news(
     // (a name the listing holds is read for its date next, and one that can't be read is passed
     // over for the next name, as a name that is no file was)
     let found = naming.candidates(path).find_map(|c| {
-        let there = listing.or_ask(listing.is_file(&c), || c.is_file());
+        let there = listing.or_ask(listing.is_file(&c), || crate::file_access::may_probe(&c) && c.is_file());
+        // (a name the roots refuse to be read is passed over for the next name, as one that is no file was)
+        let there = there && crate::file_access::check_read(&c).is_ok();
         let meta = there.then(|| std::fs::metadata(&c).ok()).flatten().filter(std::fs::Metadata::is_file)?;
         Some((c, meta))
     });
@@ -999,6 +1012,8 @@ pub struct SyncWork {
     missing: Vec<FolderPhoto>,
     /// (photo as it was asked about, its file, sidecar naming, white balance target)
     sidecars: Vec<(Arc<Photo>, String, SidecarLookup, crate::crs::Target)>,
+    /// The roots in force where the synchronize was started: the thread that runs the work has none of its own.
+    scope: crate::file_access::Handoff,
     /// The session's file probe, for the files' orientations ([`SyncInput`]).
     probe: Option<crate::media::FileProbe>,
     /// The session's full file probe, which hashes the file: whether its content changed.
@@ -1155,6 +1170,7 @@ impl SyncJob {
             moved: if choice.relink_moved { moved.into_iter().map(with_sidecars).collect() } else { Vec::new() },
             missing: if choice.remove_missing { missing } else { Vec::new() },
             sidecars,
+            scope: crate::file_access::handoff(),
             probe: frames.probe(s.media.frame_probe.clone().or_else(|| s.media.file_probe.clone())),
             full_probe: s.media.file_probe.clone(),
         };
@@ -1177,10 +1193,16 @@ impl SyncWork {
     /// Do the work, handing each step to `send` (`false`: nobody takes them any more — stop).
     /// Stops before the next piece once `progress.files.cancel` is set; what was handed over
     /// stays handed over.
-    pub fn run(self, progress: &SyncProgress, mut send: impl FnMut(SyncStep) -> bool) {
+    pub fn run(self, progress: &SyncProgress, send: impl FnMut(SyncStep) -> bool) {
+        let scope = self.scope.clone();
+        scope.run(move || self.run_in_scope(progress, send));
+    }
+
+    /// [`SyncWork::run`], on a thread where the roots of whoever started the synchronize are in force.
+    fn run_in_scope(self, progress: &SyncProgress, mut send: impl FnMut(SyncStep) -> bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let cancel = &progress.files.cancel;
-        let SyncWork { import, moved, missing, sidecars, probe, full_probe } = self;
+        let SyncWork { import, moved, missing, sidecars, scope: _, probe, full_probe } = self;
         let pieces = import.as_ref().map_or(0, |(_, f)| f.len()) + moved.len() + missing.len() + sidecars.len();
         progress.to_check.store(pieces, Relaxed);
         progress.checked.store(0, Relaxed);
@@ -1209,7 +1231,13 @@ impl SyncWork {
             return;
         }
         // still where the scan found it, and still gone from where the photo says
-        let mut relink = looked_at(moved, cancel, step, |(m, _)| Path::new(&m.to).is_file() && !Path::new(&m.from).exists());
+        // (a name the roots refuse is not asked about: it counts as neither found nor gone)
+        let mut relink = looked_at(moved, cancel, step, |(m, _)| {
+            crate::file_access::may_probe(&m.to)
+                && crate::file_access::may_probe(&m.from)
+                && Path::new(&m.to).is_file()
+                && !Path::new(&m.from).exists()
+        });
         let mut folders = crate::sidecar::SameFolders::default();
         for (m, sidecars) in &mut relink {
             *sidecars = folders.seen_beside(std::mem::take(sidecars), &m.from, &m.to);
@@ -1220,7 +1248,7 @@ impl SyncWork {
         if cancel.load(Relaxed) {
             return;
         }
-        let gone = looked_at(missing, cancel, step, |m| !Path::new(&m.path).exists());
+        let gone = looked_at(missing, cancel, step, |m| crate::file_access::may_probe(&m.path) && !Path::new(&m.path).exists());
         if !gone.is_empty() && !send(SyncStep::Remove(gone)) {
             return;
         }
@@ -1255,6 +1283,11 @@ fn read_sidecars(
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+        if let Err(e) = crate::file_access::check_read(&path) {
+            read.push((photo.id, path, None, Err(e)));
+            step(1);
+            continue;
+        }
         // (before the probe: a file that changes after this is not the one a held crop is acknowledged for)
         let stamp = FileStamp::read(&path);
         let sc = read_sidecar(&path, naming, target, probe).map(|(mut sc, text)| {
@@ -1280,6 +1313,11 @@ fn looked_at<T>(items: Vec<T>, cancel: &std::sync::atomic::AtomicBool, step: imp
     items.into_iter().take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed)).filter(asked).collect()
 }
 
+/// The first sidecar candidate for `path` that passes `check_read` and is a regular file.
+fn find_readable_sidecar(naming: SidecarLookup, path: &str) -> Option<PathBuf> {
+    naming.candidates(path).find(|c| crate::file_access::check_read(c).is_ok() && c.is_file())
+}
+
 /// Read and parse photo file `path`'s XMP sidecar file, its crop and saved Upright in the frame the
 /// file has now, as import reads them. Also returns the packet's text.
 fn read_sidecar(
@@ -1288,7 +1326,9 @@ fn read_sidecar(
     target: crate::crs::Target,
     probe: Option<&crate::media::FileProbe>,
 ) -> std::result::Result<(crate::sidecar::SidecarData, String), String> {
-    let file = naming.find(path).ok_or_else(|| "no XMP sidecar".to_string())?;
+    crate::file_access::check_read(path)?;
+    let file = find_readable_sidecar(naming, path).ok_or_else(|| "no XMP sidecar".to_string())?;
+    crate::file_access::check_read(&file)?;
     let len = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
     if len > MAX_SIDECAR_BYTES {
         return Err(format!("{}: too large for an XMP sidecar", file.display()));

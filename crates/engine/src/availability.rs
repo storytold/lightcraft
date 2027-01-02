@@ -40,9 +40,13 @@ const YIELD_POLL: Duration = Duration::from_millis(250);
 /// How long a cached answer is used before it is checked again (it is still returned meanwhile).
 pub const RECHECK: Duration = Duration::from_secs(15);
 
+/// Whether `path` can be read: `check_read` first, then whether the file is there.
+///
+/// A path outside the automation roots and a path that is not there both come back false, so a
+/// caller cannot tell those two apart.
 fn fs_exists(path: &str) -> bool {
     // the browser build has no file system: its originals are always "there"
-    cfg!(target_arch = "wasm32") || std::path::Path::new(path).exists()
+    cfg!(target_arch = "wasm32") || (crate::file_access::check_read(path).is_ok() && std::path::Path::new(path).exists())
 }
 
 #[derive(Default)]
@@ -63,6 +67,12 @@ struct State {
     /// Probes in flight and whether a write or delete made their answers obsolete.
     ask_probe: Option<InFlight>,
     sweep_probe: Option<InFlight>,
+    /// The roots that were in force where each asked path was queued: the worker has none of its own.
+    scopes: HashMap<String, crate::file_access::Handoff>,
+    /// The roots in force where the sweep under way was started.
+    sweep_scope: crate::file_access::Handoff,
+    /// Whose roots the answers in `known` were found under ([`crate::file_access::Handoff::id`]).
+    known_for: usize,
     /// Bumped when the sweep under way is dropped for another one ([`Availability::restart_sweeps`]).
     sweep_epoch: u64,
     /// Whether file work a sweep gives way to is going on.
@@ -112,6 +122,27 @@ impl State {
             && let Some((g, _)) = self.gone_log.pop_front()
         {
             self.gone_log_floor = self.gone_log_floor.max(g);
+        }
+    }
+}
+
+impl State {
+    /// Note whose roots the next answers are found under. An answer found under one set of roots is not
+    /// another's, so the cache and the work waiting for it are forgotten when the asker changes.
+    fn adopt(&mut self, scope: &crate::file_access::Handoff) {
+        if self.known_for != scope.id() {
+            self.known.clear();
+            if !self.gone.is_empty() {
+                self.gone.clear();
+                self.gone_generation += 1;
+                self.gone_log.clear();
+                self.gone_log_floor = self.gone_generation;
+            }
+            self.queued.clear();
+            self.queue.clear();
+            self.sweep.clear();
+            self.scopes.clear();
+            self.known_for = scope.id();
         }
     }
 }
@@ -210,7 +241,9 @@ impl Availability {
         let Some(wake) = &self.background else {
             return Some((self.probe)(path));
         };
+        let scope = crate::file_access::handoff();
         let mut st = lock(&self.state);
+        st.adopt(&scope);
         let now = std::time::Instant::now();
         let cached = st.known.get(path).copied();
         if cached.is_none_or(|(_, at)| now.saturating_duration_since(at) >= RECHECK) {
@@ -218,6 +251,7 @@ impl Availability {
                 *notify |= !self.prefetch;
             } else {
                 st.queued.insert(path.to_string(), !self.prefetch);
+                st.scopes.insert(path.to_string(), scope);
                 st.queue.push_back(path.to_string());
             }
         }
@@ -233,8 +267,10 @@ impl Availability {
     /// No effect in synchronous mode, which checks every time.
     pub fn found(&self, path: &str) {
         let Some(wake) = &self.background else { return };
+        let scope = crate::file_access::handoff();
         let changed = {
             let mut st = lock(&self.state);
+            st.adopt(&scope);
             st.invalidate_probes(path);
             let was_gone = st.gone.remove(path);
             if was_gone {
@@ -301,13 +337,23 @@ impl Availability {
         self.sweep_checked(None, paths)
     }
 
+    /// Start a sweep of `paths` under the roots in force here, unless one is under way or `epoch` is no longer current.
     fn sweep_checked(&self, epoch: Option<u64>, paths: Vec<String>) -> bool {
         let Some(wake) = &self.background else { return false };
         let mut st = lock(&self.state);
-        if !st.sweep.is_empty() || epoch.is_some_and(|e| e != st.sweep_epoch) {
+        // (a collector that is out of date changes nothing, not even whose answers the cache holds)
+        if epoch.is_some_and(|e| e != st.sweep_epoch) {
+            return false;
+        }
+        // (then, before the sweep is assigned: a change of roots drops what was queued for the old ones, and must not
+        // drop this sweep with it)
+        let scope = crate::file_access::handoff();
+        st.adopt(&scope);
+        if !st.sweep.is_empty() {
             return false;
         }
         st.sweep = paths.into();
+        st.sweep_scope = scope;
         self.start_sweeping(&mut st, wake)
     }
 
@@ -387,36 +433,49 @@ impl Availability {
         st.sweep_worker
     }
 
+    /// Start the thread that answers queued availability questions, each under the roots of whoever asked.
     fn spawn_ask_worker(&self, wake: Waker) {
         let (state, probe, asked_done) = (self.state.clone(), self.probe.clone(), self.asked_done.clone());
         let started = std::thread::Builder::new().name("lc-availability".into()).spawn(move || {
             loop {
-                let path = {
+                let (path, scope) = {
                     let mut st = lock(&state);
                     let Some(p) = st.queue.pop_front() else {
                         st.ask_worker = false;
                         asked_done.notify_all();
                         return;
                     };
+                    // a repeat of a path already taken has no scope left: it is dropped, never run unconfined
+                    let Some(scope) = st.scopes.remove(&p) else {
+                        continue;
+                    };
                     st.ask_probe = Some(InFlight { path: p.clone(), invalidated: false });
-                    p
+                    (p, scope)
                 };
-                let ok = probe(&path);
+                // the worker has no roots of its own: the one that asked decides what may be looked at
+                let asker = scope.id();
+                let ok = scope.run(|| probe(&path));
                 let notify = {
                     let mut st = lock(&state);
-                    let invalidated = st.ask_probe.take().is_some_and(|p| p.invalidated);
-                    if invalidated && !st.known.contains_key(&path) {
-                        // Keep the request and its wake preference while it is retried.
-                        st.queue.push_back(path);
-                        continue;
+                    if st.known_for != asker {
+                        // asked under other roots than the cache is for now: leave the new scope's queue untouched
+                        false
+                    } else {
+                        let invalidated = st.ask_probe.take().is_some_and(|p| p.invalidated);
+                        if invalidated && !st.known.contains_key(&path) {
+                            // Keep the request and its wake preference while it is retried.
+                            st.scopes.insert(path.clone(), scope);
+                            st.queue.push_back(path);
+                            continue;
+                        }
+                        let notify = st.queued.remove(&path).unwrap_or_default();
+                        // A restore supplied a newer answer, so no retry is needed.
+                        if invalidated {
+                            continue;
+                        }
+                        let (changed, gone_changed) = st.record(path, ok);
+                        notify && (changed || gone_changed)
                     }
-                    let notify = st.queued.remove(&path).unwrap_or_default();
-                    // A restore supplied a newer answer, so no retry is needed.
-                    if invalidated {
-                        continue;
-                    }
-                    let (changed, gone_changed) = st.record(path, ok);
-                    notify && (changed || gone_changed)
                 };
                 if notify {
                     wake();
@@ -430,13 +489,14 @@ impl Availability {
         }
     }
 
+    /// Start the thread that runs background availability sweeps under the sweep's roots.
     fn spawn_sweep_worker(&self, wake: Waker) -> std::io::Result<()> {
         let (state, probe, asked_done) = (self.state.clone(), self.probe.clone(), self.asked_done.clone());
         let started = std::thread::Builder::new().name("lc-availability-sweep".into()).spawn(move || {
             loop {
                 // the sweep's next file, when nothing asked waits or is being checked (unless it was
                 // checked a moment ago)
-                let (path, epoch, began) = {
+                let (path, epoch, began, scope) = {
                     let mut st = lock(&state);
                     while st.ask_worker {
                         st = asked_done.wait(st).unwrap_or_else(PoisonError::into_inner);
@@ -461,17 +521,18 @@ impl Availability {
                         // (one still queued here has no thread to check it: the sweep does)
                         if !fresh {
                             st.sweep_probe = Some(InFlight { path: p.clone(), invalidated: false });
-                            break (p, st.sweep_epoch, std::time::Instant::now());
+                            break (p, st.sweep_epoch, std::time::Instant::now(), st.sweep_scope.clone());
                         }
                     }
                 };
-                let ok = probe(&path);
+                let asker = scope.id();
+                let ok = scope.run(|| probe(&path));
                 let notify = {
                     let mut st = lock(&state);
                     let invalidated = st.sweep_probe.take().is_some_and(|p| p.invalidated);
                     // the answer of a sweep dropped meanwhile must not pass for a check by the next
                     // one, and it is older than one recorded since this check began
-                    let outdated = st.sweep_epoch != epoch || st.known.get(&path).is_some_and(|(_, at)| *at >= began);
+                    let outdated = st.sweep_epoch != epoch || st.known_for != asker || st.known.get(&path).is_some_and(|(_, at)| *at >= began);
                     if outdated {
                         continue;
                     }
@@ -500,6 +561,112 @@ impl Availability {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The worker has no roots of its own: it looks under the roots of the thread that asked, and
+    /// not under those of whichever thread started it.
+    #[test]
+    fn the_worker_probes_under_the_roots_of_the_thread_that_asked() {
+        use crate::file_access::{AutomationRoots, confine, current};
+        let dir = std::env::temp_dir().join(format!("lc-avail-roots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap().unwrap();
+        let (asked, confined, done) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (a2, c2, d2) = (asked.clone(), confined.clone(), done.clone());
+        let mut a = Availability::default();
+        a.set_probe(Arc::new(move |_| {
+            a2.fetch_add(1, Ordering::Relaxed);
+            if current().is_some() {
+                c2.fetch_add(1, Ordering::Relaxed);
+            }
+            d2.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+        a.run_in_background(Arc::new(|| {}));
+        confine(Some(&roots), || {
+            a.exists("/in/the/roots.jpg");
+            assert!(a.sweep(vec!["/in/the/sweep.jpg".into()]));
+        });
+        for _ in 0..200 {
+            if done.load(Ordering::Relaxed) >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 2, "the asked path and the sweep's");
+        assert_eq!(confined.load(Ordering::Relaxed), 2, "both under the roots that were in force where they were asked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Answers found under one set of roots are not handed to a thread that asks under others.
+    #[test]
+    fn an_answer_is_not_handed_to_an_asker_with_other_roots() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = std::env::temp_dir().join(format!("lc-avail-scopes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap().unwrap();
+        let mut a = Availability::default();
+        a.set_probe(Arc::new(|_| true));
+        a.run_in_background(Arc::new(|| {}));
+        let mut answer = None;
+        for _ in 0..200 {
+            answer = confine(Some(&roots), || a.exists("/a/file.jpg"));
+            if answer.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(answer, Some(true), "found under the roots");
+        assert_eq!(a.exists("/a/file.jpg"), None, "not the answer of a thread that asks with no roots");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A queued path with no recorded scope is dropped, never probed with no roots at all.
+    #[test]
+    fn a_queued_path_without_a_scope_is_not_probed() {
+        let probed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = probed.clone();
+        let mut a = Availability::default();
+        a.set_probe(Arc::new(move |p| {
+            seen.lock().unwrap().push(p.to_string());
+            true
+        }));
+        a.run_in_background(Arc::new(|| {}));
+        {
+            let mut st = lock(&a.state);
+            st.queued.insert("/orphan".into(), false);
+            st.queue.push_back("/orphan".into());
+        }
+        let mut answer = None;
+        for _ in 0..200 {
+            answer = a.exists("/asked");
+            if answer.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(answer, Some(true), "the path that was asked with its scope is answered");
+        assert_eq!(*probed.lock().unwrap(), vec!["/asked".to_string()], "the orphan was never probed");
+    }
+
+    /// A sweep started under other roots than the cache holds is checked, not dropped with the old roots' answers.
+    #[test]
+    fn a_sweep_under_new_roots_is_checked_without_a_question_first() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = std::env::temp_dir().join(format!("lc-avail-sweep-scope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap().unwrap();
+        let probed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = probed.clone();
+        let mut a = Availability::default();
+        a.set_probe(Arc::new(move |p| {
+            seen.lock().unwrap().push(p.to_string());
+            true
+        }));
+        a.run_in_background(Arc::new(|| {}));
+        assert!(confine(Some(&roots), || a.sweep(vec!["/swept/one.jpg".into(), "/swept/two.jpg".into()])), "the sweep starts");
+        wait_until("the swept paths are checked", || probed.lock().unwrap().len() == 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn synchronous_by_default() {

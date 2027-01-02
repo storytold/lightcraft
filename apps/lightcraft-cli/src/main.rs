@@ -17,6 +17,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod alloc_release;
+mod automation_args;
 mod bench_cull;
 
 use std::io::{Read, Write};
@@ -63,6 +64,8 @@ USAGE:
         --allow-trash-files   permit MCP Trash commands, including explicit erasure on disks without Trash
         --command-tools   also list one cmd_* tool per command (several hundred; by default commands run through command_run)
         --compact         accepted for old configs; it is now the default
+        --automation-read-root DIR   confine tool/engine file reads to DIR or the write root (in-process headless only)
+        --automation-write-root DIR  confine tool/engine file writes to DIR (in-process headless only)
   lightcraft-cli render <IN> -o <OUT> [OPTIONS]
       Develop one file and export it (.jpg, .png, .tif, .webp, .avif, .jxl, .psd or .dng by extension) with the
       same encoder as the app's Export dialog. Options:
@@ -403,7 +406,9 @@ fn optional_address(args: &[String], i: &mut usize) -> String {
     address
 }
 
+/// Run the MCP server with optional headless session and filesystem roots.
 fn mcp(args: &[String]) -> Result<(), String> {
+    let (auto_args, remaining) = automation_args::AutomationArgs::parse(args)?;
     let mut connect: Option<String> = None;
     let mut headless = false;
     let mut when_closed: Option<lightcraft_mcp::live::WhenAppClosed> = None;
@@ -413,16 +418,16 @@ fn mcp(args: &[String]) -> Result<(), String> {
     let mut allow_trash = false;
     let mut files = Vec::new();
     let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--connect" => connect = Some(optional_address(args, &mut i)),
+    while i < remaining.len() {
+        match remaining[i].as_str() {
+            "--connect" => connect = Some(optional_address(&remaining, &mut i)),
             a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
             "--headless" => {
                 connect = None;
                 headless = true;
             }
             "--when-closed" => {
-                let name = take_value(args, &mut i, "--when-closed")?;
+                let name = take_value(&remaining, &mut i, "--when-closed")?;
                 when_closed = Some(
                     lightcraft_mcp::live::WhenAppClosed::parse(name)
                         .ok_or_else(|| format!("--when-closed takes launch, headless or error, not `{name}`"))?,
@@ -432,14 +437,27 @@ fn mcp(args: &[String]) -> Result<(), String> {
             "--command-tools" => command_tools = true,
             "--allow-trash-files" => allow_trash = true,
             "--compact" => command_tools = false,
-            "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
+            "--library" => library = Some(take_value(&remaining, &mut i, "--library")?.to_string()),
             a if a.starts_with("--") => return Err(format!("unknown option `{a}`")),
             f => files.push(f.to_string()),
         }
         i += 1;
     }
-    // A session with files or a library of its own works without a window, as --headless does.
-    let headless = headless || !files.is_empty() || demo || library.is_some();
+    if connect.is_some() && (auto_args.read_root.is_some() || auto_args.write_root.is_some()) {
+        return Err("--automation-read-root and --automation-write-root confine the in-process server; a running app is not confined by them, so drop --connect".into());
+    }
+    let roots = lightcraft_engine::file_access::AutomationRoots::new(
+        auto_args.read_root.as_deref().map(Path::new),
+        auto_args.write_root.as_deref().map(Path::new),
+    )?;
+    if let Some(r) = &roots {
+        lightcraft_engine::file_access::confine_process(r.clone());
+        // the folders are for this log: a client's `initialize` reply says only which roots are set
+        let shown = |root: Option<&Path>| root.map_or_else(|| "none".to_string(), |p| p.display().to_string());
+        eprintln!("lightcraft-cli mcp: automation roots: read {}, write {}", shown(r.read_root()), shown(r.write_root()));
+    }
+    // A session with files, a library of its own, or automation roots works without a window, as --headless does.
+    let headless = headless || !files.is_empty() || demo || library.is_some() || roots.is_some();
     let live = connect.is_none() && !headless && lightcraft_mcp::live::mcp_flag();
     // the open window is found through the settings folder; without one, work without a window as before
     let live_dir = if live { lightcraft_engine::config::config_dir() } else { None };
@@ -448,7 +466,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
     }
     let live = live_dir.is_some();
     if when_closed.is_some() && !live {
-        return Err("--when-closed decides what happens while LightCraft is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)".into());
+        return Err("--when-closed decides what happens while LightCraft is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, automation roots, no AI-MCP flag or no settings folder)".into());
     }
     // what went wrong reading the startup folders, for the client as well as stderr
     let mut startup_warnings = Vec::new();
@@ -482,12 +500,20 @@ fn mcp(args: &[String]) -> Result<(), String> {
             Box::new(live::Live::new(config))
         }
         (None, None) => {
+            if !files.is_empty() {
+                // (before expansion: a refused folder would otherwise come out as no files and no error)
+                for f in &files {
+                    lightcraft_engine::file_access::check_read(f)?;
+                }
+            }
             let (paths, warnings) = expand_startup_paths(&files).inspect_err(|message| Server::reject_stdio(message))?;
             start_pool().inspect_err(|message| Server::reject_stdio(message))?;
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
-                    let r = h.session.open_library(dir, demo).map_err(|e| {
+                    // The operator's own choice, outside the roots or not. Only this open: worker
+                    // threads it starts keep the process's roots.
+                    let r = h.session.open_operator_library(dir, demo).map_err(|e| {
                         let message = library_error(dir, e);
                         // Clients may show only the protocol reply, never stderr (#579).
                         Server::reject_stdio(&message);
@@ -500,6 +526,9 @@ fn mcp(args: &[String]) -> Result<(), String> {
                 None if demo => Headless::demo(),
                 None => Headless::default(),
             };
+            if let Some(r) = &roots {
+                h = h.with_automation_roots(r.clone())?;
+            }
             for warning in &warnings {
                 eprintln!("lightcraft-cli mcp: warning: {warning}");
             }

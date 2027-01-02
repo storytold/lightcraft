@@ -166,6 +166,7 @@ fn stages_gpu(n: usize, deep: bool, in_use: fn() -> bool) -> bool {
     n > 1 && deep && in_use()
 }
 
+/// Run `items` across `lanes` worker threads, handing each worker the caller's automation roots.
 fn run_scheduled(
     mut items: Vec<PreparedExport>,
     placer: &mut Placer<'_>,
@@ -198,17 +199,20 @@ fn run_scheduled(
         ahead,
         stages: staged.then(|| Stages::new(lanes)),
     };
+    // the lanes have no roots of their own: they read each original under the ones in force here
+    let roots = crate::file_access::handoff();
     std::thread::scope(|sc| {
         // stops the lanes however this thread leaves the scope: a panic in `progress` or the placer
         // would otherwise leave them waiting and the scope's join would never return
         let _stop = StopOnDrop(&queue);
         for k in 0..workers {
             let q = &queue;
+            let lane_roots = roots.clone();
             // a lane that can't start leaves its photos to the others (and to this thread)
             if std::thread::Builder::new()
                 .name(format!("export-{}", k + 1))
                 .spawn_scoped(sc, move || {
-                    if crate::guard::catch("export worker", || q.work()).is_err() {
+                    if crate::guard::catch("export worker", || lane_roots.run(|| q.work())).is_err() {
                         q.stop();
                     }
                 })

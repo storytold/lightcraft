@@ -185,6 +185,7 @@ pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<Pho
     (ids, paths)
 }
 
+/// The library commands and their parameter schemas.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         // ---- view source / filter / sort
@@ -2017,6 +2018,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let paths = strs(p, "paths");
                 if paths.is_empty() {
                     return Err(bad("library.importPreview", "no paths"));
+                }
+                for path in &paths {
+                    crate::file_access::check_read(path).map_err(|e| bad("library.importPreview", e))?;
                 }
                 let filter = crate::import::ReviewFilter::parse(&p["filter"]).map_err(|why| bad("library.importPreview", why))?;
                 let on_deleted = match str_param(p, "onDeleted") {

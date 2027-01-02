@@ -447,6 +447,17 @@ struct ViewFile {
 }
 
 impl Library {
+    /// The folder this library was opened from, as it was recorded then (`None`: its stores were given).
+    pub(crate) fn opened_folder(&self) -> Option<OpenedFolder> {
+        self.folder.clone()
+    }
+
+    /// Whether the folder this library was opened from is still the folder its path names (a library with no recorded
+    /// folder always is).
+    pub(crate) fn folder_unchanged(&self) -> bool {
+        self.folder.as_ref().is_none_or(|f| f.check().is_ok())
+    }
+
     pub fn journal(&self) -> &Journal {
         &self.journal
     }
@@ -1082,7 +1093,25 @@ impl Session {
         self.open_library_at(dir.as_ref(), seed_demo, false)
     }
 
+    /// Open the library the operator named at startup.
+    ///
+    /// The automation roots do not apply to this folder: the operator chose it, and the guard that
+    /// refuses a Lightroom catalog folder has to see it. This is not a way to turn the roots off.
+    /// It only opens a library. Agent file access stays confined.
+    pub fn open_operator_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
+        let dir = dir.as_ref().to_path_buf();
+        crate::file_access::unconfined(|| self.open_library_at_work(&dir, seed_demo, false))?;
+        self.loaded_report()
+    }
+
+    /// Open (or create) the library at `dir`, optionally saving the closing view snapshot.
     fn open_library_at(&mut self, dir: &Path, seed_demo: bool, save_view: bool) -> Result<&LoadReport> {
+        self.open_library_at_work(dir, seed_demo, save_view)?;
+        self.loaded_report()
+    }
+
+    /// Open (or create) the library at `dir`. See [`Self::open_library`].
+    fn open_library_at_work(&mut self, dir: &Path, seed_demo: bool, save_view: bool) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         let whites = self.smart_whites.clone();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1141,7 +1170,7 @@ impl Session {
             }
             return Err(e);
         }
-        self.loaded_report()
+        Ok(())
     }
 
     /// Open (or create) a library whose files live in `stores` (e.g. browser storage), replacing
@@ -1360,6 +1389,8 @@ impl Session {
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
         let profiles = on_disk.then(|| dir.join("Profiles"));
+        // (the library is not installed yet: its profiles are judged against the folder it was opened from)
+        self.opening_folder = folder.clone();
         // (an id is trusted from here on: one that can't name its copy in Profiles/ is refused, not kept to be written through)
         let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
         self.lut_profiles = luts;
@@ -1367,6 +1398,7 @@ impl Session {
         settings.warnings.extend(crate::cmd::lut_profiles::register_all(self, profiles.as_deref()));
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
+        self.opening_folder = None;
         self.keyword_sets = prefs.keyword_sets;
         self.keyword_set = prefs.keyword_set;
         self.recent_keywords = prefs.recent_keywords;

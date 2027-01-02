@@ -3661,6 +3661,7 @@ fn originals_on_other_computers_are_never_looked_at_or_added() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An optional table over the size limit is skipped with a warning, not read.
 #[test]
 fn oversized_optional_table_warns_and_is_skipped() {
     let mut main = vec![0u8; 2 * 512];
@@ -3908,6 +3909,60 @@ fn a_zeroed_capture_date_already_in_the_library_is_cleared_on_reimport() {
     assert!(warned, "{second}");
 }
 
+/// The import index of a library outside the roots is read, as the operator chose that library;
+/// the same file as a link, or with a second name, is judged like any path.
+#[test]
+fn the_import_index_of_a_library_outside_the_roots_is_read() {
+    use crate::file_access::{AutomationRoots, confine};
+    let base = crate::tests_xmp::temp_dir("lightroom-index");
+    let (root, interop, outside) = (base.join("root"), base.join("library/Interop"), base.join("outside"));
+    for d in [&root, &interop, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    let mut index = ImportIndex::default();
+    index.photos.insert("a.jpg".into(), 7);
+    let file = interop.join(INDEX_FILE);
+    std::fs::write(&file, serde_json::to_vec(&index).unwrap()).unwrap();
+    let read = confine(Some(&roots), || load_index_checked(Some(&file), None)).unwrap();
+    assert_eq!(read.photos.get("a.jpg"), Some(&7));
+    assert!(confine(Some(&roots), || load_index_checked(None, None)).unwrap().photos.is_empty());
+    std::fs::remove_file(&file).unwrap();
+    assert!(confine(Some(&roots), || load_index_checked(Some(&file), None)).unwrap().photos.is_empty(), "none yet is an empty index");
+    #[cfg(unix)]
+    {
+        let elsewhere = outside.join("index.json");
+        std::fs::write(&elsewhere, serde_json::to_vec(&index).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        let refused = confine(Some(&roots), || load_index_checked(Some(&file), None)).err().unwrap().to_string();
+        assert!(refused.contains("automation"), "{refused}");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::hard_link(&elsewhere, &file).unwrap();
+        let refused = confine(Some(&roots), || load_index_checked(Some(&file), None)).err().unwrap().to_string();
+        assert!(refused.contains("more than one name"), "{refused}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The import index is not read as the library's own once an ancestor of the library folder has been swapped for a link.
+#[cfg(unix)]
+#[test]
+fn the_import_index_is_not_the_librarys_own_after_its_folder_is_swapped() {
+    use crate::file_access::{AutomationRoots, confine};
+    let base = crate::tests_xmp::temp_dir("lightroom-index-swap");
+    let (root, lib, elsewhere) = (base.join("root"), base.join("lib"), base.join("elsewhere"));
+    for d in [&root, &lib.join("Interop"), &elsewhere.join("Interop")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(elsewhere.join("Interop").join(INDEX_FILE), serde_json::to_vec(&ImportIndex::default()).unwrap()).unwrap();
+    let opened = lightcraft_catalog::OpenedFolder::at(&lib).unwrap();
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    std::fs::rename(&lib, base.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &lib).unwrap();
+    let refused = confine(Some(&roots), || load_index_checked(Some(&lib.join("Interop").join(INDEX_FILE)), Some(&opened))).err().unwrap().to_string();
+    assert!(refused.contains("automation"), "{refused}");
+    let _ = std::fs::remove_dir_all(base);
+}
 /// A new virtual copy of a library master that an earlier release stored with the zeroed date (#5001) is cloned
 /// from that master. The copy must not inherit the unreadable date: `AddPhoto` doesn't check dates, so it would
 /// be stored as is.
@@ -5552,4 +5607,27 @@ fn unknown_catalog_frame_keeps_crop_and_main_mask_mapping() {
     assert_eq!(points, [0.8, 0.1, 0.4, 0.3], "main's normal-orientation fallback followed by the photo's rotation: {c}");
     let radii = [&radial["rx"], &radial["ry"]].map(|v| (v.as_f64().unwrap() * 1e9).round() / 1e9);
     assert_eq!(radii, [0.075, 0.1], "the catalog's stored aspect still determines mask radii: {radial}");
+}
+
+/// An `absolutePath` outside the automation read roots must produce identical inspection output
+/// whether that outside directory exists or not.
+#[test]
+fn outside_absolute_root_does_not_change_inspection_output() {
+    let base = std::env::temp_dir().join(format!("lightcraft-lr-reloc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let outside = base.join("outside-photos");
+    let rel_photos = root.join("rel-photos");
+    std::fs::create_dir_all(&rel_photos).unwrap();
+    let catalog_path = root.join("catalog.lrcat");
+    let tables = one_row(photo_tables((&outside.to_string_lossy(), "rel-photos")));
+    std::fs::write(&catalog_path, native_catalog_rows(&tables, None)).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(Some(&root), None).unwrap().unwrap();
+    let absent = crate::file_access::confine(Some(&roots), || read(&catalog_path)).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let present = crate::file_access::confine(Some(&roots), || read(&catalog_path)).unwrap();
+    assert_eq!(absent.warnings, present.warnings, "outside dir existence leaked into warnings");
+    assert_eq!(absent.photos.len(), present.photos.len());
+    assert_eq!(absent.photos[0].path, present.photos[0].path);
+    let _ = std::fs::remove_dir_all(&base);
 }

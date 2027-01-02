@@ -191,7 +191,7 @@ fn is_sidecar_of(p: &Photo, ending: &SidecarEnding, path: &Path, same_file: impl
 /// accepting `.XMP` and `.Xmp`, and a full name whose photo extension differs in case, such as
 /// `IMG_1.cr3.xmp` beside `IMG_1.CR3`, which a case-sensitive file system would otherwise miss).
 pub fn find_sidecar(original: &str, naming: SidecarNaming) -> Option<PathBuf> {
-    sidecar_candidates(original, naming).find(|p| p.is_file())
+    sidecar_candidates(original, naming).find(|p| crate::file_access::may_probe(p) && p.is_file())
 }
 
 /// Where to look for a catalogued photo's sidecar: how the library names it, and whether the photo
@@ -212,12 +212,17 @@ impl SidecarLookup {
     /// [`sidecar_candidates`], without the shared stem sidecar when the photo does not own it.
     pub(crate) fn candidates(self, original: &str) -> impl Iterator<Item = PathBuf> {
         let shared = (!self.owns_stem).then(|| xmp_cases(sidecar_path(original, SidecarNaming::Stem)));
-        sidecar_candidates(original, self.naming).filter(move |p| shared.as_ref().is_none_or(|shared| !shared.contains(p)))
+        // (a name outside the roots is never asked about: on Windows a link to a share would be contacted)
+        sidecar_candidates(original, self.naming)
+            .filter(move |p| shared.as_ref().is_none_or(|shared| !shared.contains(p)))
+            .filter(|p| crate::file_access::may_probe(p))
     }
 
     /// [`find_sidecar`], except that a photo that does not own its stem sidecar never reads it.
+    /// A name the automation roots refuse is passed over, so an authorized alternate name is still used
+    /// (a refused preferred name must not hide a readable sidecar beside the photo).
     pub fn find(self, original: &str) -> Option<PathBuf> {
-        self.candidates(original).find(|p| p.is_file())
+        self.candidates(original).find(|p| crate::file_access::check_read(p).is_ok() && p.is_file())
     }
 }
 
@@ -1178,6 +1183,7 @@ fn file_orientation(path: &str) -> Option<lightcraft_meta::Orientation> {
 /// [`file_orientation`] with `xmp` false leaves out an orientation only the file's XMP states: the photo is shown by
 /// its Exif (a raw's decoder) alone, so that is the frame its stored pixels are in.
 fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orientation> {
+    crate::file_access::check_read(path).ok()?;
     // not `File::open`: an original that is now a FIFO would wait for a writer (#5634)
     let mut file = crate::read_file::open_regular(path).ok()?;
     let mut head = Vec::new();
@@ -2006,6 +2012,7 @@ fn look_reference_replaced(old: &str, fresh: &str, profile: &ProfileAtSave) -> b
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    crate::file_access::check_write(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     lightcraft_catalog::safe_file::write_atomic(path, data)
 }
 
@@ -2206,12 +2213,18 @@ fn file_path(p: &Photo) -> Option<&str> {
 pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> std::result::Result<Option<(String, PathBuf)>, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(sc) = lookup.find(original) {
+        if crate::file_access::check_read(&sc).is_err() {
+            return Ok(None);
+        }
         // A discovered sidecar keeps precedence even when reading it fails.
         let bytes = crate::read_file::read_regular(&sc, SIDECAR_READ_MAX).map_err(|e| failed(&sc, e))?;
         return match String::from_utf8(bytes) {
             Ok(packet) => Ok(Some((packet, sc))),
             Err(_) => Err(format!("{}: the sidecar isn't UTF-8 text", sc.display())),
         };
+    }
+    if crate::file_access::check_read(original).is_err() {
+        return Ok(None);
     }
     let in_original = |xmp: Option<String>| xmp.map(|x| (x, PathBuf::from(original)));
     if kind == MediaKind::Raw {
@@ -2691,6 +2704,9 @@ impl Session {
         self.save_sidecar_with(id, &StemOwners::among(&self.catalog, &[id]))
     }
 
+    /// Write photo `id`'s XMP sidecar, merged into an existing packet, using `owners` for the stem.
+    ///
+    /// The bytes go through `write_atomic` in this module. There is no writer argument.
     pub(crate) fn save_sidecar_with(&mut self, id: PhotoId, owners: &StemOwners) -> Result<SidecarSaved> {
         let refreshed = if self.copy_sidecars.pending.contains_key(&id) {
             self.refuse_while_trashing("XMP ownership handoff")?;
@@ -2707,12 +2723,17 @@ impl Session {
         self.write_sidecar_packet(id, preferred, &candidates, None)
     }
 
+    /// The sidecar path photo `id` is written to and the candidate paths an existing packet may be under. The original
+    /// is judged for reading and the chosen path for writing before it is returned.
     fn sidecar_write_paths(&self, id: PhotoId, owners: &StemOwners) -> Result<(PathBuf, Vec<PathBuf>)> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         if p.copy_of.is_some() {
             return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
         }
         let orig = file_path(p).ok_or_else(|| EngineError::Other(format!("{} is not a file on disk", p.file_name)))?;
+        // before anything looks at the file: an original outside the roots gets one answer, there or not
+        crate::file_access::check_place(orig, crate::file_access::Access::Read).map_err(EngineError::Other)?;
+        // A relative path would be taken from the working directory.
         if Path::new(orig).is_relative() || !Path::new(orig).is_file() {
             return Err(EngineError::Other(format!("{}: the original {orig} is missing; no XMP sidecar is written", p.file_name)));
         }
@@ -2727,9 +2748,11 @@ impl Session {
                 [path.clone(), path.with_extension("XMP")]
             })
             .collect();
+        crate::file_access::check_write_process(&preferred).map_err(EngineError::Other)?;
         Ok((preferred, candidates))
     }
 
+    /// Write photo `id`'s sidecar packet to the path chosen among `candidates` (or `preferred`), with `handoff` bytes when given.
     fn write_sidecar_packet(
         &mut self,
         id: PhotoId,
@@ -2741,7 +2764,8 @@ impl Session {
         // subsequent Undo/Redo writes. Shared stems owned by another photo were excluded above.
         // On a case-insensitive volume `a.xmp` also answers for `a.XMP`: the spelling the folder
         // lists comes first, so the atomic write doesn't rename the packet.
-        let existing: Vec<_> = candidates.iter().filter(|path| path.is_file()).cloned().collect();
+        // (a name outside the roots is not asked about: it is refused below when it is the one chosen)
+        let existing: Vec<_> = candidates.iter().filter(|path| crate::file_access::may_probe(path) && path.is_file()).cloned().collect();
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let saved_before = sidecar_saved(p);
         // Use one listing for the save target and all record and search-observation comparisons. A new sidecar only
@@ -2784,6 +2808,10 @@ impl Session {
                 .unwrap_or_else(|| preferred.clone())
         };
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &RealFs)?;
+        crate::file_access::check_write_process(&path).map_err(EngineError::Other)?;
+        // the atomic write publishes beside the lexical path, so the folder it names is judged too
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        crate::file_access::check_write_process(folder).map_err(EngineError::Other)?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let existing_bytes;
         let bytes = if let Some((_, _, bytes)) = handoff {

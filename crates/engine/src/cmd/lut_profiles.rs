@@ -396,24 +396,16 @@ pub(crate) fn copy_stem(id: &str, prefix: &str) -> Option<String> {
 }
 
 /// Make the library's Profiles folder `dir` ready for a batch's copies: why it can't be made, if it
-/// can't. That fails each file's copy, reported with the file ([`write_profile_copy`]), never the
-/// whole batch: the files a batch can't copy are `failed` rows whatever the reason, for every kind of
-/// profile.
-pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
+/// can't. Checks ownership and write roots before `create_dir_all` so an unauthorized link cannot
+/// create a directory outside the roots. That fails each file's copy, reported with the file,
+/// never the whole batch: the files a batch can't copy are `failed` rows whatever the reason, for
+/// every kind of profile.
+pub(crate) fn ready_profiles_dir(s: &Session, dir: Option<&Path>) -> Option<String> {
     let d = dir?;
-    std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display()))
-}
-
-/// Write `bytes` as a profile's copy `f` in the Profiles folder: a new file renamed into place, so an
-/// entry already under the name (a link planted in the folder) is replaced, never written through, and
-/// nothing half-written is left. `dir_error`: the folder couldn't be made ([`ready_profiles_dir`]).
-/// The error is the file's `failed` row; the batch goes on. The one writer of `.cube`, XMP and `.dcp`
-/// copies.
-pub(crate) fn write_profile_copy(f: &Path, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<(), String> {
-    if let Some(e) = dir_error {
-        return Err(e.to_string());
+    if let Err(e) = super::dcp_profiles::profiles_dir_allowed(s, d) {
+        return Some(e);
     }
-    lightcraft_catalog::safe_file::write_atomic(f, bytes).map_err(|e| format!("{}: {e}", f.display()))
+    std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display()))
 }
 
 /// Whether Windows takes file name `stem` for a device, whatever follows its first `.`: `con`, `prn`,
@@ -482,7 +474,41 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
     // one whole. Render jobs built before keep the snapshot they took.
     let mut catalogue = lightcraft_pipeline::imported::ImportedProfiles::default();
     let mut warnings = Vec::new();
-    for p in &mut s.lut_profiles {
+    let allowed: Vec<bool> = s
+        .lut_profiles
+        .iter()
+        .map(|p| {
+            if p.file.is_empty() {
+                return true;
+            }
+            let file = Path::new(&p.file);
+            if super::dcp_profiles::library_owned(s, profiles, file) {
+                crate::file_access::reject_other_names(file).is_ok()
+            } else {
+                // (the library may be opening unconfined: a file elsewhere is still judged by the process's roots)
+                crate::file_access::check_read_process(file).is_ok()
+            }
+        })
+        .collect();
+    for (p, ok) in s.lut_profiles.iter_mut().zip(allowed) {
+        if !ok {
+            if let Some(look) = p.look.as_mut() {
+                if matches!(look.color_table, ColorTable::Supported | ColorTable::Unreadable) {
+                    look.color_table = ColorTable::Unreadable;
+                    look.table_error = "the profile's file is outside the allowed folders".into();
+                    look.curve_assumed = false;
+                }
+                // Keep saved XMP look settings without reading the denied file.
+                p.publish(&mut catalogue, None, None);
+                if let Some(l) = p.look.as_ref().filter(|l| l.color_table == ColorTable::Unreadable) {
+                    warnings.push(format!(
+                        "Profile “{}”: its colour table can't be read now ({}). It renders without it until its file can be read again.",
+                        p.name, l.table_error
+                    ));
+                }
+            }
+            continue;
+        }
         if p.look.is_some() {
             // its settings are in the list; its colour table is read again from its file
             let table = p.reload_table();
@@ -518,9 +544,23 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
     let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for p in paths {
         let path = Path::new(p);
+        // (a camera profile is asked about, and reported, by its own import)
+        let camera_profile = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
+        // (a folder so named is searched like any other; it is looked at only where the roots allow)
+        if camera_profile && !(crate::file_access::check_read(p).is_ok() && path.is_dir()) {
+            continue;
+        }
+        if let Err(e) = crate::file_access::check_read(p) {
+            failed.push(json!([stem(Path::new(p)), e]));
+            continue;
+        }
         if path.is_dir() {
             let cube = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("cube"));
             for ep in crate::walk::files_in(path, None, crate::walk::Limits::default(), cube).files {
+                if let Err(e) = crate::file_access::check_read(&ep) {
+                    failed.push(json!([stem(&ep), e]));
+                    continue;
+                }
                 match read_cube(&ep) {
                     Ok(t) => {
                         let group = ep.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string());
@@ -584,12 +624,21 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
     (out, failed, failed_zips)
 }
 
-/// Whether imported profile `p` holds the table `lut`: with a library on disk (`on_disk`) its copy in Profiles/ (a
-/// deleted copy is no match, so the file is imported again), else the session's catalogue.
-fn same_copy(s: &Session, on_disk: bool, p: &LutProfile, lut: &Lut3d) -> bool {
+/// Whether imported profile `p` holds the table `lut`: with a library on disk (`dir`) its copy in Profiles/ (a
+/// deleted or denied copy is no match, so the file is imported again), else the session's catalogue.
+fn same_copy(s: &Session, dir: Option<&Path>, p: &LutProfile, lut: &Lut3d) -> bool {
     let same_table = |l: &Lut3d| l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max;
-    if on_disk {
-        read_cube(Path::new(&p.file)).ok().and_then(|t| Lut3d::parse_cube(&t).ok()).is_some_and(|l| same_table(&l))
+    if let Some(d) = dir {
+        if p.file.is_empty() {
+            return false;
+        }
+        let file = Path::new(&p.file);
+        let allowed = if super::dcp_profiles::library_owned(s, Some(d), file) {
+            crate::file_access::reject_other_names(file).is_ok()
+        } else {
+            crate::file_access::check_read_process(file).is_ok()
+        };
+        allowed && read_cube(file).ok().and_then(|t| Lut3d::parse_cube(&t).ok()).is_some_and(|l| same_table(&l))
     } else {
         s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
     }
@@ -599,14 +648,15 @@ fn same_copy(s: &Session, on_disk: bool, p: &LutProfile, lut: &Lut3d) -> bool {
 /// group, else one the user has since given both (a second one would leave presets two to choose from). A LUT that only
 /// shares the table, or the table and the name, is a profile of its own, as presets name it by both. The name already
 /// stands for the title, so a file without a TITLE line, named like it, is the same LUT.
-fn already_imported<'a>(s: &'a Session, on_disk: bool, name: &str, group: &str, lut: &Lut3d) -> Option<&'a LutProfile> {
+fn already_imported<'a>(s: &'a Session, dir: Option<&Path>, name: &str, group: &str, lut: &Lut3d) -> Option<&'a LutProfile> {
     s.lut_profiles
         .iter()
         .filter(|p| p.look.is_none() && (p.came_as(name, group) || (p.name == name && p.group == group)))
-        .filter(|p| same_copy(s, on_disk, p, lut))
+        .filter(|p| same_copy(s, dir, p, lut))
         .min_by_key(|p| !p.came_as(name, group))
 }
 
+/// Import LUT profiles from the supplied files into the library.
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.import";
     let paths: Vec<String> =
@@ -616,7 +666,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them)
-    let dir_error = ready_profiles_dir(dir.as_deref());
+    let dir_error = ready_profiles_dir(s, dir.as_deref());
     let (files, mut failed, failed_zips) = cube_files(&paths);
     let mut imported: Vec<Value> = Vec::new();
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
@@ -633,7 +683,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
-        if let Some(p) = already_imported(s, dir.is_some(), &display, &group, &lut).cloned() {
+        if let Some(p) = already_imported(s, dir.as_deref(), &display, &group, &lut).cloned() {
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
                 imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
@@ -655,10 +705,16 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 };
                 let f = d.join(format!("{stem}.cube"));
-                // a copy that can't be written (disk full, no access, no folder) fails this file only
-                if let Err(e) = write_profile_copy(&f, text.as_bytes(), dir_error.as_deref()) {
+                if let Some(e) = dir_error.as_deref() {
                     taken.remove(&id);
                     failed.push(json!([name, e]));
+                    continue;
+                }
+                // a new file renamed into place: an entry already under the name (a link planted
+                // in the Profiles folder) is replaced, never written through
+                if let Err(e) = super::dcp_profiles::write_profile(s, d, &f, text.as_bytes()) {
+                    taken.remove(&id);
+                    failed.push(json!([name, format!("{}: {e}", f.display())]));
                     continue;
                 }
                 f.to_string_lossy().to_string()
@@ -804,6 +860,7 @@ fn library_file(s: &Session, p: &LutProfile) -> Option<PathBuf> {
 fn remove_imported(s: &mut Session, lut_ids: &[String], dcp_ids: &[String]) -> Result<Vec<Value>> {
     let before = lists(s);
     let (favorites, recent) = (s.profile_favorites.clone(), s.profile_recent.clone());
+    let dir = profiles_dir(s);
     let mut files: Vec<PathBuf> = s
         .lut_profiles
         .iter()
@@ -813,6 +870,12 @@ fn remove_imported(s: &mut Session, lut_ids: &[String], dcp_ids: &[String]) -> R
         .collect();
     files.sort();
     files.dedup();
+    // Validate confinement before forgetting profiles or saving prefs, matching `profile.deleteCamera`.
+    if let Some(d) = &dir {
+        for f in &files {
+            super::dcp_profiles::write_allowed(s, Some(d), f).map_err(|e| bad("profile.deleteImported", format!("{}: {e}", f.display())))?;
+        }
+    }
     s.lut_profiles.retain(|x| !lut_ids.contains(&x.id));
     s.dcp_profiles.retain(|x| !dcp_ids.contains(&x.id));
     s.profile_favorites.retain(|f| !lut_ids.contains(f) && !dcp_ids.contains(f));
@@ -828,14 +891,16 @@ fn remove_imported(s: &mut Session, lut_ids: &[String], dcp_ids: &[String]) -> R
         s.media.camera_profiles.remove(id);
     }
     let mut stayed = Vec::new();
-    for f in files {
-        if s.dcp_profiles.iter().any(|x| Path::new(&x.file) == f.as_path()) || s.lut_profiles.iter().any(|x| Path::new(&x.file) == f.as_path()) {
-            continue;
-        }
-        match std::fs::remove_file(&f) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => stayed.push(json!([f.display().to_string(), e.to_string()])),
+    if let Some(d) = &dir {
+        for f in files {
+            if s.dcp_profiles.iter().any(|x| Path::new(&x.file) == f.as_path()) || s.lut_profiles.iter().any(|x| Path::new(&x.file) == f.as_path()) {
+                continue;
+            }
+            match super::dcp_profiles::remove_profile(s, d, &f) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => stayed.push(json!([f.display().to_string(), e.to_string()])),
+                Err(e) => stayed.push(json!([f.display().to_string(), e])),
+            }
         }
     }
     Ok(stayed)
@@ -845,6 +910,7 @@ fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
     remove_imported(s, ids, &[])
 }
 
+/// The LUT profile commands and their parameter schemas.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(

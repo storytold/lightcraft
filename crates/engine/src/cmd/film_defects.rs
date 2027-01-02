@@ -133,7 +133,7 @@ pub fn plan(s: &mut Session, p: &Value, c: &str) -> Result<Plan> {
 /// resolution to print it at, such as 240 or 300 dpi.
 pub(crate) fn tiff_px_per_mm(path: &str) -> Option<f32> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = crate::read_file::open_for_read(path).ok()?;
     let read = |f: &mut std::fs::File, n: usize| {
         let mut b = vec![0u8; n];
         f.read_exact(&mut b).ok().map(|()| b)

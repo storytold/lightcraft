@@ -256,6 +256,8 @@ fn denoise_xtrans(x: XTransMosaic, threads: usize, ctl: &Control) -> Result<ligh
 
 /// The mosaic a product of `spec` is made from. [`MakeError::Unsupported`] for a file Denoise does not apply to.
 pub(super) fn sensor_mosaic(spec: &JobSpec, progress: Option<&Progress>) -> Result<SensorMosaic, MakeError> {
+    // the paths are judged before any byte is read: a link out of the automation roots is refused here
+    crate::file_access::check_read(&spec.path).map_err(MakeError::Failed)?;
     let bytes = match &spec.read {
         Some(r) => r(&spec.path).map_err(MakeError::Failed)?,
         None => {

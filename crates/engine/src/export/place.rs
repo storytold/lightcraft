@@ -26,9 +26,11 @@ pub fn write_file_durable(path: &str, bytes: &[u8]) -> Result<(), String> {
 /// writer.
 pub fn write_file_new(path: &str, bytes: &[u8]) -> Result<(), String> {
     let p = std::path::Path::new(path);
-    if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    crate::file_access::check_write(p)?;
+    // the atomic writer publishes beside the lexical parent, so that folder is checked too
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    crate::file_access::check_write(dir)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     lightcraft_catalog::safe_file::write_new(p, bytes).map_err(|e| format!("{path}: {e}"))
 }
 
@@ -53,10 +55,15 @@ impl Disk<'static> {
     /// and the files' identity on disk ([`lightcraft_catalog::safe_file::same_file_identity`]).
     /// Where that can't be read (a volume without file indexes), compare the canonical paths.
     pub fn native() -> Disk<'static> {
+        /// Whether `path` exists on disk (false when outside the active automation roots).
         fn exists(path: &str) -> bool {
-            std::fs::symlink_metadata(path).is_ok()
+            crate::file_access::may_probe(path) && std::fs::symlink_metadata(path).is_ok()
         }
+        /// Whether `a` and `b` refer to the same file (false when either is outside the automation roots).
         fn same_file(a: &str, b: &str) -> bool {
+            if !crate::file_access::may_probe(a) || !crate::file_access::may_probe(b) {
+                return false;
+            }
             use lightcraft_catalog::safe_file::same_file_identity;
             let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
             same_file_identity(a, b).unwrap_or_else(|| std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b)))
@@ -75,9 +82,11 @@ impl<'a> Disk<'a> {
     }
 }
 
+/// Write a complete file atomically, optionally syncing it to durable storage.
 fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
     use lightcraft_catalog::safe_file::{write_atomic, write_atomic_nosync};
     let p = std::path::Path::new(path);
+    crate::file_access::check_write(p)?;
     if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -89,6 +98,7 @@ fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
 /// folder can fail: where the lock can't be taken the export goes on without it.
 fn prepare_folder(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    crate::file_access::check_write_container(dir).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(dir)?;
     // Like the library lock, go on unlocked where locking is unsupported or not permitted.
     match lock_file(dir).and_then(|l| l.lock().map(|()| l)) {

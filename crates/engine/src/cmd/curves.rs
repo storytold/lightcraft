@@ -403,6 +403,7 @@ fn read_error(e: &std::io::Error) -> String {
     }
 }
 
+/// Import curve presets from the named preset files.
 fn import_presets(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "curve.importPresets";
     let mut paths: Vec<String> =
@@ -422,7 +423,10 @@ fn import_presets(s: &mut Session, p: &Value) -> Result<Value> {
         by_name.entry(x.name.to_ascii_lowercase()).or_insert(i);
     }
     for f in &paths {
-        match crate::read_file::read_regular(f, MAX_PRESET_FILE).map_err(|e| read_error(&e)).and_then(|b| parse_file(&b)) {
+        match crate::file_access::check_read(f)
+            .and_then(|()| crate::read_file::read_regular(f, MAX_PRESET_FILE).map_err(|e| read_error(&e)))
+            .and_then(|b| parse_file(&b))
+        {
             Ok(list) => {
                 let mut refused = 0usize;
                 for mut preset in list {

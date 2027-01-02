@@ -167,7 +167,10 @@ struct Threads {
 }
 
 impl Threads {
+    /// Spawn an import-cleanup worker thread under the calling thread's active automation roots.
     fn start(&self, work: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
+        let roots = crate::file_access::handoff();
+        let work = move || roots.run(work);
         #[cfg(test)]
         let work = {
             let stalled = self.stalled.clone();

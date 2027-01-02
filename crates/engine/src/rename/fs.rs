@@ -31,6 +31,7 @@ pub(crate) trait MoveFs {
     /// [`Self::respell`] without the listing afterwards that checks the folder took the new spelling: for a folder
     /// where a respelling was already seen to take in one rename (issue #5849). A volume whose `respell` doesn't
     /// list the folder leaves this to it.
+    /// Rename `a` to another spelling `b` of the same entry after checking write access to both paths.
     fn respell_unchecked(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         self.respell(a, b)
     }
@@ -56,6 +57,7 @@ pub(crate) trait MoveFs {
     /// The names in folder `dir`, or `None` when it can't be listed or holds more than `budget`
     /// entries (it stops reading at that many, so a huge folder is never collected).
     fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
+        crate::file_access::check_read(dir).ok()?;
         let mut names = Vec::new();
         for entry in std::fs::read_dir(dir).ok()? {
             if names.len() == budget {
@@ -68,6 +70,7 @@ pub(crate) trait MoveFs {
     /// Content observed in a packet, independent of its pathname or inode. Model volumes
     /// override this; disk implementations stream a bounded buffer without retaining the XML.
     fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
+        crate::file_access::check_read(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         use std::io::Read;
         let mut file = crate::read_file::open_for_read(path)?;
         if !file.metadata()?.is_file() {
@@ -95,17 +98,24 @@ pub(crate) trait MoveFs {
 pub(crate) struct RealFs;
 
 impl MoveFs for RealFs {
+    /// Whether something answers to `p`. A path the automation roots refuse answers `false`, as a path
+    /// that isn't there does, so a probe says nothing of a folder outside them.
     fn exists(&self, p: &Path) -> bool {
-        std::fs::symlink_metadata(p).is_ok()
+        crate::file_access::may_probe(p) && std::fs::symlink_metadata(p).is_ok()
     }
 
+    /// Whether `p` is a file; `false` for a path the automation roots refuse, as for one that isn't there.
     fn is_file(&self, p: &Path) -> bool {
-        p.is_file()
+        crate::file_access::may_probe(p) && p.is_file()
     }
 
+    /// Whether `a` and `b` are one file, by identity; `false` for a path the roots refuse.
     fn same_file(&self, a: &Path, b: &Path) -> bool {
         if a == b {
             return true;
+        }
+        if crate::file_access::check_read(a).is_err() || crate::file_access::check_read(b).is_err() {
+            return false;
         }
         let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
         #[cfg(unix)]
@@ -137,7 +147,10 @@ impl MoveFs for RealFs {
         read_listed(p)
     }
 
+    /// Rename `a` to another spelling `b` of the same entry after checking write access to both paths.
     fn respell_unchecked(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        crate::file_access::check_write(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         // A hard link or a symlink to the same inode is a distinct entry.
         if !is_respelling(self, a, b) || (!one_entry(a, b) && both_listed(self, a, b)) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, b.display().to_string()));
@@ -145,7 +158,13 @@ impl MoveFs for RealFs {
         std::fs::rename(a, b)
     }
 
+    /// Rename a file without replacing an existing destination.
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        // the folder that holds `a` is changed too: a link to an outside folder must not pass on its target's name
+        let dir = a.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        crate::file_access::check_write(dir).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        crate::file_access::check_write(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         if self.exists(b) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
         }
@@ -177,7 +196,10 @@ impl MoveFs for RealFs {
         }
     }
 
+    /// Copy a file without replacing an existing destination.
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        crate::file_access::check_read(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        crate::file_access::check_write(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         if self.exists(b) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
         }
@@ -219,7 +241,9 @@ impl MoveFs for RealFs {
         placed
     }
 
+    /// Remove a file after checking that its path is permitted.
     fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(p).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         std::fs::remove_file(p)
     }
 
@@ -258,6 +282,7 @@ fn keep_permissions(_f: &std::fs::File, _of: &std::fs::Metadata) -> std::io::Res
 /// `symlink_metadata` of `a` taken before): the path check alone can be outrun by a swap for a
 /// link, whose target the open would follow.
 fn open_regular(a: &Path, checked: &std::fs::Metadata) -> std::io::Result<std::fs::File> {
+    crate::file_access::check_read(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     #[cfg(not(windows))]
     let file = crate::read_file::open_for_read(a)?;
     #[cfg(windows)]
@@ -629,6 +654,8 @@ impl MoveFs for ListedSources<'_> {
 /// Move `a` to `b` on another volume: copy (never replacing), compare the copy with the original
 /// byte for byte, and only then remove the original. A copy that doesn't match is removed.
 fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
+    crate::file_access::check_read(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    crate::file_access::check_write(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     move_across_volumes_with(fs, a, b, sync_parent)
 }
 
@@ -708,6 +735,9 @@ fn one_unlinked_file(a: &Path, b: &Path) -> bool {
 /// rename would then replace another photo. Where the drive gives no full id, they are two files.
 #[cfg(windows)]
 fn same_id(a: &Path, b: &Path) -> bool {
+    if !crate::file_access::may_probe(a) || !crate::file_access::may_probe(b) {
+        return false;
+    }
     use lightcraft_catalog::safe_file::open_full_file_id;
     let (Ok(a), Ok(b)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
     open_full_file_id(&a).is_some_and(|id| open_full_file_id(&b) == Some(id))
@@ -722,6 +752,9 @@ fn same_id(a: &Path, b: &Path) -> bool {
 /// The folder is read once. When it can't be listed: `true`, so nothing is respelled blindly, unless the file itself
 /// shows that it is one entry ([`one_unlinked_file`]).
 fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
+    if crate::file_access::check_read(a).is_err() || crate::file_access::check_read(b).is_err() {
+        return false;
+    }
     let (Some(dir), Some(_), Some(_)) = (a.parent(), a.file_name(), b.file_name()) else { return true };
     if b.parent() != Some(dir) {
         return fs.listed(a) && fs.listed(b);
@@ -752,7 +785,10 @@ thread_local! {
     pub(crate) static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The folder `p` is in, read for its entries. `None` when the automation roots refuse `p` or the folder can't be read.
 fn read_spelling_dir(p: &Path) -> Option<std::fs::ReadDir> {
+    // the folder is read only when the roots allow the file it lists for
+    crate::file_access::check_read(p).ok()?;
     #[cfg(test)]
     LISTINGS.set(LISTINGS.get() + 1);
     let dir = p.parent()?;

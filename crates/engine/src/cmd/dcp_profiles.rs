@@ -89,10 +89,88 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
         .dcp_profiles
         .iter()
         .filter_map(|p| {
-            lightcraft_raw::dcp::read_dcp(Path::new(&p.file)).ok().and_then(|b| LoadedCameraProfile::parse(&b).ok()).map(|d| (p.id.clone(), d))
+            read_allowed(s, profiles, Path::new(&p.file)).ok().and_then(|b| LoadedCameraProfile::parse(&b).ok()).map(|d| (p.id.clone(), d))
         })
         .collect();
     s.media.camera_profiles = loaded.into_iter().collect();
+}
+
+/// Shared folder-ownership check for `Profiles/` itself before creating or writing inside it.
+pub(crate) fn library_folder_unchanged(s: &Session) -> bool {
+    match &s.opening_folder {
+        Some(f) => f.check().is_ok(),
+        None => s.library.as_ref().is_none_or(crate::library::Library::folder_unchanged),
+    }
+}
+
+/// Whether the library's `Profiles/` folder `dir` may be created before any write inside it.
+pub(crate) fn profiles_dir_allowed(s: &Session, dir: &Path) -> std::result::Result<(), String> {
+    let is_link = std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link && library_folder_unchanged(s) { Ok(()) } else { crate::file_access::check_write_container(dir) }
+}
+
+/// Whether `file` is the library's own copy: directly in its profiles folder `dir`, neither of them a link. The operator
+/// chose the library, so it isn't confined, wherever the automation roots are; a link there is judged like any other path.
+pub(crate) fn library_owned(s: &Session, dir: Option<&Path>, file: &Path) -> bool {
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    // (and the library folder is still the one that was opened: swapped for a link out of the roots, nothing in it is the library's own)
+    dir.is_some_and(|d| file.parent() == Some(d) && !is_link(d) && !is_link(file)) && library_folder_unchanged(s)
+}
+
+/// Whether the profile file `file` may be written or removed, with `dir` the library's profiles folder.
+///
+/// The library's own copy always may. Writing renames a new file over the name and removing drops
+/// the name, so a second name of the file, which may lie outside the roots, keeps its bytes; only
+/// reading a file with a second name is refused ([`read_allowed`]).
+pub(super) fn write_allowed(s: &Session, dir: Option<&Path>, file: &Path) -> std::result::Result<(), String> {
+    if library_owned(s, dir, file) { Ok(()) } else { crate::file_access::check_write(file) }
+}
+
+/// Write `bytes` as the profile file `file` in the library's profiles folder `dir`, if [`write_allowed`] says so.
+///
+/// The folder is recorded before the question is asked and the write goes through that record, which refuses once the
+/// name `dir` leads somewhere else: what was judged is the folder written to, never a path looked up again.
+pub(crate) fn write_profile(s: &Session, dir: &Path, file: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
+    use lightcraft_catalog::store::Store;
+    let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| "not a file name".to_string())?;
+    // Check before `FsStore::open` so an unauthorized link is never passed to `create_dir_all`.
+    profiles_dir_allowed(s, dir)?;
+    write_allowed(s, Some(dir), file)?;
+    let mut folder = lightcraft_catalog::store::FsStore::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    write_allowed(s, Some(dir), file)?;
+    folder.write_atomic(name, bytes).map_err(|e| e.to_string())
+}
+
+/// Remove the profile file `file` of the library's profiles folder `dir`, if [`write_allowed`] says so: `Err` is a refusal,
+/// the inner result is the removal itself (a file that is already gone counts as removed).
+///
+/// The folder is recorded before the question is asked and checked again right before the file goes, so a folder swapped
+/// for a link in between is refused rather than followed.
+pub(super) fn remove_profile(s: &Session, dir: &Path, file: &Path) -> std::result::Result<std::io::Result<()>, String> {
+    let folder = match lightcraft_catalog::OpenedFolder::at(dir) {
+        Ok(folder) => folder,
+        // no folder, no file: the entry that names it is stale and goes
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Ok(())),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    write_allowed(s, Some(dir), file)?;
+    folder.check().map_err(|e| e.to_string())?;
+    Ok(match std::fs::remove_file(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    })
+}
+
+/// The bytes of the profile file `file`, with `dir` the library's profiles folder; outside the automation roots a file
+/// that isn't the library's own counts as missing.
+fn read_allowed(s: &Session, dir: Option<&Path>, file: &Path) -> std::io::Result<Vec<u8>> {
+    if library_owned(s, dir, file) {
+        crate::file_access::reject_other_names(file).map_err(std::io::Error::other)?;
+    } else {
+        // (the library may be opening unconfined: a file elsewhere is still judged by the process's roots)
+        crate::file_access::check_read_process(file).map_err(std::io::Error::other)?;
+    }
+    lightcraft_raw::dcp::read_dcp(file)
 }
 
 /// The copy of saved profile file `file` in the open library's profiles folder `dir`, when it is there under the
@@ -167,7 +245,7 @@ fn dcp_files_excluding(paths: &[String], library: Option<&Path>) -> Vec<(PathBuf
 pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Vec<Value>)> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them, as for `.cube` and XMP profiles)
-    let dir_error = super::lut_profiles::ready_profiles_dir(dir.as_deref());
+    let dir_error = super::lut_profiles::ready_profiles_dir(s, dir.as_deref());
     let (mut imported, mut failed): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
     let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut taken: std::collections::HashSet<String> = s.dcp_profiles.iter().map(|x| x.id.clone()).collect();
@@ -175,7 +253,7 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
     let library = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     for (f, group) in dcp_files_excluding(paths, library.as_deref()) {
         let shown = f.display().to_string();
-        let bytes = match lightcraft_raw::dcp::read_dcp(&f) {
+        let bytes = match read_allowed(s, dir.as_deref(), &f) {
             Ok(b) => b,
             Err(e) => {
                 failed.push(json!([shown, e.to_string()]));
@@ -197,23 +275,21 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         // as what was loaded from it may be stale: its file missing when the library opened and restored since, or
         // changed. With no library on disk there is no copy, the file is the user's own and may hold another profile
         // by now: what was loaded from it tells, and the file only when nothing was)
-        let same_bytes = |file: &str| {
-            std::fs::metadata(file).is_ok_and(|m| m.len() == bytes.len() as u64)
-                && lightcraft_raw::dcp::read_dcp(Path::new(file)).is_ok_and(|b| b == bytes)
-        };
-        let same = s.dcp_profiles.iter_mut().find(|p| {
+        let same_bytes = |file: &str| read_allowed(s, dir.as_deref(), Path::new(file)).is_ok_and(|b| b == bytes);
+        let same = s.dcp_profiles.iter().position(|p| {
             p.camera_model == profile.camera_model
                 && match s.media.camera_profiles.get(&p.id) {
                     Some(there) if dir.is_none() => there.fingerprint == loaded.fingerprint,
                     _ => same_bytes(&p.file),
                 }
         });
-        if let Some(p) = same {
+        if let Some(i) = same {
+            let p = &mut s.dcp_profiles[i];
             if let Some(g) = group {
                 p.group = g;
             }
-            if let Some(&i) = by_id.get(&p.id) {
-                imported[i]["group"] = json!(p.group());
+            if let Some(&j) = by_id.get(&p.id) {
+                imported[j]["group"] = json!(p.group());
             } else {
                 by_id.insert(p.id.clone(), imported.len());
                 imported.push(json!({"id": p.id, "name": p.name, "cameraModel": p.camera_model, "group": p.group(), "existing": true}));
@@ -232,11 +308,16 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         let file = match &dir {
             Some(d) => {
                 let to = d.join(format!("{copy}.dcp"));
-                // a copy that fails (disk full, no access, no folder) fails this file only: the profiles
+                // a copy that fails (disk full, no access, no folder, refused) fails this file only: the profiles
                 // copied before it stay imported, and nothing half-written is left behind
-                if let Err(e) = super::lut_profiles::write_profile_copy(&to, &bytes, dir_error.as_deref()) {
+                if let Some(e) = dir_error.as_deref() {
                     taken.remove(&id);
                     failed.push(json!([shown, e]));
+                    continue;
+                }
+                if let Err(e) = write_profile(s, d, &to, &bytes) {
+                    taken.remove(&id);
+                    failed.push(json!([shown, format!("{}: {e}", to.display())]));
                     continue;
                 }
                 to.to_string_lossy().to_string()
@@ -261,6 +342,7 @@ pub(super) fn library_file(s: &Session, entry: &DcpEntry) -> Option<PathBuf> {
     (file != dir && file.starts_with(&dir) && !file.components().any(|c| c == std::path::Component::ParentDir)).then(|| file.to_path_buf())
 }
 
+/// Delete one imported camera profile from the library, removing its library copy only after prefs save.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.deleteCamera";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing id"))?.to_string();
@@ -269,9 +351,21 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Forget the profile and save the prefs before touching its library copy, so a failed save leaves the profile
     // and its file intact. A file outside the library is the user's and stays; a copy that can't be removed
-    // afterwards (in use, no access) stays behind and is returned in `failed` as `[file, reason]`, matching
-    // `profile.deleteImported` for LUT profiles.
+    // afterwards (in use, no access, or confined outside the roots) stays behind and is returned in `failed` as
+    // `[file, reason]`, matching `profile.deleteImported` for LUT profiles.
+    let dir = profiles_dir(s);
     let file = library_file(s, &s.dcp_profiles[i]);
+    let will_remove = file.as_ref().is_some_and(|f| {
+        !s.dcp_profiles.iter().enumerate().any(|(idx, x)| idx != i && Path::new(&x.file) == f.as_path())
+            && !s.lut_profiles.iter().any(|x| Path::new(&x.file) == f.as_path())
+    });
+    // Refuse a symlinked `Profiles` folder or outside-root copy before forgetting the profile.
+    if will_remove
+        && let Some(d) = &dir
+        && let Some(f) = &file
+    {
+        write_allowed(s, Some(d), f).map_err(|e| bad(C, format!("{}: {e}", f.display())))?;
+    }
     let before = s.dcp_profiles.clone();
     let (favorites, recent) = (s.profile_favorites.clone(), s.profile_recent.clone());
     s.dcp_profiles.remove(i);
@@ -283,19 +377,20 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     s.media.camera_profiles.remove(&id);
     let mut stayed = Vec::new();
-    if let Some(f) = file
-        && !s.dcp_profiles.iter().any(|x| Path::new(&x.file) == f.as_path())
-        && !s.lut_profiles.iter().any(|x| Path::new(&x.file) == f.as_path())
+    if will_remove
+        && let Some(d) = dir
+        && let Some(f) = file
     {
-        match std::fs::remove_file(&f) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => stayed.push(json!([f.display().to_string(), e.to_string()])),
+        match remove_profile(s, &d, &f) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => stayed.push(json!([f.display().to_string(), e.to_string()])),
+            Err(e) => stayed.push(json!([f.display().to_string(), e])),
         }
     }
     Ok(json!({"deleted": id, "failed": stayed}))
 }
 
+/// The camera-profile commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
