@@ -1663,9 +1663,11 @@ fn another_apps_later_edits_in_a_dng_we_made_are_read() {
     let cropped = neutral.replace(r#"CropTop="0""#, r#"CropTop="0.25""#).replace(r#"HasCrop="False""#, r#"HasCrop="True""#);
     let saved = |crs: &str, body: &str| {
         let ns = r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/""#;
-        let xmp = ours
-            .replacen("<rdf:Description", &format!("<rdf:Description {ns} {crs}"), 1)
-            .replacen("</rdf:Description>", &format!("{body}</rdf:Description>"), 1);
+        let xmp = ours.replacen("<rdf:Description", &format!("<rdf:Description {ns} {crs}"), 1).replacen(
+            "</rdf:Description>",
+            &format!("{body}</rdf:Description>"),
+            1,
+        );
         synthetic_dng(&xmp)
     };
     let masked = |fields: &str| {
