@@ -75,3 +75,33 @@ fn a_toast_that_answers_a_button_of_the_open_dialog_is_drawn_over_it() {
     h.step();
     assert!(!on_top(&h, "Saved"));
 }
+
+/// A refusal shown with no dialog open (Browse Folder…, a command from the menu) is not lifted over a dialog opened
+/// while it is still up.
+#[test]
+fn a_refusal_shown_with_no_dialog_open_stays_below_a_dialog_opened_after() {
+    let (refused, pick_refused) = std::sync::mpsc::channel();
+    let services = crate::Services { png: None, pick_refused: Some(pick_refused), ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    h.settle(Duration::from_secs(120));
+    assert!(h.app.ui.dialog.is_none());
+    refused.send(crate::pick::Unusable::NoPath).unwrap();
+    h.step();
+    h.step();
+    assert!(h.painted_text().iter().any(|t| t.starts_with("What you chose")), "the refusal is shown");
+    h.app.run("dialog.export", json!({})).unwrap();
+    for _ in 0..6 {
+        h.step();
+    }
+    let painted = h.painted_text();
+    assert!(painted.iter().any(|t| t.starts_with("What you chose")), "still shown: {painted:?}");
+    assert!(!painted.last().is_some_and(|t| t.starts_with("What you chose")), "but below the dialog");
+    // an ordinary toast with the refusal's expiry is no answer either
+    let until = h.app.ui.toast.as_ref().map(|t| t.1).unwrap();
+    h.app.ui.toast_over_dialogs = Some((until, "What you chose".into()));
+    h.app.ui.toast = Some(("Saved".into(), until, None));
+    h.step();
+    h.step();
+    assert!(!h.painted_text().last().is_some_and(|t| t.starts_with("Saved")));
+}

@@ -160,7 +160,8 @@ fn toast_of<'a>(lines: impl Iterator<Item = (&'a str, f64)>, now: f64) -> Option
 ///
 /// The toast that answers a button of the dialog itself ([`crate::state::UiState::toast_over_dialogs`]) is drawn over
 /// it, or a large dialog would hide the answer: at the top of the window, clear of the dialog's buttons, and it takes
-/// no input. Warnings that show meanwhile are no answer to it, so they stay below.
+/// no input. Warnings that show meanwhile are no answer to it, so they stay below. One drawn with no dialog open
+/// answers none: it stays below a dialog opened afterwards.
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
     if app.ui.toast.as_ref().is_some_and(|(_, until, _)| now > *until) {
@@ -172,14 +173,20 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.ui.metadata_failed_toast.as_ref().is_some_and(|(_, until)| now > *until) {
         app.ui.metadata_failed_toast = None;
     }
+    use craft::ui::runtime::overlay::{OpenFilter, any_open};
+    let open = any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx);
+    if !open {
+        // an answer drawn with no dialog open answers none: a dialog opened later does not lift it
+        app.ui.toast_over_dialogs = None;
+    }
     let Some(shown) = shown_toast(&app.ui, now) else { return };
     let ends = [app.ui.toast.as_ref().map(|t| t.1), app.ui.kept_wb_toast.as_ref().map(|t| t.1), app.ui.metadata_failed_toast.as_ref().map(|t| t.1)]
         .map(|e| e.map_or(0, f64::to_bits));
     let label = app.ui.toast.as_ref().and_then(|(_, _, label)| *label);
     let Some(canvas) = app.canvas_rect else { return };
-    use craft::ui::runtime::overlay::{OpenFilter, any_open};
-    let open = any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx);
-    let answer = app.ui.toast.as_ref().filter(|(_, until, _)| open && app.ui.toast_over_dialogs == Some(*until));
+    let answer = app.ui.toast.as_ref().filter(|(text, until, _)| {
+        open && app.ui.toast_over_dialogs.as_ref().is_some_and(|(marked_until, marked_text)| marked_until == until && marked_text == text)
+    });
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
     let y = if app.ui.slideshow.is_some() { canvas.top() + TOAST_EDGE_OFFSET } else { canvas.bottom() - TOAST_EDGE_OFFSET };
     let rect = if let Some((answer, until, _)) = answer {
