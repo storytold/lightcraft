@@ -124,7 +124,8 @@ pub(super) fn dup_counts(d: &ImportDialog) -> (usize, usize, usize) {
 }
 
 /// The one line that says what the scan left out, for the review's header: a folder walk that
-/// stopped at its limit, folders it couldn't read, files that are not a supported photo type.
+/// stopped at its limit, folders it couldn't read, files that are not a supported photo type (for a
+/// camera, those left on the camera too).
 /// `None` when it left nothing out (the review then shows no line at all).
 pub(crate) fn scan_note(d: &ImportDialog) -> Option<String> {
     scan_summary(d.scan_limited, d.unreadable, d.inaccessible, d.unsupported)
@@ -142,10 +143,14 @@ pub(super) fn scan_summary(limited: bool, unreadable: usize, inaccessible: usize
     if inaccessible > 0 {
         parts.push(crate::i18n::tr_format!("{n} link target{} could not be read", plural(inaccessible), n = inaccessible));
     }
-    if unsupported > 0 {
-        parts.push(crate::i18n::tr_format!("{n} file{} skipped (not a supported photo type)", plural(unsupported), n = unsupported));
-    }
+    parts.extend(unsupported_note(unsupported));
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// What says that `n` files were left out because they are not a supported photo type (`None`: there were none).
+pub(crate) fn unsupported_note(n: usize) -> Option<String> {
+    let s = if n == 1 { "" } else { "s" };
+    (n > 0).then(|| crate::i18n::tr_format!("{n} file{} skipped (not a supported photo type)", s, n = n))
 }
 
 /// The import review's preset choices: None (""), then the presets under their group headings. Kept until the presets

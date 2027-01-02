@@ -695,6 +695,7 @@ fn apply_row_events(
             }
             SideEvent::Activate(key) if key == BROWSE => {
                 let picked = app.services.pick_folder.as_mut().and_then(|f| f());
+                crate::pick::say_refused(app, ui.ctx(), "library.browse");
                 if let Some(path) = picked {
                     match app.run("library.browse", json!({"path": path})) {
                         // the picked folder stays in Local (and comes back if it was hidden)

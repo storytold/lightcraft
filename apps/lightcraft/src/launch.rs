@@ -188,15 +188,46 @@ pub(crate) fn stopped_while_running(text: &str, log_file: Option<&std::path::Pat
         .show();
 }
 
-/// The window could not start (e.g. no usable graphics device): say so in the log and in a native
-/// message box naming the log file, instead of exiting without a trace — the release builds have
-/// no console on Windows, and an app started from Finder shows no standard error (issue #260).
-pub(crate) fn startup_failed(error: &str, log_file: Option<&std::path::Path>) {
-    log::error!("LightCraft could not open its window: {error}");
-    if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
-        return; // tests and scripts: no dialog to click away
+/// Whether a native message box can be counted on before the app's event loop has run. Not on macOS:
+/// a nightly launch refused that early hung there in an alert nobody could see instead of exiting
+/// (GridCraft Mac smoke, 2026-11-26).
+pub(crate) fn dialog_before_event_loop(macos: bool) -> bool {
+    !macos
+}
+
+pub(crate) enum StartupFailure {
+    WorkerPool,
+    Window,
+}
+
+/// Whether [`startup_failed`] opens its message box. `LIGHTCRAFT_NO_PREFS` suppresses the dialog
+/// in tests and scripts. The worker pool starts before the event loop.
+pub(crate) fn startup_dialog(no_prefs: bool, failure: &StartupFailure, macos: bool) -> bool {
+    !no_prefs && (matches!(failure, StartupFailure::Window) || dialog_before_event_loop(macos))
+}
+
+/// Report a failed worker pool or window start in the log and, where possible, in a native message
+/// box naming the log file. Windows release builds have no console (issue #260). On macOS, a worker
+/// pool failure precedes the event loop and goes to the log and standard error ([`startup_dialog`]).
+pub(crate) fn startup_failed(failure: StartupFailure, error: &str, log_file: Option<&std::path::Path>) {
+    use lightcraft_ui_egui::i18n;
+    let summary = match failure {
+        StartupFailure::WorkerPool => "LightCraft could not start",
+        StartupFailure::Window => "LightCraft could not open its window",
+    };
+    log::error!("{summary}: {error}");
+    if !startup_dialog(std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some(), &failure, cfg!(target_os = "macos")) {
+        return;
     }
-    let (title, text) = lightcraft_ui_egui::i18n::startup_failed_message(error, log_file.map(|p| p.display().to_string()).as_deref());
+    let log_file = log_file.map(|p| p.display().to_string());
+    let (title, text) = match failure {
+        StartupFailure::WorkerPool => {
+            // Read the dialog language without setting aside a damaged settings file.
+            let _ = super::prefs::load_prefs(true);
+            i18n::worker_pool_failed_message(error, log_file.as_deref())
+        }
+        StartupFailure::Window => i18n::startup_failed_message(error, log_file.as_deref()),
+    };
     let _ = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title(title)

@@ -815,9 +815,12 @@ impl LightcraftApp {
                 }
                 return;
             }
-            let r = result
-                .map_err(CommandError::from)
-                .and_then(|checked| checked.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from));
+            let finish = |verified: lightcraft_engine::CheckedDngRedo| {
+                // the interaction the call named may have ended while the DNG was read (issue #7634)
+                app.session.check_interaction_param("edit.redo", &params)?;
+                verified.finish(&mut app.session)
+            };
+            let r = result.map_err(CommandError::from).and_then(|checked| checked.and_then(finish).map_err(CommandError::from));
             app.after_command("edit.redo", &params, &r);
             match r {
                 Ok(v) => {
@@ -1564,6 +1567,8 @@ impl LightcraftApp {
     pub fn toast_error_now(&mut self, text: impl Into<String>) {
         let until = self.tick_now() + ERROR_TOAST_SECONDS;
         self.ui.toast = Some((text.into(), until, None));
+        // (one of the same frame ends at the same time)
+        self.ui.toast_over_dialogs = None;
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is

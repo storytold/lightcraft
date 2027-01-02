@@ -523,7 +523,8 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
                     | crate::state::Dialog::TextPrompt { .. }
                     | crate::state::Dialog::PasteSettings { .. }
             )
-            || keeps_photo_server_open(d)))
+            || keeps_photo_server_open(d)
+            || crate::dialogs::shared_label_name(app, d).is_some()))
         || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
         || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, d))
 }
@@ -586,7 +587,7 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         && let Some(folder) = params.get("folder").and_then(Value::as_str)
     {
         // checks every photo's file and walks `folder`: on a worker thread, answered when it is done
-        let started = crate::menus::find_missing_for_control(app, folder.to_string(), req.reply.clone());
+        let started = crate::menus::find_missing_for_control(app, folder.to_string(), params, req.reply.clone());
         ctx.request_repaint();
         return Some(started);
     }
@@ -709,6 +710,7 @@ fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
             // in another library (it closes); a folder made says where
             match (&r, &d) {
                 (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
+                (Err(e), _) if crate::dialogs::shared_label_name(app, &d).is_some() => app.toast_error(ctx, e.clone()),
                 (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
                 (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
                 _ => {}
@@ -886,6 +888,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         return err(e);
                     }
                     u.toast = app.ui.toast.clone();
+                    u.toast_over_dialogs = app.ui.toast_over_dialogs.clone();
                     // a failing save and the toast that tells of it with something else carry on across a ui.set
                     u.unsaved_seen = app.ui.unsaved_seen;
                     u.toast_once_saved = app.ui.toast_once_saved.clone();

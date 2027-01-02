@@ -288,6 +288,7 @@ fn services(
         local_places: None,
         copy_file_paths: Some(Box::new(copy_file_paths)),
         picker: None,
+        pick_refused: None,
         pick_display_profile: None,
         screen_profile: None,
         system_reduce_motion: None,

@@ -95,13 +95,23 @@ always cause (`HARDWARE_SKIPS` in `xtask/src/ci_report.rs`); a run that passed w
 `skipped`, with their count and reasons: tests that skip on the GPU and pass are no GPU coverage. A
 backend run's tests write to a skip log of its own (under `target/ci/runs`, which no other run truncates or
 removes); one that can't be created or read, or is gone after the run, also makes it `skipped`; a skip the tests couldn't write to the
-log is not seen. The `gpu-backends` step itself fails only when a run fails, as skips don't fail other
-steps. This is report schema 2: in schema 1, a hardware `ok` only meant that the tests passed.
+log is not seen. The `gpu-backends` step itself fails only when a run fails; its skips only mark the
+backend `skipped` (unlike `gpu-software`, below). This is report schema 2: in schema 1, a hardware `ok` only meant that the tests passed.
+
+When the probe finds only a software adapter, the `gpu-software` step reruns the workspace build's
+`lightcraft-gpu` test binaries on it with `LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1`: in a full `ci`, on test
+shard 1 (with `--affected`, when `lightcraft-gpu` is affected), and with `--quick` when
+`lightcraft-gpu` changed. It fails when a test fails or records a GPU skip outside
+`SOFTWARE_ADAPTER_SKIPS` and `SOFTWARE_ADAPTER_SKIP_MODULES` (`xtask/src/ci_report.rs`), and its tests
+run with `LIGHTCRAFT_SKIP_LOG_REQUIRED=1`, so a skip that can't be logged fails its test. The report's
+`software` entry has the adapter, the result and the unexpected skips, or why there was nothing to run
+([gpu-pipeline.md](gpu-pipeline.md)).
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-28 | minor | Quality gates: the `gpu-software` step runs `lightcraft-gpu`'s tests on a software adapter when there is no other |
 | 2026-12-26 | minor | Quality gates: a `ci --hardware` run whose tests skipped on the GPU is `skipped`, not `ok` (report schema 2) |
 | 2026-10-26 | minor | Quality gates: `cargo xtask test` runs the tests with `ci`'s caps and slot, and can keep going past a failing binary |
 | 2026-10-23 | minor | Quality gates: one integration-test binary per crate, doctests apart, nextest on request, one WASM check |
