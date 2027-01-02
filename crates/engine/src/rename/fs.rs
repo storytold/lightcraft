@@ -775,6 +775,7 @@ thread_local! {
     pub(crate) static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The folder `p` is in, read for its entries. `None` when the automation roots refuse `p` or the folder can't be read.
 fn read_spelling_dir(p: &Path) -> Option<std::fs::ReadDir> {
     // the folder is read only when the roots allow the file it lists for
     crate::file_access::check_read(p).ok()?;

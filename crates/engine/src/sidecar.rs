@@ -2721,6 +2721,8 @@ impl Session {
         self.write_sidecar_packet(id, preferred, &candidates, None)
     }
 
+    /// The sidecar path photo `id` is written to and the candidate paths an existing packet may be under. The original
+    /// is judged for reading and the chosen path for writing before it is returned.
     fn sidecar_write_paths(&self, id: PhotoId, owners: &StemOwners) -> Result<(PathBuf, Vec<PathBuf>)> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         if p.copy_of.is_some() {
@@ -2748,6 +2750,7 @@ impl Session {
         Ok((preferred, candidates))
     }
 
+    /// Write photo `id`'s sidecar packet to the path chosen among `candidates` (or `preferred`), with `handoff` bytes when given.
     fn write_sidecar_packet(
         &mut self,
         id: PhotoId,
