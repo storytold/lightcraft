@@ -47,7 +47,7 @@ impl Encoding {
 }
 
 /// Below this encoded value the sRGB curve is linear.
-const SRGB_KNEE_ENCODED: f32 = 0.04045;
+pub(crate) const SRGB_KNEE_ENCODED: f32 = 0.04045;
 /// Below this linear value the sRGB curve is linear.
 const SRGB_KNEE_LINEAR: f32 = 0.003_130_8;
 

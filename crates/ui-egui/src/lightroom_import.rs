@@ -509,7 +509,8 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
     }
     let message = result_message(kind, &value);
     let cancelled = value["cancelled"] == true;
-    if matches!(kind, Kind::Import) && (!cancelled || value.get("indexWarning").is_some() || value.get("error").is_some()) {
+    let unmeasured = !not_measured(&value).is_empty();
+    if matches!(kind, Kind::Import) && (!cancelled || unmeasured || value.get("indexWarning").is_some() || value.get("error").is_some()) {
         app.lightroom_results.push(result_dialog(&value, &message, &app.session.catalog));
         show_result(app);
     }
@@ -697,6 +698,12 @@ fn show_result(app: &mut LightcraftApp) {
     }
 }
 
+/// Why each photo the report lists as `notMeasured` has no measurement.
+fn not_measured(value: &Value) -> Vec<String> {
+    let listed = value.get("report").unwrap_or(value)["notMeasured"].as_array();
+    listed.into_iter().flatten().filter_map(|n| n["reason"].as_str()).map(str::to_string).collect()
+}
+
 /// The lasting result window for an inspect or import: counts, failures, missing originals, the
 /// skipped images (one line, in the UI language) and at most eight warnings. Show in Library goes
 /// to the lowest mapped photo that is not in Recently Deleted, where All Photos can show it.
@@ -739,6 +746,8 @@ fn result_dialog(value: &Value, summary: &str, catalog: &lightcraft_catalog::Cat
     }
     // photos that kept their own profile (made for another camera), said as a file import says it
     details.extend(crate::app::kept_own_profile_text(crate::app::kept_own_profile_count(value)));
+    // converted negatives with no measurement, said as a file import says it
+    details.extend(crate::dialogs::import::not_measured_text(&not_measured(value)));
     if let Some(warning) = value.get("indexWarning").and_then(Value::as_str) {
         details.push(warning.to_string());
     }
@@ -1521,6 +1530,16 @@ mod tests {
             panic!("not a catalog import result")
         };
         assert_eq!(details.len(), 1, "no line when none did: {details:?}");
+    }
+
+    #[test]
+    fn scans_that_were_not_measured_are_one_line() {
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        let value = json!({"report": {"photos": 2, "collections": 0, "notMeasured": [{"id": 1, "reason": "too dark"}]}});
+        let crate::state::Dialog::LightroomResult { details, .. } = result_dialog(&value, "done", &Default::default()) else {
+            panic!("not a catalog import result")
+        };
+        assert!(details.iter().any(|d| d.contains("could not be measured") && d.ends_with("too dark")), "{details:?}");
     }
 
     #[test]

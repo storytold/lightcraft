@@ -44,7 +44,8 @@ pub trait Backend {
     }
 }
 
-/// `(completed photos, total photos, next filename)`; false stops before the next photo.
+/// `(completed photos, total photos, next filename)`. `(0, 0, "")` polls for cancellation during Update preflight.
+/// False stops the export.
 pub type ProgressHook = Box<dyn FnMut(usize, usize, &str) -> bool + Send>;
 
 /// Older engines ignore unknown import options, even for moves that remove the originals.

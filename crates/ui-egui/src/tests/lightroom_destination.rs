@@ -656,7 +656,7 @@ fn several_catalogs_chosen_in_the_background_dialog_are_imported_without_asking_
     h.app.services.picker = Some(Box::new(move |_| {
         a.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::channel();
-        let _ = tx.send(answer.clone());
+        let _ = tx.send(Ok(answer.clone()));
         Ok(rx)
     }));
     assert_eq!(h.app.run("file.importLightroom", json!({"into": "open"})).unwrap(), Value::Null, "the dialog is up");

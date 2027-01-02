@@ -51,20 +51,20 @@ fn a_channel_stops_at_zero_without_a_jump() {
 }
 
 /// V54 changes Saturation and nothing else, on a raw and on a JPEG: at 0, and in black & white at any value, a photo renders
-/// as on V48, and one saved on an earlier number keeps its Saturation until it is updated.
+/// as on V53, and one saved on an earlier number keeps its Saturation until it is updated.
 #[test]
 fn v54_changes_only_saturation() {
     let src = scene();
     let img = |s: &DevelopSettings, info: &SourceInfo| render(&src, info, s, &RenderRequest::fit(48, 32)).image.data;
     for info in [raw(), SourceInfo::default()] {
-        assert!(img(&on(Process::V48, 0.0), &info) == img(&on(Process::V54, 0.0), &info));
+        assert!(img(&on(Process::V53, 0.0), &info) == img(&on(Process::V54, 0.0), &info));
         for v in [-60.0, 60.0] {
-            let before = img(&on(Process::V48, v), &info);
+            let before = img(&on(Process::V53, v), &info);
             assert!(before != img(&on(Process::V54, v), &info), "{v}");
-            let saved = DevelopSettings { process: lightcraft_develop::ProcessVersion(53), ..on(Process::V48, v) };
+            let saved = DevelopSettings { process: lightcraft_develop::ProcessVersion(53), ..on(Process::V53, v) };
             assert!(before == img(&saved, &info) && saved.process.is_outdated(), "{v}");
             let bw = |p| DevelopSettings { treatment: Treatment::Bw, ..on(p, v) };
-            assert!(img(&bw(Process::V48), &info) == img(&bw(Process::V54), &info), "{v}");
+            assert!(img(&bw(Process::V53), &info) == img(&bw(Process::V54), &info), "{v}");
         }
     }
 }

@@ -1115,6 +1115,9 @@ fn a_header_button_stays_with_a_folded_header() {
         assert!(h.app.ui.sidebar_section_collapsed(section));
         let (count, plus) = (widget(&h, &format!("sidebarSectionCount:{section}")), widget(&h, button));
         assert!(count.right() <= plus.left(), "{section}: the count {count:?} is left of the button {plus:?}");
+        assert!(plus.left() - count.right() < plus.width() / 2.0, "{section}: the count {count:?} sits next to the button {plus:?}");
+        let hit = h.app.widget_hits.iter().find(|(name, _)| name == button).expect("the header button has a real response").1.interact_rect;
+        assert!(hit.width() >= 24.0 && hit.height() >= 24.0, "{section}: the button remains an accessible target: {hit:?}");
         assert!((count.center().y - plus.center().y).abs() <= 0.5, "{section}: the header's row {count:?} and its button {plus:?} share a line");
     }
     // By Date has no button: its count goes where the others have theirs
@@ -4214,4 +4217,32 @@ fn kde_recovery_hint_fits_the_visible_sidebar() {
         })
         .expect("missing KDE photo shows recovery guidance");
     assert!(text.visual_bounding_rect().right() <= clip.right(), "the full hint fits without scrolling sideways");
+}
+
+/// Settings ▸ Faces ▸ Matching: Ignore a person's odd faces is off until ticked, and the box sets it both ways.
+#[test]
+fn ignoring_a_persons_odd_faces_is_off_until_ticked() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let dir = std::env::temp_dir().join(format!("lc-ui-faces-odd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("settings.json"), br#"{"cpuOnly":true}"#).unwrap();
+    h.app.session.face_models_dir = Some(models);
+    let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "faces"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    h.request("ui.widgets", json!({}), T);
+    h.step();
+    let on = |h: &mut Headless| h.app.session.execute("faces.matching", &json!({})).unwrap()["skipOdd"] == true;
+    assert!(!on(&mut h), "off by default");
+    for want in [true, false] {
+        // the list the tab shows is read again after the change
+        let r = h.request("ui.clickWidget", json!({"id": "check:settings.facesSkipOdd"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        assert_eq!(on(&mut h), want);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

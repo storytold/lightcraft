@@ -16,6 +16,8 @@ pub struct ScanInput {
     cache: HashMap<String, ProbeInfo>,
     /// The folders the scan listed, for the import that follows.
     listed: ListedFolders,
+    /// How the library names sidecars, to find a file's own.
+    naming: crate::sidecar::SidecarNaming,
 }
 
 /// The photo that `p` is a virtual copy of, while the library has it (not in Recently Deleted, nor only browsed in
@@ -81,6 +83,7 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
                 duplicate: (!p.local || p.deleted).then(|| "path".into()),
                 existing: Some(p.id.0),
                 local: p.local && !p.deleted,
+                label: p.label,
                 ..Default::default()
             };
             by_path.insert(PathBuf::from(path), (p.id, c, p.content_hash.clone()));
@@ -159,6 +162,7 @@ impl ScanInput {
             library,
             cache: std::mem::take(&mut s.import_probes),
             listed: ListedFolders::default(),
+            naming: s.xmp.naming,
         };
         (input, paths.to_vec())
     }
@@ -402,7 +406,9 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
         true,
         &|_| false,
     );
+    let (library, naming) = (input.library(), input.naming);
     let mut out = scan_files(input, expansion.files, progress);
+    super::filter::read_marks(&mut out, &library, naming, &progress.cancel);
     out.truncated = expansion.truncated;
     out.unreadable = expansion.unreadable;
     out.inaccessible = expansion.inaccessible;
@@ -449,11 +455,14 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         todo.push(file.clone());
     }
     progress.total.store(todo.len(), Relaxed);
-    // probes from a preceding `scan` are reused when the file is unchanged (same size); a file that
-    // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
+    // probes from a preceding `scan` are reused when the file is unchanged (same size and date, locked as it was: its
+    // embedded label can change without its size, and a file whose date isn't known, or lies before 1970, is read
+    // again); a file that can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
     // disk; what is not reached counts as not probed, like the files after it)
     let cached = reusable_probes(&todo, &mut input.cache, &progress.cancel, |seen, info| match seen {
-        Seen::At { len, .. } => len == info.file_size,
+        Seen::At { len, locked, modified, .. } => {
+            len == info.file_size && locked == info.locked && modified.is_some() && modified == info.file_modified_stamp
+        }
         Seen::Gone => true,
         Seen::Unchecked => false,
     });
@@ -558,6 +567,8 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                     // still the browsed record's file, as for one that is as browsed: Copy and Move leave it out, and the
                     // first twin of its own stands in for it there
                     c.local = true;
+                    // (the import keeps the record's label)
+                    c.label = input.library.photo(*id).and_then(|p| p.label);
                     if c.duplicate.is_none() {
                         c.existing = Some(id.0);
                         if let Some(h) = &info.content_hash {

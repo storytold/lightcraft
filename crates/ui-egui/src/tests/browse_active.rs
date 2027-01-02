@@ -76,9 +76,9 @@ fn browsing_a_local_folder_makes_its_first_photo_active() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(windows)]
 #[test]
 fn local_delete_leaves_the_photo_in_place_when_trash_is_unavailable() {
+    crate::panels::trash_files::NO_TRASH.set(true);
     // its file, that is: with no Trash to move it to, the photo goes to Recently Deleted
     let mut h = demo();
     let dir = folder("local-trash-unavailable", 1);

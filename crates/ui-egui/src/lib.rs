@@ -39,6 +39,9 @@ mod focus_scan;
 mod frame_rate;
 mod fuji_recipe;
 pub mod headless;
+// The web host's fonts, also compiled natively so that they have tests.
+#[cfg(any(test, target_arch = "wasm32"))]
+mod host_fonts;
 pub mod i18n;
 pub mod icons;
 #[cfg(not(target_arch = "wasm32"))]
@@ -229,8 +232,20 @@ pub struct LightcraftApp {
     pub quit_tasks_confirmed: bool,
     /// When a quit request started waiting for the cancelled Trash run.
     pub(crate) quit_waiting_for_trash: Option<f64>,
+    /// The window was told to close for a quit, and the close was not refused (or not answered
+    /// yet): [`Self::quitting`]. [`panels::notices::may_close`] sets it to its answer.
+    pub(crate) quit_closing: bool,
     /// Force Quit was chosen: the host may use its bounded Trash settlement at exit.
     pub(crate) quit_force_trash: bool,
+    /// How long an exit that nobody can see (frames have stopped: the window's GPU device was
+    /// lost) waits for Trash file work before it closes the library anyway and says so
+    /// ([`Self::finish_background_file_work_at_exit`]). Long enough for a large batch or a Trash on
+    /// another disk, but not for ever on a share that stopped answering.
+    pub exit_file_work_wait: std::time::Duration,
+    /// Once an exit starts settling file work, it owns the wait budget.
+    exit_file_work_started: bool,
+    /// Keep the timeout warning for a repeated exit call.
+    exit_file_work_unfinished: Option<String>,
     /// The host held opens when [`Self::quit_prompt`] was raised, so the prompt covers them.
     pub(crate) quit_warned_of_opens: bool,
     /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
@@ -253,7 +268,7 @@ pub struct LightcraftApp {
     /// leaving (close, Quit, another library): the same text offered again is given up.
     /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
     /// again only in the next one.
-    edit_saves_refused: (u64, Vec<crate::text_field::Save>),
+    edit_saves_refused: Option<app::RefusedTextSaves>,
     /// Escape received before the framework routes it away from egui's input.
     text_save_escape: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -365,6 +380,8 @@ pub struct LightcraftApp {
     pub copied: Option<String>,
     /// Status of the last image sent to the host clipboard, without holding the pixels.
     pub(crate) clipboard_photo: Option<Value>,
+    /// The Export dialog's file size, worked out in the background.
+    pub(crate) export_size: dialogs::export::size_estimate::Sizing,
     /// Native file dialogs up for commands (`pick`): each command runs again when its closes.
     pub(crate) pending_picks: Vec<pick::Pending>,
     /// A library opened from a menu or the Open Library dialog, waiting for its message to show (#2718).
@@ -391,9 +408,9 @@ pub struct LightcraftApp {
     /// installed system fonts, or a fixed list in tests so they never depend on the machine.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) os_font_candidates: std::sync::Arc<dyn craft::ui::fonts::FontCandidates>,
-    /// Browser fetcher for served craft-fonts faces (`fonts/ui/`) on WASM.
+    /// Browser fetcher for served craft-fonts faces (`fonts/ui/`) and the fonts the host lists, on WASM.
     #[cfg(target_arch = "wasm32")]
-    font_fetcher: Option<std::sync::Arc<dyn craft::ui::fonts::FontFetcher>>,
+    font_fetcher: Option<std::sync::Arc<host_fonts::HostFonts>>,
     fonts_ready: bool,
     last_time: f64,
     /// Rect of the photo canvas and the displayed image (screen points) from the last frame.
@@ -826,8 +843,8 @@ pub struct Caches {
     /// The Keyword List's rows, by its keywords in order, the filter and the open levels.
     keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
     folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
-    /// The People view's cards and dependencies, by catalog revision and what the view shows ([`Caches::people_scope`]).
-    people: Option<(u64, String, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
+    /// The People view's cards and dependencies, by catalog revision, what the view shows and the sort ([`Caches::people_scope`]).
+    people: Option<(u64, String, state::PeopleSort, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
     people_scope_reads: Option<(u64, String, bool, lightcraft_catalog::Aspects)>,
     /// (catalog revision, what was asked, the suggestions).
     suggestions: Option<(u64, u64, std::sync::Arc<Vec<String>>)>,
@@ -881,8 +898,10 @@ pub struct Caches {
     pub denoise: panels::denoise::Ui,
     /// AI Defringe: what the pump last saw and a model file waiting to be accepted.
     pub aidefringe: panels::aidefringe::Ui,
-    /// Bumped when a face model is installed, removed or chosen, so Settings re-reads the list at once.
+    /// Bumped when a face model or matching setting changes, so Settings re-reads the list at once.
     pub faces_epoch: u64,
+    /// The time and matching settings last checked for the cached face views.
+    face_matching_seen: Option<(f64, (usize, bool))>,
     /// Face model downloads the user started, followed until installed (see `panels::faces::pump`).
     pub faces_dl_watch: Vec<String>,
     /// Whether the background face indexer is running, how many faces it has embedded, how many photos are left, and

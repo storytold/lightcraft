@@ -89,9 +89,35 @@ pub fn can_pick_profiles(app: &LightcraftApp) -> bool {
 /// What Import Point Curve Presets… opens.
 pub const CURVE_PRESET_EXTENSIONS: &[&str] = &["lccurve", "json"];
 
+/// What a dialog came to: the chosen paths (none = cancelled), or why what was chosen can't be used.
+pub type Answer = Result<Vec<String>, Unusable>;
+
+/// Why what was chosen in a dialog can't be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unusable {
+    /// It has no path: files on a camera or phone that Windows lists without a drive letter (issue #4155).
+    NoPath,
+    /// The system couldn't say what it is: its message.
+    Failed(String),
+}
+
+impl Unusable {
+    /// What the user of `command` is told.
+    fn message(&self, command: &str) -> String {
+        match self {
+            Self::NoPath if matches!(command, "file.addPhotos" | "file.addFolder") => {
+                crate::i18n::tr("What you chose has no path on this computer. To import from a camera or phone, use File → Import from Device.")
+                    .to_string()
+            }
+            Self::NoPath => crate::i18n::tr("What you chose has no path on this computer. Choose something on one of its drives.").to_string(),
+            Self::Failed(e) => crate::i18n::tr_format!("What you chose couldn't be read: {e}", e = e),
+        }
+    }
+}
+
 /// The host's dialog starter: shows the request without blocking and answers through the
-/// channel with the chosen paths (none = cancelled). `Err` when no dialog could be started.
-pub type Picker = Box<dyn FnMut(PickRequest) -> Result<Receiver<Vec<String>>, String>>;
+/// channel. `Err` when no dialog could be started.
+pub type Picker = Box<dyn FnMut(PickRequest) -> Result<Receiver<Answer>, String>>;
 
 /// A dialog that is up for a command. When it closes, the command runs again with the answer
 /// under `key`.
@@ -100,7 +126,7 @@ pub struct Pending {
     params: Value,
     key: &'static str,
     kind: PickKind,
-    rx: Receiver<Vec<String>>,
+    rx: Receiver<Answer>,
     /// The library open when the dialog was asked for ([`lightcraft_engine::Session::library_generation`]): photo
     /// ids in `params` are numbered per library, so in another one they name other photos.
     library: u64,
@@ -185,8 +211,9 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut waiting = Vec::new();
     for p in std::mem::take(&mut app.pending_picks) {
         match p.rx.try_recv() {
-            Ok(paths) if paths.is_empty() => {}
-            Ok(paths) => answered.push((p, paths)),
+            Ok(Ok(paths)) if paths.is_empty() => {}
+            Ok(Ok(paths)) => answered.push((p, paths)),
+            Ok(Err(why)) => app.toast_error(ctx, why.message(&p.command)),
             Err(TryRecvError::Empty) => waiting.push(p),
             Err(TryRecvError::Disconnected) => log::warn!("{}: the file dialog ended without an answer", p.command),
         }
@@ -251,7 +278,7 @@ mod tests {
 
     const SETTLE: Duration = Duration::from_secs(20);
 
-    type Asked = Arc<Mutex<Vec<(PickRequest, Sender<Vec<String>>)>>>;
+    type Asked = Arc<Mutex<Vec<(PickRequest, Sender<Answer>)>>>;
 
     /// A windowless app whose host shows dialogs "elsewhere": each request is recorded with the
     /// sender that answers it. Frames run through the headless harness, so [`poll`] and the import
@@ -315,7 +342,7 @@ mod tests {
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert_eq!(h.app.pending_picks.len(), 1, "still waiting");
         // the user chooses a photo: the command runs again with it and opens the import review
-        asked.lock().unwrap()[0].1.send(vec![photo.clone()]).unwrap();
+        asked.lock().unwrap()[0].1.send(Ok(vec![photo.clone()])).unwrap();
         assert_eq!(import_sources(&mut h), Some(vec![photo]));
         assert!(h.app.pending_picks.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -325,9 +352,23 @@ mod tests {
     fn a_cancelled_or_vanished_dialog_runs_nothing() {
         let (mut h, asked) = app_with_picker();
         h.app.run("file.addPhotos", json!({})).unwrap();
-        asked.lock().unwrap()[0].1.send(vec![]).unwrap();
+        asked.lock().unwrap()[0].1.send(Ok(vec![])).unwrap();
         assert!(import_sources(&mut h).is_none(), "cancelled: no import review");
         assert!(h.app.pending_picks.is_empty());
+        // what was chosen can't be used: the user is told why, and sent to Import from Device only where that helps
+        let unusable = [
+            ("file.addPhotos", Unusable::NoPath, "no path", true),
+            ("app.openLibrary", Unusable::NoPath, "no path", false),
+            ("file.addPhotos", Unusable::Failed("gone".into()), "gone", false),
+        ];
+        for (command, why, said, device) in unusable {
+            h.app.run(command, json!({})).unwrap();
+            asked.lock().unwrap().last().unwrap().1.send(Err(why)).unwrap();
+            assert!(import_sources(&mut h).is_none() && h.app.pending_picks.is_empty(), "{command}");
+            let text = h.painted_text().into_iter().rfind(|t| t.starts_with("What you chose")).unwrap_or_else(|| panic!("{command} says why"));
+            assert!(text.contains(said) && text.contains("Import from Device") == device, "{command}: {text}");
+            h.app.ui.toast = None;
+        }
         // the dialog thread ends without answering (the host dropped the sender)
         h.app.run("file.addFolder", json!({})).unwrap();
         assert_eq!(h.app.pending_picks.len(), 1);
@@ -343,7 +384,7 @@ mod tests {
         let (mut h, asked) = app_with_picker();
         h.app.run("file.addFolder", json!({})).unwrap();
         assert_eq!(asked.lock().unwrap()[0].0.kind, PickKind::Folder);
-        asked.lock().unwrap()[0].1.send(vec![dir.to_string_lossy().to_string()]).unwrap();
+        asked.lock().unwrap()[0].1.send(Ok(vec![dir.to_string_lossy().to_string()])).unwrap();
         assert_eq!(import_sources(&mut h), Some(vec![dir.to_string_lossy().to_string()]));
         // a save dialog carries the suggested name; the command's other parameters survive
         h.app.run("file.exportPresets", json!({"group": "Mine"})).unwrap();
@@ -405,7 +446,7 @@ mod tests {
         let second = photo_in(&dir.join("b"));
         h.app.session.execute("library.import", &json!({"paths": [second]})).unwrap();
         assert_eq!(h.app.session.active().map(|p| p.0), Some(id), "the same number names another photo now");
-        asked.lock().unwrap()[0].1.send(vec![into.to_string_lossy().to_string()]).unwrap();
+        asked.lock().unwrap()[0].1.send(Ok(vec![into.to_string_lossy().to_string()])).unwrap();
         h.settle(SETTLE);
         assert!(h.app.pending_picks.is_empty());
         assert!(std::path::Path::new(&first).is_file() && std::path::Path::new(&second).is_file(), "nothing moved");
@@ -457,7 +498,7 @@ mod tests {
         assert!(h.app.run("photo.locate", json!({"id": a})).is_err(), "A is refused while B's dialog is open");
         assert!(h.app.run("photo.locate", json!({})).is_err(), "so is the active photo, A by now");
         assert_eq!(asked.lock().unwrap().len(), 1, "no second dialog");
-        asked.lock().unwrap()[0].1.send(vec![picture_in(&dir.join("d"), 40)]).unwrap();
+        asked.lock().unwrap()[0].1.send(Ok(vec![picture_in(&dir.join("d"), 40)])).unwrap();
         h.settle(SETTLE);
         assert!(h.app.pending_picks.is_empty());
         assert_ne!(source(&h.app, b), moved_b, "the photo the dialog was opened for is relinked");
@@ -497,7 +538,7 @@ mod tests {
         let was = source(&h.app, id);
         assert!(h.app.run("photo.locate", json!({})).is_err(), "a Locate in the new library is refused while the old one's dialog is up");
         assert_eq!(asked.lock().unwrap().len(), 1, "no second dialog");
-        asked.lock().unwrap()[0].1.send(vec![picture_in(&dir.join("c"), 30)]).unwrap();
+        asked.lock().unwrap()[0].1.send(Ok(vec![picture_in(&dir.join("c"), 30)])).unwrap();
         h.settle(SETTLE);
         assert!(h.app.pending_picks.is_empty());
         assert_eq!(source(&h.app, id), was, "the other library's photo keeps its file");

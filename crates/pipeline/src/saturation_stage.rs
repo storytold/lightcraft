@@ -1,7 +1,7 @@
 //! Process V54's Saturation: every colour moves away from its own grey, or towards it, by the slider's percentage in
 //! linear light. `docs/saturation-stage.md` has the rule and where it comes from.
 //!
-//! Up to V48, and in black & white (where Saturation only weighs the B&W Mix), Saturation scales OkLCh chroma instead
+//! Up to V53, and in black & white (where Saturation only weighs the B&W Mix), Saturation scales OkLCh chroma instead
 //! (`ColorOps::saturation`).
 
 use lightcraft_develop::{DevelopSettings, Process};

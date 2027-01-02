@@ -59,6 +59,9 @@ The CLI signs in with a challenge handshake: the app first proves it holds the t
 never crosses the wire, so a program that took the port of an app that quit learns nothing. The window's
 requests run through the same control methods as `--control` ([control-protocol.md](control-protocol.md));
 replies are capped at 8 MiB on this channel, so ask for screenshots and renders with a `path` or a `maxSize`.
+For Named People, call `faces.people` through `command_run` or `cmd_faces_people`. Pass each returned `nextCursor`
+as `cursor` with the same `sort` until `nextCursor` is `null`. A card with `name: null` has a separate `nameCursor`
+for reading its [full name in chunks](faces.md#the-people-view).
 
 While agents may use LightCraft but it is closed, Settings › AI Agents › *When LightCraft is closed* decides
 (`--when-closed` overrides it for one session): open LightCraft and wait for it, work without a window, or an
@@ -226,7 +229,7 @@ The older `list_commands` and `run_command` names remain callable but are not ad
 |---|---|---|
 | `command_list` | `filter?`, `enabled_only?` | Command catalog |
 | `command_run` | `id`, `params?` | Command result; one with `notSaved` beside what the command did (see below) has `isError: true` |
-| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In, export (photo files or a contact sheet), erased-files, preset import or mask effect import result with `notSaved`, an export that lists a photo with an `error` in `files`, and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade`, keep `ok: true` and their contents, and count as failed (a headless export is always synchronous, `background: true` or not, so it lists them; the desktop app's reply to `background: true` has no `files`, so it is not counted). Set `stop_on_error: false` to go on after one |
+| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In, export (photo files or a contact sheet), Trash report, preset import or mask effect import result with `notSaved`, an export that lists a photo with an `error` in `files`, and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade`, keep `ok: true` and their contents, and count as failed (a headless export is always synchronous, `background: true` or not, so it lists them; the desktop app's reply to `background: true` has no `files`, so it is not counted). Set `stop_on_error: false` to go on after one |
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 
@@ -324,7 +327,34 @@ replacement now need `"conflict": "overwrite"`. By default, `unique` keeps the e
 tries `name-2.ext`, `name-3.ext` and so on. Read `files[].path` for the actual destination.
 With `skip`, a collision returns a `{"skipped": path}` entry.
 
-An Original export keeps the image and XMP sidecar together. A collision on either name,
+`update` exports a set again without touching what needn't be. The library keeps a record of the files its exports wrote
+(`exports.jsonl`: the path, a hash of the content, and a hash of what it was made from: the edit, options, metadata,
+original file, watermark graphic and LightCraft version). Its first line, `{"lightcraftExports":1,"id":…}`, marks it as
+LightCraft's, and `exports-id.json` beside it holds the `id` of this library's own record: back both up together. Another program's file of
+that name, another library's record or one without its `exports-id.json` is never used or changed, and the library's
+exports are then remembered only while it is open: move that file away to have the record kept. An existing file is
+
+- replaced when an export of this library wrote it for the same photo, it still has that content, and the photo would
+  now come out differently;
+- left alone when it is up to date, without rendering the photo: `{"skipped": path, "reason": "upToDate"}`;
+- kept when it differs from the export or its content or identity can't be verified (`"reason": "changed"`), or no
+  export of this library is known to have written it (`"unknown"`). This includes exports from before the record
+  existed, exports from another library and every file when the record can't be read or verified as this library's.
+  A session without a library on disk remembers its exports only until it ends.
+
+Update also checks the image's recorded XMP sidecar when the new format writes only the image and the sidecar still
+belongs to that photo, including when recreating a missing image. If the image is missing, Update can find its record
+through the surviving XMP under an alternate spelling that the filesystem identifies as the same sidecar. It checks
+that XMP before writing the image. Every conflict policy carries forward a verified sidecar from the same photo when
+recreating its image. An image-only overwrite leaves ownership of the XMP with the
+photo whose export last wrote it. A file this library exported from another photo counts as taken, so
+the name gets a number as with `unique` when the new export would write that file. Alternate spellings refer to the
+same export when the filesystem identifies them as the same file.
+The result of every export has `counts: {written, upToDate, skipped, failed}`; `skipped` doesn't include the files
+that are up to date.
+
+An Original export keeps the image and XMP sidecar together. If Update skips an identical output and finds it
+missing at publication, the export is incomplete. A collision on either name,
 including a dangling symlink, applies to both. With an explicit `path`, an absent sidecar reserved
 for a catalogued original also counts as a collision. Folder exports refuse to create that sidecar.
 Overwrite cannot write a protected file. Every policy rejects an explicit `path` naming a folder,
@@ -464,9 +494,10 @@ With `--library`, a command whose change can't be written to disk (disk full, �
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
 The exceptions are Edit In (`photo.editExternal`), which returns the copies it made with that error as `notSaved` in
 the result, `app.export`, the `export` tool and `export.contactSheet`, which return the files they wrote the same way
-(see [Export progress and cancellation](#export-progress-and-cancellation)), `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good, which return the
-report of them the same way, and `mask.importEffects` and `preset.import`, which return the rows of the mask effects
-they added. The tool that ran such a command has `isError: true` with that result as its content. `command_batch` counts
+(see [Export progress and cancellation](#export-progress-and-cancellation)), and `photo.trashFiles` and
+`library.emptyRecentlyDeleted`, which return their reports of erased or lost files. Undo and Redo keep their warnings
+about lost Trash files alongside `notSaved`. `mask.importEffects` and
+`preset.import` return the rows of the mask effects they added. The tool that ran such a command has `isError: true` with that result as its content. `command_batch` counts
 such a step as failed (so it stops there by default), as does `lightcraft-cli run`.
 
 Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
@@ -482,7 +513,7 @@ Subtract 128 from an a* or b* index for its signed value.
 ## One-shot commands: `lightcraft-cli run`
 
 For agents that prefer a shell over an MCP session: run any chain of commands in one process and read one JSON
-line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In, export, erased-files,
+line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In, export, Trash report,
 preset import or mask effect import result with `notSaved`, an export that lists a photo with an `error` in `files` (a headless export is always synchronous, `background: true` or not; with `--connect`, the desktop app's reply to `background: true` has no `files`, so it is not counted), and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade`, print as `ok: true`, with their
 contents, and count as a failure: the run stops there unless `--keep-going`, and exits non-zero. A word without
 `=` starts the next command; `key=value` values are JSON when they parse, else strings; a `'{…}'` argument merges a
@@ -562,14 +593,17 @@ A successful SDR export to PNG, TIFF or WebP from a Smart Preview reports `trans
 `files` when the original format can carry transparency. Reconnect the original and export again to retain
 its transparency.
 
+A DNG export reports `exposureWarning` on its entry in `files` when the photo's settings give the camera's own raw an
+exposure offset that a DNG doesn't get (see [the default base curve](default-tone.md#limits)).
+
 Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
 (listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.
-Notifications are strictly increasing, at most ten per second plus the final total. No token
-means no notifications. `ping` is answered at photo boundaries; other requests wait in order
-until the export ends. EOF lets a pending export finish and preserves queued requests.
+Notifications are strictly increasing, at most ten per second plus the final total. The final message counts photos
+processed, including photos skipped by Update. No token means no notifications. `ping` is answered during Update’s destination preflight and at photo boundaries. Other
+requests wait in order until the export ends. EOF lets a pending export finish and preserves queued requests.
 
-`notifications/cancelled` with `params.requestId` stops the matching export before its next
-photo, suppressing its response. Unknown/completed request ids are ignored. A photo already
+`notifications/cancelled` with `params.requestId` stops the matching export during Update’s destination preflight or
+before its next photo, suppressing its response. Unknown/completed request ids are ignored. A photo already
 being processed finishes first: completed photos remain, each written with the existing atomic
 file writer, and there are no partial files to delete. Unrelated outputs and earlier exports
 are untouched. In a headless batch export, a photo that fails while it is exported (a missing
@@ -582,8 +616,8 @@ tool result. Transport mutexes recover poisoning.
 
 If a protocol write or flush fails, the CLI reports the output error and shuts down without
 waiting for stdin to close. Output failures are observable only when writing. An active direct
-headless export stops at the next photo boundary; a synchronous command and normal backend
-cleanup must finish first. Completed exports and library cleanup retain their usual guarantees.
+headless export stops during Update’s destination preflight or at the next photo boundary. A synchronous command and
+normal backend cleanup must finish first. Completed exports and library cleanup retain their usual guarantees.
 
 Library callers serving process stdin use `Server::serve_stdio(stdout())` once per process and
 exit after it returns. Its single stdin worker may remain blocked until process exit. The generic

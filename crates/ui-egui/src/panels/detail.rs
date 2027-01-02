@@ -92,8 +92,12 @@ pub enum Gesture {
         /// how many points it had then; `None` until it first does (its undo step is open meanwhile).
         live: Option<(f64, usize)>,
     },
+    /// A primary press with a Remove brush, with its library, photo and brush mode.
     Spot {
+        /// Empty when the press hit an existing spot, so a drag can move that spot.
         points: Vec<Point>,
+        press: Pos2,
+        owner: (u64, PhotoId, &'static str),
     },
     /// Remove tool: dragging spot `spot`'s target (or its source), from normalized pointer position `last`.
     SpotMove {
@@ -460,8 +464,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let busy = navigating || selecting_area || !app.ui.tool.is_empty() || app.space_hand.is_some();
     pins::show(app, ui, id, img_rect, busy);
     if !navigating && !selecting_area {
-        let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect };
+        let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect, painted_at: &painted_at };
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
+    } else {
+        app.cancel_spot_stroke();
     }
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
     crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)));
@@ -867,9 +873,12 @@ fn prefetch_neighbours(app: &mut LightcraftApp, main_area: Rect, ppp: f32, textu
         if app.renderer.prefetch_asked(slot, job.key) {
             continue;
         }
-        room -= 1;
         app.renderer.prefetch(slot, job, PREFETCH_PRIORITY);
-        app.renderer.note_ahead_cost(slot, cost);
+        // (nothing runs for one whose view is kept already)
+        if app.renderer.is_pending(slot) {
+            room -= 1;
+            app.renderer.note_ahead_cost(slot, cost);
+        }
     }
 }
 
@@ -1287,6 +1296,8 @@ struct ToolView<'a> {
     split: bool,
     native: [usize; 2],
     aspect: f32,
+    /// where the photo is seen
+    painted_at: &'a [Outline],
 }
 
 /// Whether `tool_interaction` hands the photo to `general_interaction` (and so to the point pickers)
@@ -1303,6 +1314,13 @@ fn general_route(right: RightPanel, tool: &str) -> bool {
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
+    // An undo or a script may have ended a drag's undo step: then the drag is over, though the button is still down
+    // (issue #7153).
+    if matches!(app.gesture, Some(Gesture::MaskHandle { .. } | Gesture::LensBlurArea { .. } | Gesture::Targeted { .. }))
+        && app.session.interaction_serial().is_none()
+    {
+        app.gesture = None;
+    }
     if app.ui.cancel_stale_grading_pick(&app.session) {
         point_pick::forget_focus(ui);
         return;
@@ -1316,6 +1334,7 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
         }
     }
     if brush_drag(app, ui, resp, tv.right, map) {
+        app.cancel_spot_stroke();
         return;
     }
     match tv.right {
@@ -1332,13 +1351,22 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
             // balance, colour samples, targeted adjustment) means the same point of the photo.
             // Zoomed in, a view's image reaches past its pane: what counts is the pane clicked.
             // A click-zoom there centres both views on the point clicked (#1742).
-            let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+            // A targeted drag stays with the view it was pressed in.
+            let pressed = if app.ui.tool.starts_with("tat:") { ui.input(|i| i.pointer.press_origin()) } else { None };
+            let pointer = pressed.or(resp.interact_pointer_pos()).or(resp.hover_pos());
             let (map, img, pane) = match (tv.split, v.areas.first(), pointer) {
                 (true, Some(before), Some(q)) if before.contains(q) => (CanvasMap::new(tv.frame, v.before_img), v.before_img, *before),
                 _ => (CanvasMap::new(tv.frame, v.img_rect), v.img_rect, v.main_area),
             };
             let keys_view = (CanvasMap::new(tv.frame, v.img_rect), v.img_rect.intersect(v.main_area), v.main_area);
-            general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect }, &keys_view)
+            general_interaction(
+                app,
+                ui,
+                resp,
+                &map,
+                &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect, painted_at: tv.painted_at },
+                &keys_view,
+            )
         }
     }
 }
@@ -1951,9 +1979,17 @@ pub fn prep_mode(app: &LightcraftApp) -> lightcraft_engine::prep::Mode {
 /// Targeted adjustment tool: dragging up/down on the photo raises/lowers the tone-curve region or
 /// the colour-mixer bands under the press point (`develop.targeted`, one call per whole step, all
 /// in one interaction = one undo step).
-fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, target: &str) {
+fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, placement: &PhotoPlacement, target: &str) {
+    // A drag whose tool was put away under it (Back, Esc) never saw its release: it is finished before another begins,
+    // so a press beside the photo doesn't go on with it.
+    if resp.drag_started() && matches!(app.gesture, Some(Gesture::Targeted { .. })) {
+        app.gesture = None;
+        app.end_drag();
+    }
+    // (where the button went down: the pointer can have crossed the photo's edge by the time a drag is recognized)
     if resp.drag_started()
-        && let Some(q) = resp.interact_pointer_pos()
+        && let Some(q) = resp.ctx.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
+        && placement.holds(q)
     {
         let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
         app.gesture = Some(Gesture::Targeted { at: map.norm(q), acc: 0.0 });
@@ -2027,13 +2063,18 @@ pub(crate) fn overlay_shown(app: &LightcraftApp, m: &lightcraft_develop::Mask) -
     if app.session.active().is_some_and(|photo| app.ui.mask_overlay_hidden.contains(&(photo, m.id))) {
         return false;
     }
-    app.ui.mask_overlay || !mask_has_settings(m)
+    let bw = app.session.active().and_then(|photo| app.session.develop_of(photo)).is_some_and(|d| crate::is_bw(&d));
+    app.ui.mask_overlay || !mask_has_settings(m, bw)
 }
 
-/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, or a
-/// Point Color sample of its own. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
-pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
-    m.adjust != lightcraft_develop::LocalAdjustments::default() || !m.curve.is_identity() || !m.point_colors.is_empty()
+/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, a Color Mixer edit, a
+/// Point Color sample, or a color grade of its own. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
+fn mask_has_settings(m: &lightcraft_develop::Mask, bw: bool) -> bool {
+    m.adjust != lightcraft_develop::LocalAdjustments::default()
+        || !m.curve.is_identity()
+        || (!bw && !m.mixer.is_neutral())
+        || !m.point_colors.is_empty()
+        || !m.grading.is_default()
 }
 
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush
@@ -2154,7 +2195,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
 }
 
 /// Where the photo is on the canvas.
-struct PhotoPlacement {
+struct PhotoPlacement<'a> {
     /// the photo's rectangle
     img: Rect,
     /// the canvas it is shown on
@@ -2162,6 +2203,15 @@ struct PhotoPlacement {
     /// the photo's size in pixels
     native: [usize; 2],
     aspect: f32,
+    /// where it is seen: what is drawn can be a little off `img`, or an earlier render of another shape inside it
+    painted_at: &'a [Outline],
+}
+
+impl PhotoPlacement<'_> {
+    /// Whether `p` is on the photo as it is drawn, or where it will be while nothing of it is drawn yet.
+    fn holds(&self, p: Pos2) -> bool {
+        if self.painted_at.is_empty() { self.img.contains(p) && self.canvas.contains(p) } else { on_photo(self.painted_at, p) }
+    }
 }
 
 fn general_interaction(
@@ -2172,7 +2222,7 @@ fn general_interaction(
     placement: &PhotoPlacement,
     keys_view: &(CanvasMap, Rect, Rect),
 ) {
-    let PhotoPlacement { img, canvas, native, aspect } = *placement;
+    let PhotoPlacement { img, canvas, native, aspect, .. } = *placement;
     if app.ui.tool != "wbPicker" {
         app.wb_loupe = Default::default();
     }
@@ -2196,8 +2246,9 @@ fn general_interaction(
         // in the view clicked
         let (keys_map, keys_visible, _) = keys_view;
         point_pick::cursor(app, ui, keys_map, *keys_visible);
+        // (on the photo only: the pixel read for a point beside it would be one at the edge)
         if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
+            && let Some(q) = resp.interact_pointer_pos().filter(|q| placement.holds(*q))
         {
             point_pick::pick_at(app, ui, map, q);
         }
@@ -2207,7 +2258,7 @@ fn general_interaction(
         return;
     }
     if let Some(target) = app.ui.tool.strip_prefix("tat:").map(str::to_string) {
-        targeted_drag(app, resp, map, &target);
+        targeted_drag(app, resp, map, placement, &target);
         return;
     }
     if app.ui.tool == "colorRange" {

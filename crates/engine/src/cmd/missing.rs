@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lightcraft_catalog::safe_file::{same_file, same_file_identity};
 use lightcraft_catalog::{Aspects, Catalog, Meta, Op, Photo, PhotoId, Source};
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, convert, str_param};
 use crate::media::ProbeInfo;
+use crate::sidecar::FoundSidecar;
 use crate::{Result, Session};
 
 /// Every in-scope photo's file ([`Photo::library_file`]: the rule the sidebar count, the Missing
@@ -333,9 +335,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut confirmed = false;
     let mut never_read = false;
+    let mut panorama = None;
     if let Some(info) = probed {
         let photo_held = held.contains_key(&id);
         let info = facts_for(info, ph, photo_held);
+        panorama = info.panorama;
         confirmed = info.content_hash.is_some() && !convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
         if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {
@@ -406,12 +410,25 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
         ops.extend(convert::forget_fuji_recipe_op(ph));
     }
-    // Only a verified match keeps the remembered lens miss for the original and its copies.
-    // Pending database replacements still need a read at the new path.
+    // The photo moved; its old file family did not. Only it can take
+    // the new probe's merge flag. Keep pending replacements on both sides.
     if !confirmed {
-        stale_misses.extend(convert::file_family(&s.catalog, id));
+        let moved = !matches!(&ph.source, Source::File { path } if *path == abs);
+        for member in convert::file_family(&s.catalog, id).into_iter().filter(|&member| member != id) {
+            if !stale_misses.contains(&member)
+                && let Some(sibling) = s.catalog.photo(member)
+                && let Some(checked) = super::lens_refresh::without_lens_miss(&sibling.lens_checked, moved)
+            {
+                ops.push(Op::SetLensChecked { id: member, checked });
+            }
+        }
     }
     ops.extend(convert::clear_lens_misses(&s.catalog, stale_misses));
+    let checked = super::lens_refresh::reloaded_check(&ph.lens_checked, panorama, !confirmed);
+    if checked != ph.lens_checked {
+        ops.push(Op::SetLensChecked { id, checked });
+    }
+    ops.extend(s.sidecar_unread_at(ph, &abs, &mut Default::default()));
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
@@ -431,6 +448,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     s.media.forget(id);
     let mut result = json!({"id": id.0, "path": abs});
     if !held.is_empty() {
+        // which photos stay preview-only, and why: the relinked one first, then its copies
+        let mut kept: Vec<_> = held.iter().collect();
+        kept.sort_by_key(|(photo, _)| (**photo != id, photo.0));
+        result["heldBack"] = kept.into_iter().map(|(photo, reason)| json!({"id": photo.0, "reason": reason})).collect();
         let mut warnings: Vec<_> = held.into_values().collect();
         warnings.sort();
         warnings.dedup();
@@ -542,8 +563,11 @@ mod tests {
             hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
             captured: None,
         };
-        let plan =
-            plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![old, new] }, dir.0.join("moved").to_str().unwrap()).unwrap();
+        let plan = plan_find_missing(
+            &FindSnapshot { library: 0, revision: 0, photos: vec![old, new], records: HashMap::new(), compared: Arc::default() },
+            dir.0.join("moved").to_str().unwrap(),
+        )
+        .unwrap();
         let found: Vec<(PhotoId, bool)> = plan.found.iter().map(|f| (f.id, f.verified)).collect();
         assert_eq!(found, vec![(PhotoId(2), true)], "{plan:?}");
         assert_eq!(plan.missing, 1, "the old photo stays missing: {plan:?}");
@@ -568,6 +592,46 @@ pub struct FindSnapshot {
     library: u64,
     revision: u64,
     photos: Vec<FindCandidate>,
+    /// Which of their sidecars the photos had read or saved ([`Photo::sidecar_read_profile`]), for those that have a record.
+    records: HashMap<PhotoId, String>,
+    /// Where the search leaves what it compared, for [`commit_find`].
+    compared: Arc<Mutex<ComparedSidecars>>,
+}
+
+/// The files that the session's last search found beside a sidecar their photo had read or saved (one folder under two
+/// paths, or the file under another extension).
+/// Kept in the session and not in the plan, which comes back through a public command: one made by hand, or long ago,
+/// could say so of a sidecar that was never read, and the next save would remove what that one holds.
+#[derive(Default)]
+pub(crate) struct ComparedSidecars {
+    library: u64,
+    revision: u64,
+    same: HashMap<PhotoId, SameSidecars>,
+}
+
+struct SameSidecars {
+    from: String,
+    to: String,
+    /// As the search saw them.
+    sidecars: Vec<FoundSidecar>,
+}
+
+impl ComparedSidecars {
+    /// What the search that made `plan` compared, once: nothing when that isn't the session's last one.
+    fn take_for(latest: &Mutex<Self>, plan: &FindPlan) -> HashMap<PhotoId, SameSidecars> {
+        let mut latest = latest.lock().unwrap_or_else(PoisonError::into_inner);
+        if plan.snapshot_library != Some(latest.library) || plan.snapshot_revision != Some(latest.revision) {
+            return HashMap::new();
+        }
+        std::mem::take(&mut latest.same)
+    }
+}
+
+impl SameSidecars {
+    /// Whether they were compared for this match.
+    fn is_of(&self, f: &FoundFile) -> bool {
+        self.from == f.from && self.to == f.to
+    }
 }
 
 impl FindSnapshot {
@@ -594,7 +658,8 @@ pub fn find_candidates(s: &Session) -> FindSnapshot {
             })
         })
         .collect();
-    FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos }
+    let records = s.catalog.photos().filter_map(|p| Some((p.id, p.sidecar_read_profile.clone()?))).collect();
+    FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos, records, compared: s.compared_sidecars.clone() }
 }
 
 /// How a missing photo's file was recognised.
@@ -662,10 +727,26 @@ pub struct FindPlan {
 }
 
 impl FindPlan {
+    /// Note each found file that is beside the sidecars the photo had read or saved. The photo's old folder can be on a
+    /// drive that takes long to answer or never does, so the search asks and [`commit_find`] doesn't.
+    fn compare_sidecars(&self, snapshot: &FindSnapshot) {
+        let mut folders = crate::sidecar::SameFolders::default();
+        let mut same = HashMap::new();
+        for f in &self.found {
+            let known = crate::sidecar::known_sidecars(snapshot.records.get(&f.id).map(String::as_str), &f.from);
+            let sidecars = folders.seen_beside(known, &f.from, &f.to);
+            if !sidecars.is_empty() {
+                same.insert(f.id, SameSidecars { from: f.from.clone(), to: f.to.clone(), sidecars });
+            }
+        }
+        let compared = ComparedSidecars { library: snapshot.library, revision: snapshot.revision, same };
+        *snapshot.compared.lock().unwrap_or_else(PoisonError::into_inner) = compared;
+    }
+
     /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}`, and
     /// `incomplete: true` when part of the folder couldn't be searched — the command's result.
     /// Snapshot fields and verified hashes travel only from a worker to the commit, never in a
-    /// public command result.
+    /// public command result. Compared sidecars are left out even there ([`ComparedSidecars`]).
     pub fn to_json(&self) -> Value {
         let found: Vec<Value> = self
             .found
@@ -921,6 +1002,8 @@ pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &A
             verified_hash: if verified { c.hash.clone() } else { None },
         });
     }
+    go_on()?;
+    plan.compare_sidecars(snapshot);
     plan.missing = lost.len() - plan.found.len();
     plan.incomplete = unseen.get();
     go_on().map(|()| plan)
@@ -1112,7 +1195,11 @@ pub fn plan_other_drives(
         hash: &|f| if stopped() { None } else { file_hash(f) },
     };
     // (a missing photo's own path, or a drive, may be a card reader with no card in it: no "No Disk" dialog)
-    let found = lightcraft_sysmem::quiet_drive_errors(|| plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io));
+    let found = lightcraft_sysmem::quiet_drive_errors(|| {
+        let found = plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io);
+        found.compare_sidecars(snapshot);
+        found
+    });
     (plan.found, plan.missing, plan.ambiguous) = (found.found, found.missing, found.ambiguous);
     plan
 }
@@ -1245,6 +1332,7 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
     if plan.snapshot_library.is_some_and(|library| library != s.library_generation()) {
         return Err(bad("library.findMissing", "another library was opened before the search ended"));
     }
+    let mut compared = ComparedSidecars::take_for(&s.compared_sidecars, &plan);
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| p.library_file()) == Some(from);
     // A fallback depends on *every* missing photo having had first pick by
     // content. Undo can restore another photo's missing path without changing
@@ -1289,7 +1377,10 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
     // ambiguous photos relinked meanwhile aren't missing any more
     missing = missing.saturating_sub(planned - ambiguous.len());
     if !found.is_empty() {
-        let mut ops: Vec<Op> = Vec::new();
+        // (the app relinks on its drawing thread: only what the search compared, no look at any folder)
+        let seen = |f: &FoundFile| compared.remove(&f.id).filter(|same| same.is_of(f)).map(|same| same.sidecars).unwrap_or_default();
+        let relinks = found.iter().map(|f| f.id).zip(found.iter().map(seen)).collect();
+        let mut ops = s.note_found_sidecars(relinks)?;
         for f in &found {
             ops.push(relink_op(f.id, &f.to));
             // A submitted plan's verified flag is only a planning hint, not proof of current contents.
@@ -1345,7 +1436,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file, except a lens name that a chosen lens profile gave, and the camera or lens (and its make) when the file names the film camera or film lens noted on the photo, its original or a virtual copy already at that file; the same bytes at a new place only fill empty names. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file, except a lens name that a chosen lens profile gave, and the camera or lens (and its make) when the file names the film camera or film lens noted on the photo, its original or a virtual copy already at that file; the same bytes at a new place only fill empty names. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why], heldBack?: [{id, reason}]}",
             always,
             relink
         ),

@@ -221,13 +221,15 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
 
 /// Show in Folders' refusal of a photo its folder's view leaves out: said in the window too, whichever way it was
 /// asked for (the grid's menu, Photo ▸ Show in Folders), since the folder has changed by then and the photo is
-/// nowhere to be seen. The reason named is the part of the view that leaves the photo out: the filter bar, or the
-/// Map view's Location Filter. The command's own error stays the untranslated English text.
+/// nowhere to be seen. The reason named is what leaves the photo out: Hide Until Restart, the filter bar, or the Map
+/// view's Location Filter. The command's own error stays the untranslated English text.
 fn refuse_hidden(app: &mut LightcraftApp, ctx: &egui::Context, photo: lightcraft_catalog::PhotoId) -> String {
     let in_filter = app.session.filter_matches(photo);
     let filtered = !in_filter && app.session.filter != lightcraft_catalog::Filter::default();
     let narrowed = in_filter && !app.session.view_matches(photo);
-    let (said, error) = if filtered {
+    let (said, error) = if app.session.is_hidden(photo) {
+        (crate::i18n::tr("You hid this photo. Choose View → Show Hidden Photos to see it."), "this photo is hidden (library.showHidden shows it)")
+    } else if filtered {
         (
             crate::i18n::tr("The filter hides this photo in its folder. Clear or change the filter to see it."),
             "the filter hides this photo in its folder",
@@ -251,6 +253,9 @@ fn photocraft(settings: &crate::state::AppSettings) -> String {
     let path = settings.photocraft_path.trim();
     if path.is_empty() { crate::state::PHOTOCRAFT.to_string() } else { path.to_string() }
 }
+
+/// Why nothing opens in a host without [`crate::Services::open_with`].
+const NO_OPENER: &str = "opening another application isn't available here";
 
 /// The editor an Edit In command starts: the one set in Settings ▸ External Editing
 /// (`configured`). `p`'s `app` may name it again, or PhotoCraft (by name or where Settings has it),
@@ -287,6 +292,10 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     let (file, configured) =
         if photocraft { (settings.photocraft_file, self::photocraft(settings)) } else { (settings.external_file, settings.external_editor.clone()) };
     let editor = requested_editor(p, configured, settings)?;
+    // (a script or an agent can ask where the menu row is off, as in `lightcraft-cli snapshot`)
+    if app.services.open_with.is_none() {
+        return Err(NO_OPENER.into());
+    }
     if let Some(check) = app.services.check_editor.as_ref() {
         check(&editor)?;
     }
@@ -590,7 +599,7 @@ fn hand_over_originals(app: &mut LightcraftApp, checked: CheckedOriginals, edito
         let opened: Vec<Value> = files.iter().map(|(id, path)| json!({"id": id.0, "path": path})).collect();
         return Ok(json!({"opened": opened, "skipped": skipped, "app": editor, "failed": null}));
     }
-    let open = app.services.open_with.as_mut().ok_or("opening another application isn't available here")?;
+    let open = app.services.open_with.as_mut().ok_or(NO_OPENER)?;
     let mut opened = Vec::new();
     let mut failed = None;
     for (id, path) in files {

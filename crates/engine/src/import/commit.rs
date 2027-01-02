@@ -41,7 +41,9 @@ pub(super) struct Transfer {
 pub(super) enum AsDng {
     /// Not asked for, or not a raw to convert.
     No,
-    Yes,
+    /// `offset`: its settings or import look use an exposure offset that only the camera's own files get. If the camera
+    /// has one, which the raw says when it is decoded, the raw is kept.
+    Yes { offset: bool },
     /// Asked for, but the photo's settings or its import look (Before) use the infrared look, which a DNG cannot hold:
     /// the raw is copied as it is.
     LosesInfrared,
@@ -49,13 +51,13 @@ pub(super) enum AsDng {
 
 impl AsDng {
     /// Whether the file of `info` becomes a DNG when that is `asked` for. `infrared`: the photo uses the infrared look.
-    pub(super) fn of(asked: bool, info: &ProbeInfo, infrared: impl FnOnce() -> bool) -> Self {
+    pub(super) fn of(asked: bool, info: &ProbeInfo, infrared: impl FnOnce() -> bool, offset: impl FnOnce() -> bool) -> Self {
         if !asked || info.kind != MediaKind::Raw || info.format.eq_ignore_ascii_case("DNG") {
             Self::No
         } else if infrared() {
             Self::LosesInfrared
         } else {
-            Self::Yes
+            Self::Yes { offset: offset() }
         }
     }
 }
@@ -184,7 +186,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut generated_dng = false;
     let mut raw_left = None;
     let mut not_converted = (dng == AsDng::LosesInfrared).then(|| "DNG cannot preserve the Infrared camera look".to_string());
-    let dng = dng == AsDng::Yes;
+    let (dng, offset) = match dng {
+        AsDng::Yes { offset } => (true, offset),
+        AsDng::No | AsDng::LosesInfrared => (false, false),
+    };
     let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
@@ -221,7 +226,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
         let _permit = crate::memory::work_gate().acquire(weight);
         use crate::cmd::convert::CopyDngError;
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref()) {
+        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref(), offset) {
             Ok((dng, output, file)) => {
                 // The DNG is published and verified: the photo is imported with it. The raw copy goes
                 // only while it is still the file we wrote; one that stays is reported, not failed.
@@ -256,6 +261,11 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
         }
     }
+    let sidecar = sidecar.map(|mut sc| {
+        sc.beside_file = sc.beside_file.and_then(|read| sidecar_after_transfer(&path, &stored, placed.as_ref(), read));
+        sc.note_other_at_import(&stored);
+        sc
+    });
     // (without a hash from the probe: the transfer compared the two files, so a copy has the original's; a DNG does not)
     if original.content.is_none() && !generated_dng && (copied || backup.is_some()) {
         original.content = crate::import_move::hash_file(Path::new(&stored)).ok();
@@ -281,6 +291,20 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         auto_read: None,
         scan: None,
     }))
+}
+
+/// The sidecar the move actually delivered. Its spelling can change, and another
+/// packet beside the destination has its own read status even under the same naming.
+fn sidecar_after_transfer(
+    path: &str,
+    stored: &str,
+    placed: Option<&crate::import_move::Placed>,
+    read: crate::sidecar::SidecarEnding,
+) -> Option<crate::sidecar::SidecarEnding> {
+    let Some(placed) = placed else { return (stored == path).then_some(read) };
+    let beside = read.beside(path)?;
+    let there = placed.sidecars.iter().find(|m| crate::sidecar::one_file(&m.src, &beside))?;
+    crate::sidecar::SidecarEnding::of(&there.dst, stored)
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -367,6 +391,8 @@ pub(crate) fn start_from_file(
     let FileFacts { meta, captured, orientation, stated_orientation, sidecar, camera_detail, .. } = file;
     p.meta = meta;
     p.captured = captured;
+    // (one that is put beside the file later has not been read)
+    p.sidecar_read_profile = Some(crate::sidecar::NONE_READ.into());
     *kept = apply_import_defaults_with(s, look, p, camera_detail.as_ref());
     auto.after_defaults(s, look, p);
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| !sc.says_nothing())?;
@@ -633,6 +659,8 @@ fn ready_duplicate(
             proraw_local_tone: ready.info.proraw_local_tone,
             camera_detail: ready.info.camera_detail,
         })),
+        probe: None,
+        scan: ready.scan.map(Box::new),
     }
 }
 
@@ -770,12 +798,17 @@ fn restore_duplicate(
                 }
             } else {
                 ops.push(crate::cmd::missing::relink_op(photo.id, path));
+                let mut folders = crate::sidecar::SameFolders::default();
+                ops.extend(s.sidecar_unread_at(photo, path, &mut folders));
                 if photo.imported_raw_hash().is_some() {
                     // The replacement is byte-identical to this family's recorded DNG.
                     let siblings = s.catalog.photos().filter(|p| {
                         p.copy_of == Some(photo.id) && p.content_hash == photo.content_hash && crate::cmd::convert::shares_reload_source(p, photo)
                     });
-                    ops.extend(siblings.map(|p| crate::cmd::missing::relink_op(p.id, path)));
+                    for p in siblings {
+                        ops.push(crate::cmd::missing::relink_op(p.id, path));
+                        ops.extend(s.sidecar_unread_at(p, path, &mut folders));
+                    }
                 }
             }
         }
@@ -881,8 +914,10 @@ fn restore_regenerated(
         return None;
     }
     ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, [id]));
+    let mut folders = crate::sidecar::SameFolders::default();
     for sibling in s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, photo)) {
         ops.push(crate::cmd::missing::relink_op(sibling.id, &ready.stored));
+        ops.extend(s.sidecar_unread_at(sibling, &ready.stored, &mut folders));
         repair_dng_facts(sibling, &ready.info, input, ops);
     }
     ops.push(Op::SetDeleted { id, deleted: false, deleted_at: None });
@@ -908,7 +943,16 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
         owner: id,
         owner_hash: s.catalog.photo(id).and_then(|photo| crate::cmd::missing::stored_hash(photo)).map(str::to_owned),
     });
-    PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
+    PreparedItem::Duplicate {
+        path: ready.path,
+        existing: Some(id),
+        reason: "content",
+        hash: Some(raw),
+        restore: RestoreTarget::Keep,
+        file: None,
+        probe: None,
+        scan: None,
+    }
 }
 
 fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
@@ -1041,20 +1085,41 @@ pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
+    commit_with_scans(s, opts, now, prepared).map(|(report, _)| report)
+}
+
+#[derive(Default)]
+pub(crate) struct CatalogScans {
+    pub(crate) added: HashMap<PhotoId, super::negative_read::ScanRead>,
+    pub(crate) duplicates: HashMap<String, Box<super::negative_read::ScanRead>>,
+    pub(crate) look_failures: HashMap<PhotoId, String>,
+}
+
+pub(crate) fn commit_with_scans(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<(ImportReport, CatalogScans)> {
     let mut cleanup = ImportCleanup::default();
-    let committed = commit_batch(s, opts, now, prepared, &mut cleanup);
+    let mut scans = CatalogScans::default();
+    let committed = commit_batch_inner(s, opts, now, prepared, &mut cleanup, &mut scans);
     // (also after a failed commit: a Move's placed files are taken back)
     let left = cleanup.job(s).map(|job| job()).unwrap_or_default();
     match committed {
         Ok(mut report) => {
             report.failed.extend(left);
-            Ok(report)
+            Ok((report, scans))
         }
-        Err(e) => {
+        Err(refused) => {
             left.iter().for_each(|(path, why)| log::warn!("import: kept {path}: {why}"));
-            Err(e)
+            Err(refused.error)
         }
     }
+}
+
+/// A batch the library refused as a whole: nothing of it was added.
+#[derive(Debug)]
+pub struct RefusedBatch {
+    pub error: crate::EngineError,
+    /// What the commit would have reported. `imported` and `restored` are the photos it would have added and brought back;
+    /// files that failed, or that the library has already, are listed as after any import.
+    pub report: Box<ImportReport>,
 }
 
 /// Like [`commit_prepared`], leaving duplicate verification and removal, and taking back what a Move placed for photos
@@ -1063,9 +1128,20 @@ pub fn commit_batch(
     s: &mut Session,
     opts: &ImportOptions,
     now: &str,
+    prepared: Prepared,
+    cleanup: &mut ImportCleanup,
+) -> Result<ImportReport, RefusedBatch> {
+    commit_batch_inner(s, opts, now, prepared, cleanup, &mut CatalogScans::default())
+}
+
+fn commit_batch_inner(
+    s: &mut Session,
+    opts: &ImportOptions,
+    now: &str,
     mut prepared: Prepared,
     cleanup: &mut ImportCleanup,
-) -> crate::Result<ImportReport> {
+    scans: &mut CatalogScans,
+) -> Result<ImportReport, RefusedBatch> {
     check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
@@ -1112,7 +1188,7 @@ pub fn commit_batch(
                 report.promoted.insert(id.0);
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
-            PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
+            PreparedItem::Duplicate { path, existing, reason, hash, restore, file, scan, .. } => {
                 if let Some(id) = existing
                     && prepared.hashes.get(&id).is_some_and(|read| hash.as_deref() == Some(read.hash.as_str()))
                     && !confirmed_hashes.contains(&id)
@@ -1155,6 +1231,7 @@ pub fn commit_batch(
                         }
                     }
                     _ => {
+                        scans.duplicates.extend(scan.map(|read| (crate::lightroom_catalog::key(&path), read)));
                         report.duplicates.push(Duplicate { path, existing: existing.map(|i| i.0), reason, existing_deleted: trashed.is_some(), file })
                     }
                 }
@@ -1188,6 +1265,7 @@ pub fn commit_batch(
                 p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                p.lens_checked = crate::cmd::lens_refresh::import_check(info.panorama);
                 p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
                 // (the photo kept its own profile: a preset's or its sidecar's is made for another camera)
@@ -1264,7 +1342,12 @@ pub fn commit_batch(
                     report.kept_own_profile_photos.insert(id.0);
                 }
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
-                report.not_measured.extend(super::negative_read::store(s, scan, &mut p).map(|reason| NotMeasured { id: id.0, reason }));
+                let unmeasured = super::negative_read::store(s, scan.as_ref(), &mut p);
+                report.not_measured.extend(unmeasured.settings.map(|reason| NotMeasured { id: id.0, reason }));
+                if opts.read_duplicates {
+                    scans.added.extend(scan.map(|read| (id, read)));
+                    scans.look_failures.extend(unmeasured.look.map(|reason| (id, reason)));
+                }
                 p.local = opts.local;
                 if opts.local {
                     // the state as browsed, after every change the import made: a later change keeps the record from
@@ -1307,7 +1390,10 @@ pub fn commit_batch(
         // nothing was catalogued: the cleanup takes the moves back (their sources were never touched)
         cleanup.placed.extend(batch.cleanup.placed);
         cleanup.placed.extend(placed.into_iter().map(|(p, _)| p));
-        return Err(e);
+        // (a DNG whose raw would have restored its photo is that photo)
+        unverified_dng_paths.retain(|(id, ..)| !batch.restored.contains(id));
+        report_unverified_dng_paths(s, &mut report, unverified_dng_paths);
+        return Err(RefusedBatch { error: e, report: Box::new(report) });
     }
     cleanup.placed.extend(batch.cleanup.placed);
     // A failed Restore must leave any verified duplicate available. Remove unused copies only

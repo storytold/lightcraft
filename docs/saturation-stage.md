@@ -3,7 +3,7 @@
 > **Changes:** [revision history](#revision-history)
 
 From process V54 Saturation moves every colour away from its own grey, or towards it, by the slider's percentage in
-linear light, as Lightroom does (issue [#521](https://github.com/storytold/lightcraft/issues/521)). V1 to V48 scale
+linear light, as Lightroom does (issue [#521](https://github.com/storytold/lightcraft/issues/521)). V1 to V53 scale
 OkLCh chroma. The code is `crates/pipeline/src/saturation_stage.rs` and the GPU kernel's `saturation_stage` in
 `crates/gpu/src/wgsl/finish.wgsl`.
 
@@ -34,7 +34,7 @@ c' = Y + (1 + v) · (c − Y)       for each channel c, and not below 0
 |---|---|
 | Any colour photo, raw or not, with any profile or camera look | this rule |
 | A mask's Saturation | this rule; its amount adds to the slider's, as before |
-| Black & white | as on V48: it changes how strongly the B&W Mix acts |
+| Black & white | as on V53: it changes how strongly the B&W Mix acts |
 
 The colour mixer's, Point Color's and Calibration's own Saturation sliders are different tools and don't change.
 
