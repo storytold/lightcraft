@@ -201,6 +201,16 @@
 - In the Keywords panel's Keyword List, a tick box says “Add … to the selected photos (3)” or “Take … off …”
   once all of them have the keyword. With no photo selected it says “Select photos to tick”.
 
+### Long names in the sidebar show in full where they are
+- A folder, album or keyword whose name is cut short shows all of it right on its row while you point at it, running
+  out over the photos if it has to, instead of in a tooltip below. The row the arrow keys are on does too.
+- Resting the pointer on a folder under **Local** no longer covers the list with the folder's full path.
+- Two folders with the same name at the top of **Local** are listed with the folders they are in, such as
+  "Weddings/2024" and "Travel/2024".
+- A folder chosen under **Folders** now shows its path above the grid, as one under Local does. Click a folder in
+  the path to open it, if Folders lists it.
+- A folder name cut short in the path above the grid no longer shows two tooltips on top of each other.
+
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
   long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave

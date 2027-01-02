@@ -1926,6 +1926,77 @@ fn the_grid_is_titled_after_the_folder() {
     assert_eq!(crate::i18n::source_title(&h.app.session), "All Photos");
 }
 
+/// A folder chosen under Folders is headed by where it is, as a Local folder is: a folder above it
+/// that Folders lists opens there, one it can't show on its own is only named.
+#[test]
+fn a_chosen_library_folder_is_headed_by_its_path() {
+    // the nas is a disk row of its own: Folders has no row for /Volumes above it
+    let mut h = folders_app(&["/Volumes/nas/trip/day1/a.jpg", "/Volumes/nas/trip/day2/b.jpg"]);
+    h.app.session.source = lightcraft_engine::LibrarySource::LibraryFolder;
+    h.app.session.library_folder = Some("/Volumes/nas/trip/day1".into());
+    h.settle(SETTLE);
+    let texts = h.painted_text();
+    for part in ["Volumes", "nas", "trip", "day1"] {
+        assert!(texts.iter().any(|t| t == part), "the header names {part}: {texts:?}");
+    }
+    click(&mut h, "crumb:0");
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/Volumes/nas/trip/day1"), "a folder Folders has no row for opens nothing");
+    click(&mut h, "crumb:2");
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/Volumes/nas/trip"), "a folder Folders lists opens there");
+    assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::LibraryFolder);
+}
+
+/// A name cut short in the breadcrumb, or a count beside it, has one tooltip: not egui's own for a
+/// cut label over the app's.
+#[test]
+fn a_cut_name_in_the_breadcrumb_has_one_tooltip() {
+    let long = |n: &str| format!("{n} and a name much longer than its share of the breadcrumb could ever show in a narrow window");
+    let above = format!("/Volumes/{}", long("disk"));
+    let path = format!("{above}/{}/{}", long("trip"), long("day"));
+    let mut h = folders_app_sized(&[&format!("{path}/a.jpg")], [900.0, 700.0]);
+    let tooltips =
+        |h: &Headless| h.view.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Tooltip).count());
+    for local in [false, true] {
+        if local {
+            h.app.session.source = lightcraft_engine::LibrarySource::Folder;
+            h.app.session.browse = Some(lightcraft_engine::Browse { path: path.clone(), subfolders: true });
+        } else {
+            h.app.session.source = lightcraft_engine::LibrarySource::LibraryFolder;
+            h.app.session.library_folder = Some(path.clone());
+        }
+        h.settle(SETTLE);
+        let mut ids: Vec<String> = h.app.widgets.iter().map(|(id, _)| id.clone()).filter(|id| id.starts_with("crumb:")).collect();
+        ids.push("grid:count".into());
+        assert!(ids.len() > 2, "several folders are named: {ids:?}");
+        for id in ids {
+            // (the last one's tooltip fades out first)
+            assert_eq!(h.request("ui.move", json!({"x": 450.0, "y": 690.0}), T)["ok"], true);
+            assert!(h.step_until(T, |h| tooltips(h) == 0), "nothing is said away from the header");
+            assert_eq!(h.request("ui.hoverWidget", json!({"id": id}), T)["ok"], true, "{id}");
+            assert!(h.step_until(T, |h| tooltips(h) > 0), "{id} (Local: {local}) says its text in full");
+            let rest_until = h.time() + 2.0;
+            while h.time() < rest_until {
+                h.step();
+                assert!(tooltips(&h) <= 1, "{id} (Local: {local}) shows two tooltips at {}", h.time());
+            }
+        }
+    }
+}
+
+/// Resting on a folder's row leaves the list alone: no path, and nothing over the rows below it.
+#[test]
+fn resting_on_a_folder_row_covers_nothing() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
+    click(&mut h, "libraryFolderToggle:/pics");
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "source:libfolder:/pics/trip"}), T)["ok"], true);
+    let rest_until = h.time() + f64::from(h.view.ctx.global_style().interaction.tooltip_delay) + 2.0;
+    while h.time() < rest_until {
+        h.step();
+        assert!(!h.painted_text().iter().any(|t| t.contains("/pics/trip")), "no path drawn at {}", h.time());
+        assert!(!tooltip_shown(&h) && !has(&h, "fullName:libfolder:/pics/trip"), "a name that fits is left as it is");
+    }
+}
+
 /// A folder that holds nothing itself and leads to one folder starts open: the tree opens down to
 /// where the library branches.
 #[test]
@@ -3182,7 +3253,7 @@ fn tooltip_shown(h: &Headless) -> bool {
 
 const LONG_NAME: &str = "Lake Como Wedding-Day and a name much longer than any sidebar row can show";
 
-/// A name never runs past the photo count: it is cut with an ellipsis, in full on hover.
+/// A name never runs past the photo count: it is cut with an ellipsis, in full, in its place, on hover.
 #[test]
 fn a_long_name_stops_at_the_count_and_shows_in_full_on_hover() {
     let mut h = folders_app(&[&format!("/pics/{LONG_NAME}/a.jpg"), "/pics/short/b.jpg"]);
@@ -3192,11 +3263,131 @@ fn a_long_name_stops_at_the_count_and_shows_in_full_on_hover() {
     assert!(label.right() + 4.0 <= count.left(), "label {label:?} stays left of the count {count:?}");
     let short_label = widget(&h, &format!("label:libfolder:{short}"));
     assert!(short_label.width() < label.width(), "a name that fits is not cut");
-    // hovering the cut one shows the whole name; a name that fits needs no tooltip of its own
-    let c = widget(&h, &format!("source:libfolder:{long}")).center();
-    let r = h.request("ui.move", json!({"x": c.x, "y": c.y}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    assert!(h.step_until(Duration::from_secs(5), tooltip_shown), "the full name appears on hover");
+    // hovering the cut one shows the whole name where the short one is, out over the photos; a name
+    // that fits stays as it is
+    let whole = |h: &Headless| h.painted_text().iter().any(|t| t == LONG_NAME);
+    let full = format!("fullName:libfolder:{long}");
+    let row = widget(&h, &format!("source:libfolder:{long}"));
+    assert!(!whole(&h), "the row shows it cut short");
+    let hover = |h: &mut Headless, at: egui::Pos2| assert_eq!(h.request("ui.move", json!({"x": at.x, "y": at.y}), T)["ok"], true);
+    hover(&mut h, row.center());
+    assert!(h.step_until(T, |h| has(h, &full)), "the full name appears on hover");
+    assert!(whole(&h), "all of it is drawn");
+    let shown = widget(&h, &full);
+    let panel = widget(&h, "panel:left_panel");
+    assert!(shown.right() > panel.right(), "it runs past the panel: {shown:?}, {panel:?}");
+    assert!(shown.left() >= label.left() && shown.y_range() == row.y_range(), "on the row itself: {shown:?}, {row:?}");
+    let rest_until = h.time() + f64::from(h.view.ctx.global_style().interaction.tooltip_delay) + 2.0;
+    while h.time() < rest_until {
+        h.step();
+        assert!(!tooltip_shown(&h), "and no tooltip repeats it");
+    }
+    let short_row = widget(&h, &format!("source:libfolder:{short}"));
+    hover(&mut h, short_row.center());
+    assert!(h.step_until(T, |h| !has(h, &full)), "it goes with the pointer");
+    assert!(!has(&h, &format!("fullName:libfolder:{short}")));
+    // it is only drawn: a click on the row chooses the folder, one beside the panel does not
+    hover(&mut h, row.center());
+    h.step_until(T, |h| has(h, &full));
+    click(&mut h, &format!("source:libfolder:{long}"));
+    assert_eq!(h.app.session.library_folder.as_deref(), Some(long.as_str()));
+}
+
+/// A cut name shows in full with photo counts off too, and on the row the arrow keys are on.
+#[test]
+fn a_long_name_shows_in_full_without_counts_and_from_the_keyboard() {
+    let mut h = folders_app(&[&format!("/pics/{LONG_NAME}/a.jpg"), "/pics/short/b.jpg"]);
+    h.app.ui.show_counts = false;
+    click(&mut h, "libraryFolderToggle:/pics");
+    let (row, full) = (format!("source:libfolder:/pics/{LONG_NAME}"), format!("fullName:libfolder:/pics/{LONG_NAME}"));
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": row}), T)["ok"], true);
+    assert!(h.step_until(T, |h| has(h, &full)), "with counts off");
+    // the pointer goes to the parent, and the keyboard back down to the name
+    click(&mut h, "source:libfolder:/pics");
+    assert!(h.step_until(T, |h| !has(h, &full)));
+    assert_eq!(h.request("ui.key", json!({"key": "ArrowDown"}), T)["ok"], true);
+    assert!(h.step_until(T, |h| has(h, &full)), "the row the arrow keys are on");
+    let rest_until = h.time() + 2.0;
+    while h.time() < rest_until {
+        h.step();
+        assert!(has(&h, &full), "and it stays while the pointer rests on another row");
+    }
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "source:libfolder:/pics/short"}), T)["ok"], true);
+    assert!(h.step_until(T, |h| !has(h, &full)), "until the pointer moves");
+}
+
+/// Deep in the tree, where the levels step in by less, the full name of a folder with nothing inside
+/// it starts where that of one beside it with folders inside does, clear of its icon.
+#[test]
+fn full_names_of_a_leaf_and_a_group_line_up_deep_in_the_tree() {
+    let deep = "/a/b/c/d/e/f/g/h";
+    let (leaf, group) = (format!("{deep}/{LONG_NAME} 1"), format!("{deep}/{LONG_NAME} 2"));
+    let mut h = folders_app(&[&format!("{leaf}/a.jpg"), &format!("{group}/in/b.jpg"), &format!("{group}/out/c.jpg")]);
+    if !has(&h, &format!("source:libfolder:{leaf}")) {
+        click(&mut h, &format!("libraryFolderToggle:{deep}"));
+    }
+    h.settle(SETTLE);
+    let mut left = |path: &str| {
+        let full = format!("fullName:libfolder:{path}");
+        assert_eq!(h.request("ui.hoverWidget", json!({"id": format!("source:libfolder:{path}")}), T)["ok"], true, "{path}");
+        assert!(h.step_until(T, |h| has(h, &full)), "{path}");
+        widget(&h, &full).left()
+    };
+    let (leaf, group) = (left(&leaf), left(&group));
+    assert!((leaf - group).abs() < 0.5, "{leaf} {group}");
+}
+
+/// One full name at a time: while the arrow keys are in one of the sidebar's lists, the row the
+/// pointer rests on in another keeps its short name, whichever two lists they are.
+#[test]
+fn the_arrow_keys_in_one_list_leave_no_full_name_in_another() {
+    let services = Services {
+        png: None,
+        local_places: Some(vec![(format!("{LONG_NAME} 1"), "/none/1".into()), ("2".into(), "/none/2".into())]),
+        ..Default::default()
+    };
+    let mut h = folders_app_prepared(&[&format!("/pics/{LONG_NAME}/a.jpg"), "/pics/short/b.jpg"], [1400.0, 1600.0], services, |app| {
+        for name in [format!("A {LONG_NAME}"), "B".into()] {
+            app.session.execute("album.create", &json!({"name": name})).unwrap();
+        }
+        let ids: Vec<_> = app.session.catalog.photos().map(|p| p.id.0).collect();
+        app.session.execute("photo.setMeta", &json!({"ids": ids, "addKeywords": [format!("a {LONG_NAME}"), "b"]})).unwrap();
+    });
+    click(&mut h, "libraryFolderToggle:/pics");
+    h.settle(SETTLE);
+    let fulls = |h: &Headless| h.app.widgets.iter().map(|(id, _)| id.clone()).filter(|id| id.starts_with("fullName:")).collect::<Vec<_>>();
+    let rows: Vec<String> = h
+        .app
+        .widgets
+        .iter()
+        .filter_map(|(id, _)| id.strip_prefix("label:"))
+        .filter(|id| ["album:", "libfolder:/pics/Lake", "local:/none/1", "keyword:a"].iter().any(|list| id.starts_with(list)))
+        .map(str::to_string)
+        .collect();
+    let long: Vec<String> = rows
+        .into_iter()
+        .filter(|id| {
+            assert_eq!(h.request("ui.hoverWidget", json!({"id": format!("source:{id}")}), T)["ok"], true, "{id}");
+            h.settle(SETTLE);
+            has(&h, &format!("fullName:{id}"))
+        })
+        .collect();
+    assert_eq!(long.len(), 4, "a cut name in each list: {long:?}");
+    for keys in &long {
+        for pointer in long.iter().filter(|other| *other != keys) {
+            click(&mut h, &format!("source:{keys}"));
+            h.settle(SETTLE);
+            assert_eq!(h.request("ui.hoverWidget", json!({"id": format!("source:{pointer}")}), T)["ok"], true);
+            h.settle(SETTLE);
+            assert_eq!(fulls(&h), [format!("fullName:{pointer}")], "the pointer moved last");
+            for key in ["ArrowDown", "ArrowUp"] {
+                assert_eq!(h.request("ui.key", json!({"key": key}), T)["ok"], true);
+                h.settle(SETTLE);
+                assert!(!has(&h, &format!("fullName:{pointer}")), "{key} in {keys} leaves {pointer} short");
+            }
+            assert_eq!(fulls(&h), [format!("fullName:{keys}")], "the pointer on {pointer}");
+        }
+    }
 }
 
 /// More room shows more of the name.
