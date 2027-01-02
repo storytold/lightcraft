@@ -112,10 +112,21 @@ fn record_fallback(reason: String) {
     *LAST_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
 }
 
+/// Why the GPU is not used again after a failure (real, or simulated on this thread), if it had one.
+fn stopped_reason() -> Option<String> {
+    let r = if BROKEN.load(Ordering::Relaxed) {
+        BROKEN_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "device error".into())
+    } else {
+        broken_here()?
+    };
+    Some(format!("stopped after a GPU failure: {r}"))
+}
+
 /// Why renders do not use the GPU, or `None` when they do (or will, once the device is created).
 /// E.g. "disabled by LIGHTCRAFT_GPU=0", "software adapter (llvmpipe …) skipped", "device lost …".
 /// While the render device is turned away because another device's creation passed its time limit
-/// ([`creation_refused`]), that creation's reason. Never blocks.
+/// ([`creation_refused`]), that creation's reason. Also set, for as long as that lasts, while the
+/// device is still working on a render that timed out. Never blocks.
 pub fn unavailable_reason() -> Option<String> {
     if let Some(why) = env_off_reason() {
         return Some(why.into());
@@ -126,18 +137,16 @@ pub fn unavailable_reason() -> Option<String> {
     if shutting_down() {
         return Some("LightCraft is closing".into());
     }
-    if BROKEN.load(Ordering::Relaxed) {
-        let r = BROKEN_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "device error".into());
-        return Some(format!("stopped after a GPU failure: {r}"));
-    }
-    if let Some(r) = broken_here() {
-        return Some(format!("stopped after a GPU failure: {r}"));
+    if let Some(why) = stopped_reason() {
+        return Some(why);
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         match GPU.get() {
             Some(Err(e)) => Some(e.clone()),
-            Some(Ok(_)) => None,
+            Some(Ok(g)) if g.behind() => Some("the GPU is still working on a render that timed out".into()),
+            // asked again: `behind` may be what finds the device lost
+            Some(Ok(_)) => stopped_reason(),
             // no render device yet: still to be created, or turned away for now ([`creation_refused`])
             None => init::refused(),
         }
@@ -421,14 +430,21 @@ struct WindowDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
+    loss: WindowDeviceLoss,
     repaint: Box<dyn FnOnce() + Send>,
 }
 
 /// Offer the window's device before the first render or warm-up request. The warm-up thread tries
 /// this device first and wakes the window when the attempt finishes.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn offer_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo, repaint: impl FnOnce() + Send + 'static) {
-    *WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowDevice { device, queue, info, repaint: Box::new(repaint) });
+pub fn offer_window_device(
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    info: wgpu::AdapterInfo,
+    loss: WindowDeviceLoss,
+    repaint: impl FnOnce() + Send + 'static,
+) {
+    *WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowDevice { device, queue, info, loss, repaint: Box::new(repaint) });
 }
 
 /// Announce that [`adopt_window_device`] is about to run, or withdraw that (`false`). Until it has
@@ -582,8 +598,8 @@ pub fn warm_up() {
                         None
                     }
                 };
-                if let Some(WindowDevice { device, queue, info, repaint }) = window {
-                    match adopt_window_device(device, queue, info) {
+                if let Some(WindowDevice { device, queue, info, loss, repaint }) = window {
+                    match adopt_window_device(device, queue, info, loss) {
                         Ok(()) => log::info!("gpu: rendering on the window's device"),
                         Err(e) => log::info!("gpu: renders come back as pixels: {e}"),
                     }
@@ -679,9 +695,32 @@ impl Drop for WarmUpHold {
     }
 }
 
+/// Whether `gpu` can start a render now: not while it still works on one that timed out.
+#[cfg(not(target_arch = "wasm32"))]
+fn takes_renders(gpu: &ctx::Gpu) -> bool {
+    // (`enabled` last: `behind` may be what finds the device lost)
+    !gpu.behind() && enabled()
+}
+
 /// Whether a usable GPU adapter exists and GPU rendering is enabled (creates the device on first
-/// use).
+/// use). `false` while the device is still working on a render that timed out.
 pub fn available() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        enabled() && device().is_some_and(takes_renders)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
+/// Whether the GPU is in use: as [`available`] (it too creates the device on first use), but also
+/// `true` while the device is still working on a render that timed out. A caller that plans a longer
+/// job (a batch export) asks this. It does not poll the device, so a late render that finishes
+/// meanwhile cannot change the answer; asking [`available`] and then whether the GPU is only busy could
+/// get `false` from both.
+pub fn in_use() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         enabled() && device().is_some()
@@ -932,6 +971,45 @@ pub fn window_device_lost() -> bool {
     }
 }
 
+/// The loss callback and the adoption worker share one record for this particular window device.
+/// Recording a loss on a declined offer leaves an independent render device alone.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub struct WindowDeviceLoss(Arc<Mutex<WindowDeviceState>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct WindowDeviceState {
+    reason: Option<String>,
+    adopted: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WindowDeviceLoss {
+    /// Called by the owner of the window device's lost callback.
+    pub fn record(&self, reason: &str, message: &str) {
+        self.record_with(format!("device lost ({reason}): {message}"), ctx::retire_lost_device);
+    }
+
+    fn record_with(&self, reason: String, retire: impl FnOnce(&str)) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.reason.is_none() {
+            if state.adopted {
+                retire(&reason);
+            }
+            state.reason = Some(reason);
+        }
+    }
+
+    fn adopt_with(&self, retire: impl FnOnce(&str)) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = &state.reason {
+            retire(reason);
+        }
+        state.adopted = true;
+    }
+}
+
 /// Render on the window's device (eframe's) instead of a device of its own, so finished views can
 /// be drawn without reading them back ([`render_display`]). Builds the kernels on it (~0.4–2 s:
 /// call it off the UI thread); the [`warm_up`] thread calls it for the device offered with
@@ -940,8 +1018,10 @@ pub fn window_device_lost() -> bool {
 /// before; `Err` says why the window's wasn't used. When the kernel build passed the creation time
 /// limit ([`init::limit`]) no device of its own is tried: that time-out is kept as the GPU's outcome
 /// ([`unavailable_reason`]). Does nothing once a device exists.
+/// The host forwards a loss through [`WindowDeviceLoss::record`]. Adoption reconciles that
+/// record before publishing the device, including a loss while the kernels were being built.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo) -> Result<(), String> {
+pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo, loss: WindowDeviceLoss) -> Result<(), String> {
     /// Whatever the outcome, renders may create or use a device again afterwards.
     struct Done;
     impl Drop for Done {
@@ -970,7 +1050,10 @@ pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu:
             init::try_create(wgpu::Backends::from(info.backend), move || ctx::Gpu::adopt(device, queue, info))?
         };
         match adopted {
-            Ok(g) => Ok(Ok(g)),
+            Ok(g) => {
+                loss.adopt_with(ctx::retire_lost_device);
+                Ok(Ok(g))
+            }
             // the kernel build passed its limit and is still in the driver: no device of our own is
             // tried (it would only be refused), and the device stays unavailable with that reason
             Err(e) if init::timed_out(&e) => {
@@ -1031,7 +1114,11 @@ fn run(
         }
         // in flight until this returns; not tried once the process is ending (issue #620)
         let _work = exit::enter().ok_or(Fallback::NotTried)?;
-        let gpu = device().ok_or(Fallback::NotTried)?;
+        // An adoption can retire the device after this render's initial enabled check.
+        let gpu = device().filter(|_| !ctx::device_lost()).ok_or(Fallback::NotTried)?;
+        if !takes_renders(gpu) {
+            return Err(Fallback::NotTried);
+        }
         // marked on disk while the driver renders (until a first render succeeded, or one runs long)
         let mut marked = backend::render_guard();
         let ext = stages.map(|c| c.extension::<GpuStages>());
@@ -1119,7 +1206,7 @@ fn conclude(
                     gpu.trim(0);
                     format!("{what}: {}", f.reason)
                 }
-                ctx::FailKind::Limit | ctx::FailKind::Blank => format!("{what}: {}", f.reason),
+                ctx::FailKind::Limit | ctx::FailKind::Blank | ctx::FailKind::Timeout => format!("{what}: {}", f.reason),
             };
             log::warn!("gpu: rendering on the CPU instead: {reason}");
             if render::profiling() {

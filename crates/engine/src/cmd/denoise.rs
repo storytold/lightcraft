@@ -695,7 +695,7 @@ fn photo_model(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "AI Denoise applies to raw photos developed from their sensor data"));
     }
     if photo.develop.enhance.denoise_model.as_ref() != Some(&pin) {
-        s.end_interaction()?;
+        s.end_interaction_on(id)?;
         let mut settings = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
         settings.enhance.denoise_model = Some(pin);
         let op = s.develop_op(id, settings, "Denoise Model").ok_or_else(|| bad(C, "no such photo"))?;
@@ -704,7 +704,23 @@ fn photo_model(s: &mut Session, p: &Value) -> Result<Value> {
     photo_info(s, &json!({"id": id.0}))
 }
 
-/// A per-photo switch, independent of the selection and Auto Sync. Turning on starts at 50%.
+/// The Amount a photo starts at when Denoise is first switched on.
+fn first_amount(photo: &lightcraft_catalog::Photo) -> f64 {
+    if xtrans_body(&photo.meta.make, &photo.meta.camera) { 70.0 } else { 50.0 }
+}
+
+/// Whether a camera is a Fujifilm X body with an X-Trans sensor, by name: only the starting Amount depends on it, so the
+/// file need not be opened. (The X-A bodies, X-T100, X-T200, XF10, GFX and the first X100 have Bayer sensors, the X10 and
+/// X-S1 EXR ones.)
+fn xtrans_body(make: &str, camera: &str) -> bool {
+    let name = camera.to_ascii_uppercase();
+    let model = name.strip_prefix("FUJIFILM").unwrap_or(&name).trim();
+    let fuji = name.starts_with("FUJIFILM") || make.to_ascii_uppercase().contains("FUJI");
+    let other = matches!(model, "X100" | "X-S1" | "X-T100" | "X-T200") || model.starts_with("X-A");
+    fuji && !other && ["X-", "X100", "X70", "X20", "X30", "XQ1", "XQ2"].iter().any(|m| model.starts_with(m))
+}
+
+/// A per-photo switch, independent of the selection and Auto Sync. On first use, Amount defaults to 50%, or 70% on Fujifilm X-Trans bodies.
 fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.toggle";
     let id = target_photo(s, p, C)?;
@@ -712,6 +728,7 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     if !crate::denoise::eligible(photo) {
         return Err(bad(C, "AI Denoise applies to raw photos developed from their sensor data"));
     }
+    let first = first_amount(photo);
     let mut d = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
     let on = match p.get("enabled") {
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "`enabled` must be true or false"))?,
@@ -729,13 +746,18 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
         s.denoise_validate_settings(&d).map_err(EngineError::Other)?;
     }
     // The switch is its own setting: the Amount stays where it is (0 included) when it is flipped, so flipping compares
-    // with and without. A photo that never had an Amount starts at 50 the first time.
-    let amount = if on && d.enhance.denoise_on.is_none() && d.enhance.denoise <= 0.0 { 50.0 } else { d.enhance.denoise };
+    // with and without. A photo that never had an Amount starts at 50 the first time,
+    // one from an X-Trans body at 70 (the strength its filter was judged best at).
+    let amount = if on && d.enhance.denoise_on.is_none() && d.enhance.denoise <= 0.0 { first } else { d.enhance.denoise };
     if assign || d.enhance.denoise != amount || d.enhance.denoise_on != Some(on) {
-        s.end_interaction()?;
-        d.enhance.denoise = amount;
-        d.enhance.denoise_on = Some(on);
-        let op = s.develop_op(id, d, "AI Denoise").ok_or_else(|| bad(C, "no such photo"))?;
+        s.end_interaction_on(id)?;
+        let mut settings = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
+        if assign {
+            settings.enhance.denoise_model = d.enhance.denoise_model;
+        }
+        settings.enhance.denoise = amount;
+        settings.enhance.denoise_on = Some(on);
+        let op = s.develop_op(id, settings, "AI Denoise").ok_or_else(|| bad(C, "no such photo"))?;
         s.commit("AI Denoise", op)?;
     }
     if on {
@@ -823,19 +845,19 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "denoise.models.test", "Test Denoise Model", [], None, "{id} → {ok, result} — load an installed model and check it gives sensible pictures; needs the denoise runtime", always, test),
         cmd!(query "denoise.models.remove", "Remove Denoise Model", [], None, "{id} → {removed, model} — delete an installed model (its cached pictures stay until they are evicted)", always, remove),
         cmd!(query "denoise.models.select", "Choose Denoise Model", [], None, "{id: installed model | null} → {model} — choose the default for new denoise edits; null uses the built-in denoiser", always, select),
-        cmd!(query "denoise.settings", "Denoise Settings", [], None, "{auto?: bool, cacheGb?: 1..10000, threads?: 1..64 | null, runOn?: auto | gpu | cpu} → the settings — `auto`: make the picture of the photos being looked at that have a Denoise amount; `cacheGb`: how much the cached pictures may take; `threads`: most tiles run at once; `runOn`: where the model runs — `auto` (the default) the graphics card where it is faster than the processor (both timed on this computer when the card is set up), `gpu` the card whenever it can run the model, `cpu` the processor. Setting `runOn` also lets the card be tried again after a set-up that failed or closed LightCraft", always, settings),
+        cmd!(query "denoise.settings", "Denoise Settings", [], None, "{auto?: bool, cacheGb?: 1..10000, threads?: 1..64 | null, runOn?: auto | gpu | cpu} → the settings — `auto`: make the picture of the photos being looked at that have a Denoise amount; `cacheGb`: how much the cached pictures may take; `threads`: most tiles run at once; `runOn`: where the model runs — `auto` (the default) the graphics card where it is faster than the processor (both timed on this computer when the card is set up), `gpu` the card whenever it can run the model, `cpu` the processor. X-Trans photos always use the processor. Setting `runOn` also lets the card be tried again after a set-up that failed or closed LightCraft", always, settings),
         cmd!(
             "denoise.toggle",
             "AI Denoise",
             [],
             None,
-            "{id?: photoId, enabled?: bool} → {id, enabled, amount} — turn AI Denoise on (50% initially) or off for one raw photo, independent of selection and Auto Sync; remembers the current default on first use",
+            "{id?: photoId, enabled?: bool} → {id, enabled, amount} — turn AI Denoise on (initially at 50%, or 70% for a Fujifilm X-Trans camera) or off for one raw photo, independent of selection and Auto Sync; remembers the current default on first use",
             always,
             toggle
         ),
         cmd!(query "denoise.queue", "Denoise Photos", [], None, "{ids?: [photoId], scope?: selected | visible | withAmount, retry?: false} → {added, …status} — make the denoised pictures of raw photos that have none, in the background. `retry` tries photos that failed before", always, queue),
         cmd!(query "denoise.cancel", "Cancel Denoise", [], None, "{id?, all?} → {cancelled} — stop the photo being made and/or forget the ones waiting (all of them when `id` is omitted)", always, cancel),
-        cmd!(query "denoise.status", "Denoise Status", [], None, "{id?} → {enabled, model, runtime, productsDir, queued, running: {photo, done, total, seconds} | null, ready, made, auto, runOn, device: {kind: gpu | cpu | pending | none, adapter?, reason?, cardMs?, cpuMs?, fellBack?, remote?: {address, state: pending | unavailable | used | idle | slower | given up, device?, remoteMs?, localMs?, reason?, failures?, lastError?}}, cache: {files, bytes, limitBytes}, generation, photo?: {state: notApplicable | ready | queued | running | failed | idle, …}}", always, status),
+        cmd!(query "denoise.status", "Denoise Status", [], None, "{id?} → {enabled, model, runtime, productsDir, queued, running: {photo, done, total, seconds} | null, ready, made, auto, runOn, device: {kind: gpu | cpu | pending | none, adapter?, reason?, cardMs?, cpuMs?, fellBack?, remote?: {address, state: pending | unavailable | used | idle | slower | given up, device?, remoteMs?, localMs?, reason?, failures?, lastError?}}, cache: {files, bytes, limitBytes}, generation, photo?: {state: notApplicable | ready | queued | running | failed | idle, …}} — `device` reports the processor during an X-Trans job, independent of the `runOn` preference", always, status),
         cmd!(query "denoise.pump", "Denoise Pump", [], None, "{pace?: pause | light | normal | full} → {active, running, queued, ready, generation, downloading} — called every frame by the app: takes in finished work and keeps one photo going", always, pump),
         cmd!(query "denoise.clear", "Clear Denoise Cache", [], None, "{} → {deleted, bytes} — delete every cached denoised picture of this library (they are made again when wanted)", always, clear),
     ]
@@ -866,5 +888,19 @@ fn a_sidecar_without_a_checksum_keeps_the_recognized_onnx_digest() {
         bind_local_manifest(&mut local, Some(&catalog), "inspect").unwrap();
         assert_eq!(local.id, id);
         assert_eq!(local.sha256, catalog.sha256);
+    }
+}
+
+#[cfg(test)]
+mod xtrans_tests {
+    #[test]
+    fn only_fujifilm_bodies_with_an_x_trans_sensor_start_at_its_amount() {
+        for yes in ["FUJIFILM X-T5", "FUJIFILM X100VI", "Fujifilm X-Pro2", "FUJIFILM X-S10", "FUJIFILM XQ1"] {
+            assert!(super::xtrans_body("FUJIFILM", yes), "{yes}");
+        }
+        for no in ["FUJIFILM X-A7", "FUJIFILM X-T200", "FUJIFILM GFX100S", "FUJIFILM X100", "FUJIFILM XF10"] {
+            assert!(!super::xtrans_body("FUJIFILM", no), "{no}");
+        }
+        assert!(!super::xtrans_body("HASSELBLAD", "Hasselblad X-1D"));
     }
 }

@@ -229,7 +229,7 @@ fn run_admitted<T: Send + 'static>(
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_phase = Arc::clone(&phase);
     let spawned = std::thread::Builder::new().name("lc-gpu-device".into()).spawn(move || {
-        let _work = work;
+        let mut work = Some(work);
         let r =
             marker.run(backends, || std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err(format!("{WHAT} panicked"))));
         {
@@ -240,10 +240,15 @@ fn run_admitted<T: Send + 'static>(
                 drop(s);
                 log::warn!("gpu: a device creation that was given up on has finished after all");
                 std::mem::forget(r);
+                // the token drops with the closure, after the late device is leaked, not dropped
                 return;
             }
             worker_phase.store(DONE, Ordering::Relaxed);
         }
+        // The driver work ended when `make` returned, so the in-flight count is released before
+        // the result is sent: a caller that receives the device also finds the gate able to
+        // report idle, never this creation still counted (#7612).
+        drop(work.take());
         let _ = tx.send(r);
     });
     if let Err(e) = spawned {
@@ -298,6 +303,32 @@ mod tests {
     use std::time::Instant;
 
     const B: wgpu::Backends = wgpu::Backends::VULKAN;
+
+    #[test]
+    fn window_device_loss_is_reconciled_across_adoption() {
+        for lose_first in [true, false] {
+            let loss = crate::WindowDeviceLoss::default();
+            let other_device = crate::WindowDeviceLoss::default();
+            let retired = std::sync::atomic::AtomicUsize::new(0);
+            let retire = |reason: &str| {
+                assert_eq!(reason, "reset");
+                retired.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            };
+            std::thread::scope(|scope| {
+                let run_callback = || loss.record_with("reset".into(), retire);
+                if lose_first {
+                    scope.spawn(run_callback).join().unwrap();
+                    other_device.adopt_with(|_| panic!("another device's loss was applied"));
+                    loss.adopt_with(retire);
+                } else {
+                    loss.adopt_with(|_| panic!("the device is still healthy"));
+                    scope.spawn(run_callback).join().unwrap();
+                }
+            });
+            loss.record_with("duplicate".into(), |_| panic!("the same device was retired twice"));
+            assert_eq!(retired.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+    }
 
     /// [`attempt_on`] with a refusal as the `Err` too: most tests only ask what the caller gets.
     fn create_on<T: Send + 'static>(
@@ -618,6 +649,29 @@ mod tests {
         assert_eq!(caller.join().ok(), Some(Ok(1)), "the waiting caller gets its device");
         assert!(GATE.wait_idle(Duration::from_secs(20)));
         assert!(!marker.exists(), "removed once the driver work ended");
+    }
+
+    // Given a creation that succeeds, the caller that has the device also finds the gate able to
+    // report idle: the in-flight count is released before the result is sent, not at the thread's
+    // end (#7612 — it was a scheduling window, so this hammers the ordering instead of trusting
+    // one pass of it)
+    #[test]
+    fn a_caller_with_the_device_finds_the_gate_able_to_report_idle() {
+        static STUCK: Stuck = Stuck::new();
+        static GATE: Gate = Gate::new();
+        static ACTIVE: Mutex<u32> = Mutex::new(0);
+        let local = Local::new("idle-on-result", &STUCK, &GATE, &ACTIVE);
+        for i in 0..200 {
+            let scope = local.scope();
+            // the gate is read on the creation's own caller, as soon as it has the device: the handoff
+            // out of `within_20_s` would give the worker time to release its count and hide the window
+            let (r, idle) = within_20_s(move || {
+                let r = create_on(scope, Duration::from_secs(30), B, move || Ok::<u32, String>(i));
+                (r, GATE.wait_idle(Duration::ZERO))
+            });
+            assert_eq!(r, Ok(i));
+            assert!(idle, "the creation is not in flight once the caller has the device");
+        }
     }
 
     // Given two creations in the driver at once (B started before A's limit passed) and A given

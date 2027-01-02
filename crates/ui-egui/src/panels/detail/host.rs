@@ -131,8 +131,9 @@ impl Component for HostTarget {
         let by_key = cx.activation().is_some_and(|activation| activation.by_key);
         // egui's drag_stopped is only set while the press is still down, so the pass of the release is read from the
         // press itself (as mask_controls' HitOutput does)
-        let drag_ended = matches!(cx.press().phase, PressPhase::Release { click: false, .. } | PressPhase::Cancel { .. });
-        HostOutput { response: cx.response.clone(), clicks, by_key, drag_ended, arrows: self.taken }
+        let cancelled = matches!(cx.press().phase, PressPhase::Cancel { .. });
+        let drag_ended = cancelled || matches!(cx.press().phase, PressPhase::Release { click: false, .. });
+        HostOutput { response: cx.response.clone(), clicks, by_key, drag_ended, cancelled, arrows: self.taken }
     }
 }
 
@@ -143,6 +144,7 @@ pub(crate) struct HostOutput {
     clicks: u32,
     by_key: bool,
     drag_ended: bool,
+    pub cancelled: bool,
     arrows: Vec<(NavMove, bool)>,
 }
 

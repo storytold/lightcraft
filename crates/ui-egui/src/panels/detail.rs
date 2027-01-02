@@ -92,8 +92,12 @@ pub enum Gesture {
         /// how many points it had then; `None` until it first does (its undo step is open meanwhile).
         live: Option<(f64, usize)>,
     },
+    /// A primary press with a Remove brush, with its library, photo and brush mode.
     Spot {
+        /// Empty when the press hit an existing spot, so a drag can move that spot.
         points: Vec<Point>,
+        press: Pos2,
+        owner: (u64, PhotoId, &'static str),
     },
     /// Remove tool: dragging spot `spot`'s target (or its source), from normalized pointer position `last`.
     SpotMove {
@@ -462,6 +466,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !navigating && !selecting_area {
         let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect, painted_at: &painted_at };
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
+    } else {
+        app.cancel_spot_stroke();
     }
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
     crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)));
@@ -867,9 +873,12 @@ fn prefetch_neighbours(app: &mut LightcraftApp, main_area: Rect, ppp: f32, textu
         if app.renderer.prefetch_asked(slot, job.key) {
             continue;
         }
-        room -= 1;
         app.renderer.prefetch(slot, job, PREFETCH_PRIORITY);
-        app.renderer.note_ahead_cost(slot, cost);
+        // (nothing runs for one whose view is kept already)
+        if app.renderer.is_pending(slot) {
+            room -= 1;
+            app.renderer.note_ahead_cost(slot, cost);
+        }
     }
 }
 
@@ -1305,6 +1314,13 @@ fn general_route(right: RightPanel, tool: &str) -> bool {
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
+    // An undo or a script may have ended a drag's undo step: then the drag is over, though the button is still down
+    // (issue #7153).
+    if matches!(app.gesture, Some(Gesture::MaskHandle { .. } | Gesture::LensBlurArea { .. } | Gesture::Targeted { .. }))
+        && app.session.interaction_serial().is_none()
+    {
+        app.gesture = None;
+    }
     if app.ui.cancel_stale_grading_pick(&app.session) {
         point_pick::forget_focus(ui);
         return;
@@ -1318,6 +1334,7 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
         }
     }
     if brush_drag(app, ui, resp, tv.right, map) {
+        app.cancel_spot_stroke();
         return;
     }
     match tv.right {
@@ -2046,13 +2063,18 @@ pub(crate) fn overlay_shown(app: &LightcraftApp, m: &lightcraft_develop::Mask) -
     if app.session.active().is_some_and(|photo| app.ui.mask_overlay_hidden.contains(&(photo, m.id))) {
         return false;
     }
-    app.ui.mask_overlay || !mask_has_settings(m)
+    let bw = app.session.active().and_then(|photo| app.session.develop_of(photo)).is_some_and(|d| crate::is_bw(&d));
+    app.ui.mask_overlay || !mask_has_settings(m, bw)
 }
 
-/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, or a
-/// Point Color sample of its own. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
-pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
-    m.adjust != lightcraft_develop::LocalAdjustments::default() || !m.curve.is_identity() || !m.point_colors.is_empty()
+/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, a Color Mixer edit, a
+/// Point Color sample, or a color grade of its own. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
+fn mask_has_settings(m: &lightcraft_develop::Mask, bw: bool) -> bool {
+    m.adjust != lightcraft_develop::LocalAdjustments::default()
+        || !m.curve.is_identity()
+        || (!bw && !m.mixer.is_neutral())
+        || !m.point_colors.is_empty()
+        || !m.grading.is_default()
 }
 
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush

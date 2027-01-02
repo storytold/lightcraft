@@ -48,7 +48,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::task::Poll;
 use std::time::Duration;
 
-use lightcraft_catalog::{Filter, Op, Photo, PhotoId, Sort, Source};
+use lightcraft_catalog::{Filter, Photo, PhotoId, Sort, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
@@ -183,12 +183,13 @@ struct Read {
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Whether the photo is still as it was when its sidecar was read, as far as that read goes: the fields a read of a
-/// sidecar sets are as they were, and the photo is in the library and has the file it had. Any other change (the
+/// sidecar sets are as they were, and the photo is in the library with the same source and copy ownership. Any other change (the
 /// engine's own bookkeeping, such as a focus scan or an as-shot white balance read) leaves the read valid.
 pub(crate) fn unchanged_for_read(now: &Arc<Photo>, then: &Arc<Photo>) -> bool {
     Arc::ptr_eq(now, then)
         || (now.in_library()
             && now.source == then.source
+            && now.copy_of == then.copy_of
             && now.rating == then.rating
             && now.flag == then.flag
             && now.label == then.label
@@ -474,6 +475,7 @@ impl FolderMetadataJob {
             Direction::Read => {
                 let mut ops = Vec::new();
                 let mut read = Vec::new();
+                let mut sources = Vec::new();
                 let mut warnings = Vec::new();
                 let reads = std::mem::take(&mut self.reads);
                 let lookups = s.sidecar_lookups(&reads.iter().map(|r| r.id).collect::<Vec<_>>());
@@ -489,12 +491,13 @@ impl FolderMetadataJob {
                             ops.push(op);
                             warnings.extend(said);
                             read.push(json!({"id": r.id.0, "from": from.display().to_string()}));
+                            sources.push((r.id, from));
                         }
                         Err(e) => self.failed.push(json!({"id": r.id.0, "error": e.to_string()})),
                     }
                 }
                 if !ops.is_empty() {
-                    s.commit_keeping_wb("Read Metadata from Files", Op::Batch { ops })?;
+                    s.commit_sidecar_reads("Read Metadata from Files", ops, &sources)?;
                     // the sidecars just read are not written back (see the module docs)
                     s.skip_auto_write = true;
                 }

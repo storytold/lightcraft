@@ -264,6 +264,35 @@ impl Default for VectorscopeSettings {
     }
 }
 
+/// How the Named People cards are sorted (`people.sort`, the Sort menu in the People view's header).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PeopleSort {
+    /// The most photos first, then by name.
+    #[default]
+    Photos,
+    /// A to Z, ignoring capitals.
+    Name,
+}
+
+impl PeopleSort {
+    /// The `by` of `people.sort`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeopleSort::Photos => "photos",
+            PeopleSort::Name => "name",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "photos" => Some(PeopleSort::Photos),
+            "name" => Some(PeopleSort::Name),
+            _ => None,
+        }
+    }
+}
+
 /// One end of the histogram, for its clipping warning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -632,7 +661,7 @@ pub struct UiState {
     pub crop_aspect_picked_last: Option<PickedAspect>,
     pub show_filenames: bool,
     /// What the square grid's caption shows: `filename`, `exposure` (shutter · aperture · ISO ·
-    /// focal length) or `date`.
+    /// focal length) or `date`; any other value is drawn as `filename`. Captions off is `show_filenames`.
     pub grid_info: String,
     /// Photo counts next to sources and albums in the left panel.
     pub show_counts: bool,
@@ -665,6 +694,10 @@ pub struct UiState {
     /// The last person page left: the People view offers a way back to it next to its title.
     #[serde(skip)]
     pub last_person: Option<String>,
+    /// How the Named People cards are sorted (`people.sort`). Saved. Read leniently: an order this build doesn't know is
+    /// the default, never the other settings lost.
+    #[serde(deserialize_with = "settings::lenient")]
+    pub people_sort: PeopleSort,
     /// Assisted Culling's burst settings last confirmed (gap in seconds, similarity), for this
     /// session; `None` until the dialog is first confirmed (then 10 s, 0.93).
     #[serde(skip)]
@@ -1029,6 +1062,16 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    /// The caption a Square Grid cell shows, as View ▸ Grid Info names it: `none` when captions are off,
+    /// else `exposure` or `date`, and `filename` for that and any other value (as the grid paints it).
+    pub(crate) fn grid_caption(&self) -> &str {
+        match self.grid_info.as_str() {
+            _ if !self.show_filenames => "none",
+            i @ ("exposure" | "date") => i,
+            _ => "filename",
+        }
+    }
+
     /// Older clients select a fixed ratio by sending `ui.set` only the numeric percentage.
     pub(crate) fn settle_click_zoom(&mut self, asked_for: &serde_json::Value) {
         if asked_for.get("clickZoom").is_some() && asked_for.get("clickZoomLastUsed").is_none() {
@@ -1274,6 +1317,7 @@ impl Default for UiState {
             person_selection: Default::default(),
             person_from: None,
             last_person: None,
+            people_sort: PeopleSort::Photos,
             cull_burst: None,
             cull_stack: false,
             dismissed_faces: Default::default(),

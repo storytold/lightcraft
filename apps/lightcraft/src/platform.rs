@@ -1,4 +1,5 @@
 use crate::dialog_filter::FileDialogExt as _;
+use lightcraft_ui_egui::pick::PickKind;
 
 /// The desktop `open_url` service: an `https://` link goes to the default browser through
 /// [`open_url_command`], started by [`launch`] and not waited for.
@@ -343,7 +344,18 @@ static DIALOG_PARENT: std::sync::OnceLock<rfd::FileDialog> = std::sync::OnceLock
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub(crate) fn set_dialog_parent(cc: &eframe::CreationContext<'_>) {
     let _ = DIALOG_PARENT.set(rfd::FileDialog::new().set_parent(cc));
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        if let Ok(RawWindowHandle::Win32(window)) = cc.window_handle().map(|window| window.as_raw()) {
+            let _ = WINDOW.set(window.hwnd.get());
+        }
+    }
 }
+
+/// [`DIALOG_PARENT`]'s window, for [`FileDialog::open`].
+#[cfg(windows)]
+static WINDOW: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
 /// A file dialog owned by the app's window, or a plain one before the window exists. On macOS the
 /// menu bar makes way for the panel's editing keys from here until the dialog has closed
@@ -351,6 +363,8 @@ pub(crate) fn set_dialog_parent(cc: &eframe::CreationContext<'_>) {
 pub(crate) fn file_dialog() -> FileDialog {
     FileDialog {
         dialog: DIALOG_PARENT.get().cloned().unwrap_or_default(),
+        #[cfg(windows)]
+        own: lightcraft_cameras::open_dialog::OpenDialog { parent: WINDOW.get().copied(), ..Default::default() },
         #[cfg(target_os = "macos")]
         _menu: crate::panel_menu::enter(),
     }
@@ -360,6 +374,9 @@ pub(crate) fn file_dialog() -> FileDialog {
 /// misses the parent window, the any-case filters or the panel's editing keys.
 pub(crate) struct FileDialog {
     dialog: rfd::FileDialog,
+    /// The same dialog for [`Self::open`].
+    #[cfg(windows)]
+    own: lightcraft_cameras::open_dialog::OpenDialog,
     /// Dropped once the dialog has closed.
     #[cfg(target_os = "macos")]
     _menu: Option<crate::panel_menu::PanelOpen>,
@@ -371,10 +388,24 @@ impl FileDialog {
         self
     }
     pub(crate) fn set_title(self, title: impl Into<String>) -> Self {
-        self.with(|d| d.set_title(title))
+        let title = title.into();
+        #[cfg(windows)]
+        let own = lightcraft_cameras::open_dialog::OpenDialog { title: Some(title.clone()), ..self.own };
+        #[cfg(windows)]
+        let this = Self { own, ..self };
+        #[cfg(not(windows))]
+        let this = self;
+        this.with(|d| d.set_title(title))
     }
     pub(crate) fn add_filter_nocase(self, name: impl Into<String>, exts: &[&str]) -> Self {
-        self.with(|d| d.add_filter_nocase(name, exts))
+        let name = name.into();
+        #[cfg(windows)]
+        let filter = Some((name.clone(), exts.iter().map(|e| (*e).to_owned()).collect()));
+        #[cfg(windows)]
+        let this = Self { own: lightcraft_cameras::open_dialog::OpenDialog { filter, ..self.own }, ..self };
+        #[cfg(not(windows))]
+        let this = self;
+        this.with(|d| d.add_filter_nocase(name, exts))
     }
     pub(crate) fn set_file_name(self, name: impl Into<String>) -> Self {
         self.with(|d| d.set_file_name(name))
@@ -391,6 +422,34 @@ impl FileDialog {
     }
     pub(crate) fn pick_folder(self) -> Option<std::path::PathBuf> {
         self.dialog.clone().pick_folder()
+    }
+    /// Choose what `kind` says to open: nothing when cancelled, and why not when what was chosen can't be opened. On
+    /// Windows that is LightCraft's own dialog: `rfd` takes files on a camera or phone, which have no path, for a
+    /// cancelled one.
+    pub(crate) fn open(self, kind: PickKind) -> Result<Vec<std::path::PathBuf>, lightcraft_ui_egui::pick::Unusable> {
+        #[cfg(windows)]
+        {
+            use lightcraft_cameras::open_dialog::{OpenKind, Opened};
+            use lightcraft_ui_egui::pick::Unusable;
+            let mut own = self.own.clone();
+            own.kind = match kind {
+                PickKind::Files => OpenKind::Files,
+                PickKind::Folder => OpenKind::Folder,
+                PickKind::File | PickKind::Save => OpenKind::File,
+            };
+            match own.show() {
+                Ok(Opened::Paths(paths)) => return Ok(paths),
+                Ok(Opened::Cancelled) => return Ok(Vec::new()),
+                Ok(Opened::NoPath) => return Err(Unusable::NoPath),
+                Ok(Opened::Failed(e)) => return Err(Unusable::Failed(e)),
+                Err(e) => log::warn!("the Open dialog couldn't be shown ({e}); trying another"),
+            }
+        }
+        Ok(match kind {
+            PickKind::Files => self.pick_files().unwrap_or_default(),
+            PickKind::Folder => self.pick_folder().into_iter().collect(),
+            PickKind::File | PickKind::Save => self.pick_file().into_iter().collect(),
+        })
     }
     pub(crate) fn save_file(self) -> Option<std::path::PathBuf> {
         self.dialog.clone().save_file()

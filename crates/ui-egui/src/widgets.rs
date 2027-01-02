@@ -581,6 +581,37 @@ pub(crate) const EDITED_DOT_RADIUS: f32 = 3.0;
 /// (issue #5674) that is also the header's accessible description ("Changed") and the automation widget
 /// `sectionEdited:<id>`.
 pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, edited: bool) -> (HitAreaOutput, Option<bool>) {
+    section_header_with_eye_label(ui, id, title, open, enabled, edited, None)
+}
+
+/// A section whose eye is always visible and reachable from the keyboard.
+pub(crate) fn section_header_with_eye(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: bool) -> (HitAreaOutput, Option<bool>) {
+    let label = crate::i18n::tr_format!("{title} — Show / hide", title = crate::i18n::tr(title));
+    section_header_impl(ui, id, title, open, Some(enabled), false, Some((label, 3.0)))
+}
+
+/// Like [`section_header`], with an eye that stays visible and reachable by Tab when given a label.
+pub(crate) fn section_header_with_eye_label(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    open: bool,
+    enabled: Option<bool>,
+    edited: bool,
+    eye_label: Option<String>,
+) -> (HitAreaOutput, Option<bool>) {
+    section_header_impl(ui, id, title, open, enabled, edited, eye_label.map(|label| (label, 0.0)))
+}
+
+fn section_header_impl(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    open: bool,
+    enabled: Option<bool>,
+    edited: bool,
+    labelled_eye: Option<(String, f32)>,
+) -> (HitAreaOutput, Option<bool>) {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let font = Tokens::role(ui, TypeRole::Title);
@@ -611,17 +642,15 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
         }
     }
     let mut toggled = None;
-    // shown while the pointer is anywhere on the header: `resp.hovered()` turns false as soon as the
-    // pointer is over the eye itself (the eye is on top), which hid the eye before it could be
-    // clicked (issue #316)
+    // Hover-only eyes respond to the entire header: `resp.hovered()` turns false as soon as the
+    // pointer is over the eye itself, which hid the eye before it could be clicked (issue #316).
     if let Some(on) = enabled
-        && (ui.rect_contains_pointer(r) || !on)
+        && (labelled_eye.is_some() || ui.rect_contains_pointer(r) || !on)
     {
         let eye = Rect::from_center_size(pos2(r.right() - 34.0, r.center().y), vec2(18.0, 18.0));
-        let er = HitArea::new(crate::i18n::tr("Show / hide").to_string(), ui.scope_id().with(("eye", id)))
-            .widget(format!("sectionEye:{id}"))
-            .selected(on)
-            .show_at(ui, eye);
+        let (label, padding) = labelled_eye.unwrap_or_else(|| (crate::i18n::tr("Show / hide").to_owned(), 0.0));
+        let er =
+            HitArea::new(label, ui.scope_id().with(("eye", id))).widget(format!("sectionEye:{id}")).selected(on).show_at(ui, eye.expand(padding));
         paint(ui.painter(), eye, Icon::Eye, if on { t.icon } else { t.text_disabled });
         if !on {
             ui.painter().line_segment([eye.left_bottom(), eye.right_top()], Stroke::new(1.5, t.text_disabled));

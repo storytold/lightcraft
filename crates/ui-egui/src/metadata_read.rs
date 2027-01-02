@@ -44,7 +44,12 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
             return;
         }
         // as the command: one undo step, the durable save, and no sidecar written for what was just read
-        let r = app.session.execute_fn(ID, |s| xmp::read_apply(s, files)).map_err(CommandError::from);
+        let r = app.session.execute_fn(ID, |s| {
+            // the interaction the call named may have ended while the files were read (issue #7246)
+            s.check_interaction_param(ID, &params)?;
+            xmp::read_apply(s, files)
+        });
+        let r = r.map_err(CommandError::from);
         app.after_command(ID, &params, &r);
         if let Err(e) = &r {
             app.toast_error(ctx, e.message.clone());
