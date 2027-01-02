@@ -204,8 +204,9 @@ impl MoveFs for RealFs {
         let mut f = partial_options().open(&partial)?;
         let copied = crate::import_move::copy_in_chunks(&mut from, &mut f)
             .inspect(|_| {
-                // it is the same file moved, so it keeps its date; a disk that refuses gives it its own, as in an import
-                let _ = checked.modified().and_then(|date| f.set_modified(date));
+                // it is the same file moved, so it keeps its date (read after the bytes: another program may have saved into
+                // it since); a disk that refuses gives it its own, as in an import
+                let _ = from.metadata().and_then(|of| of.modified()).and_then(|date| f.set_modified(date));
             })
             // after the bytes, so a read-only original can't stop the writes
             .and_then(|_| keep_permissions(&f, &checked))
