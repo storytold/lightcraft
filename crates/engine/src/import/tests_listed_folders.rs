@@ -248,10 +248,12 @@ fn an_import_after_a_review_trusts_the_folders_the_review_listed() {
     // (what the app does with the scan's output)
     s.import_probes = out.probes;
     let listed = out.listed;
+    let by_the_review = listed.asked.load(Relaxed);
+    assert_eq!(by_the_review, 1, "the review asks only about the photo with a sidecar in the listing, for its label");
 
     let mut job = ImportJob::new(&mut s, ImportOptions { mode: ImportMode::Add, ..ImportOptions::default() }).unwrap().with_listed(listed);
     let p = job.prepare(&selected, &AtomicBool::new(false));
-    assert_eq!(job.listed.asked.load(Relaxed), 1, "only the photo with a sidecar in the listing is asked about");
+    assert_eq!(job.listed.asked.load(Relaxed) - by_the_review, 1, "only the photo with a sidecar in the listing is asked about");
     let found = ratings(p);
     assert_eq!(found.len(), 200);
     assert_eq!(found.iter().filter(|(_, r)| r.is_some()).collect::<Vec<_>>(), [&("IMG_0003.jpg".to_string(), Some(4))]);

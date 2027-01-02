@@ -319,10 +319,16 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let holders = std::cell::OnceCell::new();
     let copies_by_original = std::cell::OnceCell::new();
     let mut skipped = Vec::new();
+    // Keep the command's original pairs intact for automation clients; the UI needs the kind separately.
+    let mut skipped_kinds = serde_json::Map::new();
+    let mut skip = |id: u64, reason: String, kind: &str| {
+        skipped.push(json!([id, reason]));
+        skipped_kinds.insert(id.to_string(), json!(kind));
+    };
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
         let Source::File { path } = &ph.source else {
-            skipped.push(json!([id.0, "not a file", "not a file"]));
+            skip(id.0, "not a file".into(), "not a file");
             continue;
         };
         if ph.kind != MediaKind::Raw || ph.format.eq_ignore_ascii_case("DNG") || ph.copy_of.is_some() {
@@ -333,7 +339,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 "already a DNG"
             };
-            skipped.push(json!([id.0, why, why]));
+            skip(id.0, why.into(), why);
             continue;
         }
         let copies = copies_by_original.get_or_init(|| {
@@ -350,24 +356,20 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         let group = converted_source_group(&ph, copies.get(&id).map_or(&[], Vec::as_slice));
         if let Some(p) = group.clone().find(|p| crate::media::uses_infrared(p, &p.develop)) {
             let name = p.copy_name.as_deref().unwrap_or(&p.file_name);
-            skipped.push(json!([
+            skip(
                 id.0,
                 format!(
                     "DNG cannot preserve the Infrared camera look on {name} (photo {}). Keep the original raw to retain the look, or turn off Infrared camera look before converting.",
                     p.id.0
                 ),
-                "infrared"
-            ]));
+                "infrared",
+            );
             continue;
         }
         // a measured look renders from the camera's own raw only: converted, the photo (or a virtual copy, which follows
         // it) would lose the look without a word
         if let Some(look) = group.clone().find_map(|p| crate::camera_looks::find(&p.develop.profile.id)) {
-            skipped.push(json!([
-                id.0,
-                format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name),
-                "measured look"
-            ]));
+            skip(id.0, format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name), "measured look");
             continue;
         }
         // (refused below, once the decoded raw says whether its camera has an offset)
@@ -415,11 +417,11 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 let out_ref = DngRef::new(&out);
                 // another photo uses it already
                 if reused && held_in_library(&out_ref) {
-                    skipped.push(json!([id.0, format!("its DNG {file_name} is already in the library"), "DNG in library"]));
+                    skip(id.0, format!("its DNG {file_name} is already in the library"), "DNG in library");
                     continue;
                 }
                 if reused && held_in_batch(&out_ref) {
-                    skipped.push(json!([id.0, format!("its DNG {file_name} is already taken by another photo in this batch"), "DNG in batch"]));
+                    skip(id.0, format!("its DNG {file_name} is already taken by another photo in this batch"), "DNG in batch");
                     continue;
                 }
                 // A record of only having browsed the DNG (Local) gives way to the photo that comes to its file, in
@@ -434,21 +436,21 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         .collect();
                     let local = s.catalog.local_records_of(&browsed);
                     if !local.kept.is_empty() {
-                        skipped.push(json!([
+                        skip(
                             id.0,
                             format!("its DNG {file_name} was rated, edited or put in an album while browsing it in Local: it was not taken"),
-                            "DNG in Local"
-                        ]));
+                            "DNG in Local",
+                        );
                         continue;
                     }
                     ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
                 }
                 let Some(output_hash) = info.content_hash.clone() else {
-                    skipped.push(json!([id.0, format!("its DNG {file_name} could not be verified"), "DNG not verified"]));
+                    skip(id.0, format!("its DNG {file_name} could not be verified"), "DNG not verified");
                     continue;
                 };
                 let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
-                relink_converted_source(group, &out, &file_name, &info, &mut ops);
+                relink_converted_source(s, group, &out, &file_name, &info, &mut ops);
                 // A physical Duplicate deliberately does not claim another import of the original.
                 if input_hash != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
                     ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
@@ -475,7 +477,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 } else {
                     e.replace(path.as_str(), "")
                 };
-                skipped.push(json!([id.0, e, kind]));
+                skip(id.0, e, &kind);
             }
         }
     }
@@ -493,7 +495,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     for (plan, stamp) in batch.iter_mut().zip(stamps) {
         let Some(output_stamp) = stamp.filter(|stamp| crate::import::copy_path_stamp(&plan.dng.path) == Some(*stamp)) else {
-            skipped.push(json!([plan.id.0, format!("{} changed before conversion could be committed", plan.dng.path), "DNG changed"]));
+            skip(plan.id.0, format!("{} changed before conversion could be committed", plan.dng.path), "DNG changed");
             continue;
         };
         for op in &plan.ops {
@@ -533,6 +535,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     result["converted"] = Value::Array(converted);
     result["skipped"] = Value::Array(skipped);
+    result["skippedKinds"] = Value::Object(skipped_kinds);
     Ok(result)
 }
 
@@ -614,12 +617,14 @@ fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> imp
 }
 
 fn relink_converted_source<'a>(
+    s: &Session,
     group: impl Iterator<Item = &'a Photo> + Clone,
     path: &str,
     file_name: &str,
     info: &crate::media::ProbeInfo,
     ops: &mut Vec<Op>,
 ) {
+    let mut folders = crate::sidecar::SameFolders::default();
     for copy in group.clone() {
         ops.push(Op::Relink {
             id: copy.id,
@@ -628,6 +633,7 @@ fn relink_converted_source<'a>(
             format: Some(info.format.clone()),
             kind: Some(info.kind),
         });
+        ops.extend(s.sidecar_unread_at(copy, path, &mut folders));
         ops.extend(content_facts_op(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
         ops.extend(fuji_recipe_op(copy, &info.meta));
@@ -637,7 +643,7 @@ fn relink_converted_source<'a>(
         }
     }
     // A lens lookup may obtain different facts from the converted file.
-    ops.extend(group.filter_map(clear_lens_miss));
+    ops.extend(group.filter_map(|p| clear_lens_miss(p, false)));
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -646,7 +652,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Convert to DNG",
         ["Photo"],
         None,
-        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed. Skip a photo if another photo (including a deleted one) already uses its DNG, or if the photo or a virtual copy sharing its source uses the Infrared camera look, a measured look or an exposure offset a DNG would lose. → {converted: [{id, path, original, reused}], skipped: [[id, reason, kind]] (`kind` is the same for every photo skipped for the same reason), warnings?: [[id, message]]}",
+        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed. Skip a photo if another photo (including a deleted one) already uses its DNG, or if the photo or a virtual copy sharing its source uses the Infrared camera look, a measured look or an exposure offset a DNG would lose. → {converted: [{id, path, original, reused}], skipped: [[id, reason]], skippedKinds: {id: kind} (keys are photo IDs as strings; `kind` is the same for every photo skipped for the same reason), warnings?: [[id, message]]}",
         has_selection,
         convert
     )]
@@ -1288,7 +1294,7 @@ pub(crate) fn superseded_read_ops(
     let device = &without_film_gear(info, family.iter().map(|c| &c.meta).chain(root.map(|root| &root.meta)));
     let same_bytes: Vec<_> = family.into_iter().filter(|c| info.content_hash.is_some() && hash_after(c, info) == c.content_hash.as_deref()).collect();
     let shared = shared_names(root, same_bytes.iter().filter(|c| chosen(c.id)).map(|c| &c.meta).collect());
-    let mut lookup = Vec::new();
+    let mut lookup_changed = false;
     for c in &same_bytes {
         let metadata = if chosen(c.id) {
             fill_missing_meta_for(c.id, c, device, false, take_names.then_some(NameRule::File), false)
@@ -1297,15 +1303,16 @@ pub(crate) fn superseded_read_ops(
             let names = take_names && take_source_names(&mut meta, &device.meta, lens_chosen(c), NameRule::Shared(&shared));
             names.then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
-        if lookup_meta_changed(c, &metadata) {
-            lookup.push(c.id);
-        }
+        lookup_changed |= lookup_meta_changed(c, &metadata);
         if !metadata.is_empty() {
             changed.push(c.id);
             ops.extend(metadata);
         }
     }
-    ops.extend(clear_lens_stamps(cat, lookup));
+    if lookup_changed {
+        // The winning reload already established the merge flag for these bytes.
+        ops.extend(file_family(cat, ph.id).into_iter().filter_map(|id| clear_lens_miss(cat.photo(id)?, true)));
+    }
     take_names && !shared.is_empty() && !same_bytes.is_empty()
 }
 
@@ -1345,7 +1352,7 @@ pub(super) fn reload_ops_for_targets(
 ) -> bool {
     let Some(ph) = cat.photo(id) else { return false };
     let mut lookup_changed = false;
-    let mut clear_misses = Vec::new();
+    let mut probed = Vec::new();
     // Only current same-file family members share a probe.
     let targets: Vec<_> =
         targets.into_iter().filter_map(|target| Some((cat.photo(target.id)?, target))).filter(|(c, _)| shares_reload_source(c, ph)).collect();
@@ -1386,7 +1393,7 @@ pub(super) fn reload_ops_for_targets(
         let wb = reload_wb_op(c, info, camera, true);
         let lens = lens_ops(c.id, c, info);
         lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
-        clear_misses.extend(clear_lens_miss(c));
+        probed.push(c);
         let before = ops.len();
         let content = content_op(c.id, c, info).map(|op| super::missing::keep_stamp(op, c, held)).filter(|op| !(held && restates(c, op)));
         ops.extend(content.into_iter().chain(metadata).chain(lens).chain(wb));
@@ -1396,8 +1403,11 @@ pub(super) fn reload_ops_for_targets(
     }
     // A changed lookup input makes every remembered miss for this read's file stale.
     // Clearing the stamp alone does not count as reloading a photo.
-    if lookup_changed {
-        ops.extend(clear_misses);
+    for p in probed {
+        let checked = super::lens_refresh::reloaded_check(&p.lens_checked, info.panorama, lookup_changed);
+        if checked != p.lens_checked {
+            ops.push(Op::SetLensChecked { id: p.id, checked });
+        }
     }
     !shared.is_empty()
 }
@@ -1473,11 +1483,11 @@ pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl Int
 /// Drop remembered misses for these exact photos, keeping pending database replacements.
 pub(crate) fn clear_lens_misses(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
     let mut seen = std::collections::HashSet::new();
-    ids.into_iter().filter(|id| seen.insert(*id)).filter_map(|id| clear_lens_miss(cat.photo(id)?)).collect()
+    ids.into_iter().filter(|id| seen.insert(*id)).filter_map(|id| clear_lens_miss(cat.photo(id)?, false)).collect()
 }
 
-fn clear_lens_miss(p: &lightcraft_catalog::Photo) -> Option<Op> {
-    let checked = super::lens_refresh::without_lens_miss(&p.lens_checked)?;
+fn clear_lens_miss(p: &lightcraft_catalog::Photo, same_bytes: bool) -> Option<Op> {
+    let checked = super::lens_refresh::without_lens_miss(&p.lens_checked, same_bytes)?;
     Some(Op::SetLensChecked { id: p.id, checked })
 }
 
@@ -1533,6 +1543,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.content_hash = q.content_hash.map(|h| format!("{h}:dup{}", new.0));
         q.copy_of = None;
         q.copy_name = None;
+        // (no sidecar is copied: one that is beside the new file was never read)
+        q.sidecar_read_profile = Some(crate::sidecar::sidecar_read(&ph).map_or(crate::sidecar::NONE_READ, |(profile, _)| profile).to_string());
         // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
         q.deleted_at = q.deleted.then(|| (s.clock)());
         q.history.clear();

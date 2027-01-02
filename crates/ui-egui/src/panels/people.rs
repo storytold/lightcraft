@@ -68,6 +68,52 @@ pub(super) fn fit(painter: &egui::Painter, text: &str, font: egui::FontId, max_w
     (1..chars.len()).rev().map(|n| chars[..n].iter().collect::<String>() + "…").find(|s| width(s) <= max_w).unwrap_or_else(|| "…".to_string())
 }
 
+/// How wide the Sort menu in the header is, and the least it narrows to in a narrow window (its choice is then cut
+/// short with "…").
+const SORT_W: f32 = 150.0;
+const SORT_MIN_W: f32 = 80.0;
+/// The room between the Sort menu's label and the menu.
+const SORT_LABEL_GAP: f32 = 8.0;
+/// The room the header keeps before the Sort menu.
+const SORT_GAP: f32 = 12.0;
+/// The way back to a person: the room before it, and how wide it is with its arrow alone.
+const CHIP_GAP: f32 = 14.0;
+const CHIP_MIN_W: f32 = 44.0;
+/// The least of a name (the source's, the person's) worth showing before its "…".
+const NAME_MIN_W: f32 = 24.0;
+
+/// The Sort menu in the header, at `rect`: the Named People cards by the most photos or by name (`people.sort`). With
+/// `labelled` its label "Sort" is to its left; without, assistive technology still names it so. Where it starts, label
+/// included.
+fn sort_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, labelled: bool) -> f32 {
+    use crate::state::PeopleSort;
+    use craft::ui::contract::{Bind, Entry};
+    use craft::ui::pickers::Select;
+    let current = app.ui.people_sort;
+    let entries = [
+        Entry::new(PeopleSort::Photos, crate::i18n::tr("Most photos first").to_string()),
+        Entry::new(PeopleSort::Name, crate::i18n::tr("By name").to_string()),
+    ];
+    let t = Tokens::get(ui.ctx());
+    // (the menu's name is its visible label)
+    let label = crate::i18n::tr("Sort");
+    let left = if labelled {
+        ui.painter()
+            .text(pos2(rect.left() - SORT_LABEL_GAP, rect.center().y), Align2::RIGHT_CENTER, label, Tokens::role(ui, TypeRole::Body), t.text_dim)
+            .left()
+    } else {
+        rect.left()
+    };
+    let shown = Select::new(label, Bind::given(current), &entries).id_salt("people:sort").show_at(ui, rect);
+    if super::detail::host::live(ui) {
+        crate::widgets::register_response("people:sort", shown.response.rect, &shown.response);
+        if let Some(by) = shown.events.committed().filter(|by| **by != current) {
+            let _ = app.run("people.sort", json!({"by": by.as_str()}));
+        }
+    }
+    left
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(name) = app.ui.person_page.clone() {
         return super::person::show(app, ui, &name);
@@ -75,26 +121,44 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
     let thumb = app.ui.thumb_size;
-    let people = app.caches.people(&app.session);
+    let people = app.caches.people_sorted(&app.session, app.ui.people_sort);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
-    let title = ui.painter().text(
-        pos2(head.left() + PAD, head.center().y),
-        Align2::LEFT_CENTER,
-        crate::i18n::tr("Named People"),
-        Tokens::role(ui, TypeRole::Heading),
-        t.text,
-    );
-    // the source they come from, when the view shows a part of the library (an album, a folder, Picks…)
+    let width_of =
+        |ui: &egui::Ui, text: &str| ui.painter().layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Body), Color32::WHITE).size().x;
+    let count = people.len().to_string();
+    let sort_right = head.right() - PAD - width_of(ui, &count) - 12.0;
+    // a long translated title is cut short before the menu at its narrowest; assistive technology gets all of it
+    let name = crate::i18n::tr("Named People");
+    let title_left = head.left() + PAD;
+    let painted = fit(ui.painter(), name, Tokens::role(ui, TypeRole::Heading), sort_right - SORT_MIN_W - SORT_GAP - title_left);
+    let cut = painted != name;
+    let title = ui.painter().text(pos2(title_left, head.center().y), Align2::LEFT_CENTER, painted, Tokens::role(ui, TypeRole::Heading), t.text);
+    let says = ui.interact(title, egui::Id::unique("people-title"), Sense::hover());
+    says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
+    crate::widgets::register_response("people:title", title, &says);
+    if cut {
+        says.on_hover_text(name);
+    }
+    let last = app.ui.last_person.clone().filter(|n| people.iter().any(|p| &p.name == n));
     let narrowed = app.session.people_follow_source();
-    let title = if narrowed {
-        let source = fit(ui.painter(), &crate::i18n::source_title(&app.session), Tokens::role(ui, TypeRole::Body), 260.0);
-        let r = ui.painter().text(
-            pos2(title.right() + 8.0, head.center().y),
-            Align2::LEFT_CENTER,
-            format!("· {source}"),
-            Tokens::role(ui, TypeRole::Body),
-            t.text_dim,
-        );
+    // the least room the source and the way back need (a little of the source's name, the chip's arrow)
+    let dot_w = width_of(ui, "· ");
+    let chip_room = if last.is_some() { CHIP_GAP + CHIP_MIN_W } else { 0.0 };
+    let source_room = if narrowed { 8.0 + dot_w + NAME_MIN_W + 8.0 } else { 0.0 };
+    // the Sort menu, left of the count (`people.sort`), makes that room in a narrow window: it goes without its label,
+    // then narrows
+    let sort_room = sort_right - SORT_GAP - title.right() - source_room - chip_room;
+    let labelled = sort_room >= SORT_W + SORT_LABEL_GAP + width_of(ui, crate::i18n::tr("Sort"));
+    let sort_w = sort_room.clamp(SORT_MIN_W, SORT_W);
+    let sort_rect = Rect::from_min_size(pos2(sort_right - sort_w, head.center().y - 12.0), vec2(sort_w, 24.0));
+    let sort_left = sort_menu(app, ui, sort_rect, labelled);
+    // the source they come from, when the view shows a part of the library (an album, a folder, Picks…): left out when
+    // none of its name fits
+    let source_max = (sort_left - SORT_GAP - (title.right() + 8.0) - chip_room).min(260.0);
+    let title = if narrowed && source_max >= dot_w + NAME_MIN_W {
+        let source = fit(ui.painter(), &format!("· {}", crate::i18n::source_title(&app.session)), Tokens::role(ui, TypeRole::Body), source_max);
+        let r =
+            ui.painter().text(pos2(title.right() + 8.0, head.center().y), Align2::LEFT_CENTER, source, Tokens::role(ui, TypeRole::Body), t.text_dim);
         crate::widgets::register(ui, "people:source", r);
         ui.interact(r, egui::Id::unique("people-source"), Sense::hover())
             .on_hover_text(crate::i18n::tr("The people in the photos this view shows. Choose All Photos to see everyone."));
@@ -102,12 +166,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else {
         title
     };
-    // the person page last left (a face opened from it, or its back button): one click returns to it
-    if let Some(last) = app.ui.last_person.clone().filter(|n| people.iter().any(|p| &p.name == n)) {
-        let label = fit(ui.painter(), &last, Tokens::role(ui, TypeRole::Body), 224.0);
-        let width = ui.painter().layout_no_wrap(label.clone(), Tokens::role(ui, TypeRole::Body), Color32::WHITE).size().x + 44.0;
-        let r = Rect::from_min_size(pos2(title.right() + 14.0, head.center().y - 12.0), vec2(width, 24.0));
-        let back = Button::new(label)
+    // the person page last left (a face opened from it, or its back button): one click returns to it. Its label gives way
+    // first; where not even the arrow fits, there is none (half the gap before the menu is slack for rounding)
+    let chip_left = title.right() + CHIP_GAP;
+    if let Some(last) = last.filter(|_| chip_left + CHIP_MIN_W <= sort_left - SORT_GAP / 2.0) {
+        let label_room = (sort_left - SORT_GAP - chip_left - CHIP_MIN_W).clamp(0.0, 224.0);
+        let label = if label_room < NAME_MIN_W { String::new() } else { fit(ui.painter(), &last, Tokens::role(ui, TypeRole::Body), label_room) };
+        let width = width_of(ui, &label) + CHIP_MIN_W;
+        let r = Rect::from_min_size(pos2(chip_left, head.center().y - 12.0), vec2(width, 24.0));
+        // (named by the whole name, also when the label is cut short or left out)
+        let back = Button::new(last.clone())
+            .painted(label)
             .id_salt("people:last")
             .variant(craft::theme::Variant::GHOST)
             .trailing_icon(IconSpec::glyph(&super::detail::host::IconGlyph(crate::icons::Icon::ChevronRight)))
@@ -120,13 +189,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
         }
     }
-    ui.painter().text(
-        pos2(head.right() - PAD, head.center().y),
-        Align2::RIGHT_CENTER,
-        people.len().to_string(),
-        Tokens::role(ui, TypeRole::Body),
-        t.text_dim,
-    );
+    ui.painter().text(pos2(head.right() - PAD, head.center().y), Align2::RIGHT_CENTER, count, Tokens::role(ui, TypeRole::Body), t.text_dim);
     // until face recognition is set up: what it takes, and a button that does the next step
     super::faces::setup_banner(app, ui);
     // the filters narrowing the list (a date, a keyword…), removable here

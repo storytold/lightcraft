@@ -60,10 +60,10 @@ pub fn load_vec_pair(
 }
 
 /// The denoised camera RGB of `raw` from its cached product, as the plain development would have it: the default
-/// crop, and `factor` × `factor` blocks averaged into one pixel when the plain one was binned. Unbinned twins are
-/// already RGB (cell-protected by the product), so highlight reconstruction on them is value-based; binned twins
-/// still share the block clip mask with the plain development. `None` when the product is missing, damaged, made
-/// from something else or not the size of this raw's active area.
+/// crop, and `factor` × `factor` blocks averaged into one pixel when the plain one was binned. Highlight reconstruction
+/// is value-based for unbinned Bayer twins, whose product may protect clipped cells. Unbinned X-Trans twins and
+/// binned twins share the clip mask of the plain development. `None` when the product is missing, damaged, made from
+/// something else or not the size of this raw's active area.
 fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, factor: usize) -> Option<Rgb32f> {
     use lightcraft_denoise::product::{self, Window};
     let a = raw.active_area;
@@ -159,6 +159,9 @@ fn load_bytes_now(
         // Embedded lens corrections are applied by the pipeline ("Enable Profile Corrections"), not baked in
         // (removed before the camera look's binned sensor proxy too, which needs an empty `OpcodeList3`).
         let info = raw.info();
+        // (a smaller copy's size is its own; the picture's is the main image's)
+        let main = if used_reduced { lightcraft_raw::probe_info(&bytes).ok().map(|main| main.developed_size()) } else { Some(info.developed_size()) };
+        let decoded_size = main.map(|size| upright(size, raw.orientation));
         let lens = crate::lens_profiles::for_raw(&info, || lightcraft_meta::extract(&bytes));
         // the camera look is fitted with the profile the render applies: one chosen by hand over one looked up here, as a
         // looked-up one would be (the share its camera JPEG shows); a file's own correction is what that JPEG shows, so
@@ -236,7 +239,8 @@ fn load_bytes_now(
             None => None,
         };
         let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
-        let use_twin_mask = binned.is_some();
+        // (an X-Trans product is demosaiced like the plain picture, from a mosaic with the same clipped samples)
+        let use_twin_mask = binned.is_some() || raw.cfa.as_ref().is_some_and(crate::denoise::is_xtrans);
         let (img, clip_mask) = match binned {
             Some((img, mask)) => (img, Some(mask)),
             None => {
@@ -267,9 +271,10 @@ fn load_bytes_now(
         };
         // camera RGB → what the pipeline takes: clipped highlights rebuilt, white balance and the colour model applied,
         // fitted to `max_edge` and upright (the same for the plain and the denoised picture)
-        // Unbinned denoised twins are already RGB (the product's cell-protected representation). The
+        // Unbinned denoised Bayer twins are already RGB (the product's cell-protected representation). The
         // ordinary demosaic's sensor mask does not describe them; applying it would put Bayer-pattern
-        // colour into a uniform protected cell. Binned twins keep the existing block mask.
+        // colour into a uniform protected cell. Unbinned X-Trans twins use the sensor mask, and binned twins use
+        // the block mask of the plain development.
         let finish = |mut img: Rgb32f, use_mask: bool| {
             let mut stages = vec![("develop", t0.elapsed())];
             stages.push(("transform", t0.elapsed()));
@@ -322,8 +327,8 @@ fn load_bytes_now(
             .flatten()
             .map(Arc::new);
         let local_tone = local_tone(&raw);
-        // From process V18 a curve-less imported profile or an edited DNG that skipped the preview
-        // fit uses the default curve, shifted by the camera's measured exposure offset.
+        // From process V22 a curve-less imported profile or an edited DNG that skipped the preview
+        // fit (that one from V18) uses the default curve, shifted by the camera's measured exposure offset.
         let (make, model) = (raw.metadata.make.as_deref().unwrap_or(""), raw.metadata.model.as_deref().unwrap_or(""));
         let default_tone = dcp
             .map_or(edited_dng_preview, |p| p.color.profile.tone_curve.is_none())
@@ -352,6 +357,7 @@ fn load_bytes_now(
                 camera_rgb,
                 camera_tone_rgb,
                 default_tone,
+                fit_discarded: edited_dng_preview && default_tone.is_some(),
                 default_tone_later,
                 mattes,
                 local_tone,
@@ -359,9 +365,11 @@ fn load_bytes_now(
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
                 native_size: None,
+                decoded_size,
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
                 alpha: None,
+                embedded_preview: false,
             },
             used_reduced,
         ));
@@ -369,6 +377,7 @@ fn load_bytes_now(
     let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
     drop(bytes);
     let orientation = Orientation::from_exif(d.orientation);
+    let decoded_size = Some(upright((d.source_width as usize, d.source_height as usize), orientation));
     let (img, alpha) = d.into_working_with_alpha();
     // Decoder fits can bring opaque samples back just below 1.0. Keep a plane only
     // when the source has actual transparency, and fit and orient it with the pixels.
@@ -378,7 +387,12 @@ fn load_bytes_now(
         Arc::new(a.into_oriented(orientation))
     });
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok((img.into_oriented(orientation), None, SourceInfo { alpha, ..SourceInfo::default() }, false))
+    Ok((img.into_oriented(orientation), None, SourceInfo { alpha, decoded_size, ..SourceInfo::default() }, false))
+}
+
+/// A stored picture's size once it is turned the way its orientation says.
+fn upright((w, h): (usize, usize), orientation: Orientation) -> (usize, usize) {
+    if orientation.swaps_axes() { (h, w) } else { (w, h) }
 }
 
 /// Which white-balance scale a raw is edited on, decided from the file alone, the way the catalog decides it from

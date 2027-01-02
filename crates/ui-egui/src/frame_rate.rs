@@ -109,10 +109,10 @@ pub fn show(ctx: &egui::Context, app: &LightcraftApp) {
     let discarded_s: u64 = recent.iter().map(|f| f.discarded).sum();
     let window = app.renderer.textures.get(&Slot::Region);
     let mem = lightcraft_engine::gpu::memory();
-    // (`ready` first: `available` would wait for a device still being created)
+    // (`ready` first: `in_use` would wait for a device still being created)
     let device = match lightcraft_engine::gpu::unavailable_reason() {
         Some(why) => format!("off ({why})"),
-        None if lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available() => {
+        None if lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::in_use() => {
             lightcraft_engine::gpu::adapter_name().unwrap_or_else(|| "on".into())
         }
         None => "starting…".into(),

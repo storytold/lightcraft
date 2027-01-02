@@ -69,6 +69,8 @@ impl Default for MediaCache {
             thumbs: Lru::new(THUMB_SOURCE_BYTES.min(budget)),
             previews: Vec::new(),
             unmeasurable_scans: HashMap::new(),
+            shapes: HashMap::new(),
+            built_shapes: Default::default(),
             full: Vec::new(),
             wb_held: None,
             profiles_key: None,
@@ -168,8 +170,17 @@ impl MediaCache {
         }
     }
 
-    /// Forget every decoded source (photo ids changed meaning, e.g. another library was opened).
+    /// Forget every decoded source and what it told of its file (photo ids changed meaning, e.g. another library was
+    /// opened).
     pub fn clear_sources(&mut self) {
+        self.clear_pixels();
+        self.shapes.clear();
+        // (a build still running keeps the old one: its photo ids may be another library's)
+        self.built_shapes = Default::default();
+    }
+
+    /// Forget every decoded source, for the same photos: what the decodes told of their files still holds.
+    pub(crate) fn clear_pixels(&mut self) {
         self.settings_hashes = SettingsHashes::default();
         self.thumbs = Lru::new(THUMB_SOURCE_BYTES.min(self.budget));
         self.previews.clear();
@@ -408,6 +419,41 @@ impl MediaCache {
         Some((s.info_or(header), s.from_proxy))
     }
 
+    /// Whether photo `p`'s original decoded to another shape than its stored size, until its file changes. (Of
+    /// a preview-only raw only the last decode counts: its embedded previews may be trimmed in different ways.)
+    pub(crate) fn decoded_shape_differs(&self, p: &Photo) -> bool {
+        let Some(known) = self.shapes.get(&p.id) else { return false };
+        let known = known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = if p.preview_only.is_some() { known.shapes.len().saturating_sub(1) } else { 0 };
+        known.shapes.iter().skip(first).any(|(shape, _)| !shape.fits((p.width as usize, p.height as usize), p.develops_raw()))
+    }
+
+    /// Photo `id`'s original decoded to `shape`.
+    pub(super) fn learn_shape(&mut self, id: PhotoId, shape: super::DecodedShape) {
+        let mut known = self.shapes.entry(id).or_default().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        known.shapes.retain(|(k, _)| *k != shape);
+        known.shapes.push((shape, lightcraft_preview::next_tick()));
+    }
+
+    /// `copy` is a new virtual copy of photo `source`: what is known of their file goes for it too.
+    pub(crate) fn inherit_shapes(&mut self, copy: PhotoId, source: PhotoId) {
+        if let Some(known) = self.shapes.get(&source).cloned() {
+            self.shapes.insert(copy, known);
+        }
+    }
+
+    /// No other photo needs what is kept of photo `id`'s earlier file: its render jobs under way remove that too.
+    pub(super) fn drop_earlier(&self, id: PhotoId) {
+        if let Some(known) = self.shapes.get(&id) {
+            known.lock().unwrap_or_else(std::sync::PoisonError::into_inner).droppable = true;
+        }
+    }
+
+    /// What tells a render job of photo `p` that its file is another ([`super::ShapeWatch`]).
+    pub(super) fn shape_watch(&mut self, p: &Photo, read: crate::cmd::reload::ReadWatch) -> super::ShapeWatch {
+        super::ShapeWatch::new(p, self.shapes.entry(p.id).or_default().clone(), read)
+    }
+
     pub fn insert(&mut self, id: PhotoId, level: SourceLevel, img: Arc<Rgb32f>) {
         self.insert_source(id, level, DecodedSource::new(img, None));
     }
@@ -473,6 +519,9 @@ impl MediaCache {
         if !img.fits_profiles(profiles) {
             return false;
         }
+        if let Some(shape) = img.shape() {
+            self.learn_shape(id, shape);
+        }
         let tick = lightcraft_preview::next_tick();
         match level {
             SourceLevel::Thumb => {
@@ -515,8 +564,30 @@ impl MediaCache {
         true
     }
 
-    /// Forget a photo's decoded sources (e.g. after its file changed).
+    /// Forget a photo's decoded sources and what they told of its file, after that changed.
     pub fn forget(&mut self, id: PhotoId) {
+        self.shapes.remove(&id);
+        self.forget_pixels(id);
+    }
+
+    /// [`Self::forget`] for a photo whose file was read again and is still the one the catalog has. A build planned before
+    /// goes on with that file ([`super::ShapeWatch::reads_now`]), so what is learnt of it from now on must reach its jobs:
+    /// they, and the virtual copies, keep what they share. (With none of them left it goes, as in [`Self::forget`].)
+    pub(crate) fn forget_read(&mut self, id: PhotoId) {
+        if let Some(known) = self.shapes.get(&id) {
+            if Arc::strong_count(known) > 1 {
+                *known.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+            } else {
+                self.shapes.remove(&id);
+            }
+        }
+        self.forget_pixels(id);
+    }
+
+    /// Forget a photo's decoded sources because the same file is decoded differently from now on, with another lens
+    /// profile say. Its shape stays known: a crop made before the next decode warns too
+    /// ([`crate::Session::stored_shape_is_wrong`]).
+    pub(crate) fn forget_pixels(&mut self, id: PhotoId) {
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
         self.unmeasurable_scans.remove(&id);
