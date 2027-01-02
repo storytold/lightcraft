@@ -2095,12 +2095,34 @@ fn sidecar_contents(
     Ok((fresh, false, Some(b)))
 }
 
-/// Key of the stem sidecar a file maps to: case-insensitive, and in a Windows path ([`windows_style`]) `\` and `/`
-/// are one separator, as a library can hold one folder spelled both ways (a Windows import and a folder
+/// Whether folders that differ only in letter case count as one, as on the usual disks of Windows and macOS. The disk is
+/// not asked: a library can hold millions of photos. On a case-sensitive disk there, a file can still miss its stem
+/// sidecar to one in the other folder; telling them apart on a usual disk would let two files write one sidecar.
+/// The opposite limit is on Linux: on a mount that ignores letter case, one folder spelled two ways counts as two.
+const ONE_FOLDER_IN_ANY_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Key of the stem sidecar a file maps to: its name in any letter case, and its folder as spelled, except on Windows and
+/// macOS, where `DCIM` and `dcim` count as one. In a Windows path (a drive or a UNC share) they do everywhere, and `\`
+/// and `/` are one separator, as a library can hold one folder spelled both ways (a Windows import and a folder
 /// synchronization; issue #4466), and files that share a stem must share a key whatever their spelling. A POSIX
 /// path keeps a `\` as the character it is there: part of a name, not a separator (review of #4467).
 pub(crate) fn stem_key(original: &str) -> String {
-    sidecar_path(&separators_folded(original), SidecarNaming::Stem).to_string_lossy().to_lowercase()
+    let mut key = sidecar_path(&separators_folded(original), SidecarNaming::Stem).to_string_lossy().into_owned();
+    fold_key_case(&mut key, ONE_FOLDER_IN_ANY_CASE || windows_style(original));
+    key
+}
+
+/// Lower-case the file name of stem key `key`, and with `folders` its folders too.
+fn fold_key_case(key: &mut String, folders: bool) {
+    let from = if folders { 0 } else { key.rfind('/').map_or(0, |slash| slash.saturating_add(1)) };
+    if key.is_ascii() {
+        if let Some(part) = key.get_mut(from..) {
+            part.make_ascii_lowercase();
+        }
+    } else {
+        let part = key.split_off(from);
+        key.push_str(&part.to_lowercase());
+    }
 }
 
 /// A path written the Windows way: a drive (`C:\`, `C:/`) or a UNC share (`\\server`, or `//server` spelled with a `\`
@@ -2143,8 +2165,8 @@ fn stem_key_into(key: &mut String, original: &str) {
     match plain_cut(key) {
         Some(cut) => {
             key.truncate(cut);
-            key.make_ascii_lowercase();
             key.push_str(".xmp");
+            fold_key_case(key, ONE_FOLDER_IN_ANY_CASE || windows_style(original));
         }
         None => {
             key.clear();
@@ -2482,21 +2504,32 @@ impl StemRivals {
         }
     }
 
-    pub(crate) fn plan(&mut self, path: &str, kind: MediaKind) {
-        self.planned.entry(stem_key(path)).or_default().insert((rank_of(path, kind, u64::MAX), identity_of(path)));
+    pub(crate) fn plan(&mut self, path: &str) {
+        self.planned.entry(stem_key(path)).or_default().insert((rank_of(path, predicted_kind(path), u64::MAX), identity_of(path)));
     }
 
-    pub(crate) fn consume(&mut self, path: &str, kind: impl FnOnce() -> MediaKind) {
+    pub(crate) fn consume(&mut self, path: &str) {
         if self.planned.is_empty() {
             return;
         }
         if let std::collections::hash_map::Entry::Occupied(mut entry) = self.planned.entry(stem_key(path)) {
-            entry.get_mut().remove(&(rank_of(path, kind(), u64::MAX), identity_of(path)));
+            entry.get_mut().remove(&(rank_of(path, predicted_kind(path), u64::MAX), identity_of(path)));
             if entry.get().is_empty() {
                 entry.remove();
             }
         }
     }
+}
+
+/// Rank from the original's extension before probing it. Sidecar ranking only distinguishes
+/// raws from other media, including raws whose file probe can read only the embedded preview.
+fn predicted_kind(path: &str) -> MediaKind {
+    let ext = Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let raw = [
+        "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "orf", "ori", "rw2", "rwl", "raw", "pef", "srw", "iiq", "crw", "mrw", "x3f",
+        "kdc", "mos", "erf", "3fr", "fff", "mef",
+    ];
+    if raw.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)) { MediaKind::Raw } else { MediaKind::Image }
 }
 
 /// Which of the files an import is adding may read the shared stem sidecar (`IMG_0001.xmp`) of

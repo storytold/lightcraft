@@ -1593,8 +1593,33 @@ impl ImportJob {
         Ok(false)
     }
 
+    /// Tell the job every file it will be given, before the first of several [`ImportJob::prepare_files`]: a JPEG then
+    /// leaves the shared stem sidecar to its raw in a later batch. What is a raw goes by the file extension, as in a
+    /// Lightroom import: a JPEG also leaves the sidecar to a later raw that turns out to be unreadable.
+    pub fn plan_stems(&mut self, files: &[String]) {
+        use std::collections::hash_map::Entry;
+        // (only files that share a stem are kept)
+        let mut first: HashMap<String, Option<&str>> = HashMap::new();
+        for file in files {
+            match first.entry(crate::sidecar::stem_key(file)) {
+                Entry::Vacant(entry) => {
+                    entry.insert(Some(file.as_str()));
+                }
+                Entry::Occupied(mut entry) => {
+                    for path in entry.get_mut().take().into_iter().chain([file.as_str()]) {
+                        self.stem_rivals.plan(path);
+                    }
+                }
+            }
+        }
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
+        // (from here they are ranked as what they turn out to be)
+        for file in &files {
+            self.stem_rivals.consume(file);
+        }
         self.prepare_catalog_files(files, &Default::default(), cancel)
     }
 

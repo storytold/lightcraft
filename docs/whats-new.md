@@ -71,8 +71,10 @@
 ### Paired JPEGs no longer take their raw's sidecar during import
 - When importing a folder containing RAW+JPEG pairs with a shared `<name>.xmp` sidecar, a JPEG that landed at the end
   of a background import batch could claim the sidecar before its raw was read in the next batch, taking the raw's
-  rating, metadata and edits. Background imports now keep files that share a name in the same batch so the raw always
-  keeps the shared sidecar (#7748).
+  rating, metadata and edits. Background imports now look at the whole list of files first, so the raw keeps the shared
+  sidecar wherever it is in the list (#7748).
+- On Linux, a raw and a JPEG of one name in two folders that differ only in letter case, such as `DCIM` and `dcim`, now
+  each keep their own `<name>.xmp`.
 
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
