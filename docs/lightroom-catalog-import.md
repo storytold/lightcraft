@@ -71,14 +71,41 @@ Missing originals remain catalogued for relinking, count as added records and ar
 separately from failures reading files that are present. Known-missing originals are not probed
 again. Previously browsed Local records join All Photos even when their originals are offline;
 their promotion is counted once and undone together with the catalog import.
-An image whose file, folder or root folder record is gone from the catalog, or whose original path
-is empty (Lightroom leaves these behind and ignores them), is skipped together with its virtual
-copies instead of failing the whole import. The result lists them as data (`skipped`: each
-image id with its reason, `missingFile`, `missingFolder`, `missingRoot`, `incompletePath` or
-`masterSkipped`), also in `library.inspectLightroom`, and the desktop result window says how many in the UI language.
+One bad record costs that record, not the import (issue #1588). An image whose file, folder or root folder
+record is gone from the catalog, or whose original path is empty, is skipped together with its virtual copies, and
+so is a virtual copy whose master is not in the catalog: these records are incomplete (Lightroom leaves them behind
+and ignores them). So are the contradictory records of a damaged catalog: images that repeat another image's
+id, and a virtual copy whose master is itself a virtual copy. Of the images with one id, the first original that can
+be imported keeps it (its file, folder and root folder records are there and its file is of a type LightCraft reads),
+else the first virtual copy of such an original, else the first image. The others are left out before anything else
+looks at them, wherever they are in the catalog, so they can't take its records or virtual copies with them; they are
+left out even when the image that keeps the id is itself skipped. An image whose own id is not a whole number (a fraction such as 1.5, text, or NULL
+where the table does not number its rows itself) or does not fit in 64 bits is left out the same way: it is not
+image 1 or image 0, so it takes none of their records.
+The result lists them as data (`skipped`: each image id with its reason,
+`missingFile`, `missingFolder`, `missingRoot`, `incompletePath`, `masterSkipped`, `missingMaster`,
+`masterIsCopy`, `duplicateId` or `invalidId`; the image id is `null` for `invalidId`), also in
+`library.inspectLightroom`, and the desktop result window says how many in the UI language (one line for
+incomplete records, one for contradictory ones, one for damaged ids).
 A `rootFile`, `folder` or `rootFolder` that is not a whole number (NULL, text or a fraction) names no record, so its
 image is skipped with the same reasons; it does not resolve to the record whose id is 0 (or 1 for 1.5) and merge
 into that record's photo.
+A keyword or collection
+hierarchy that loops, or is nested more than 64 levels deep, is cut with a warning instead of failing the import:
+a loop is cut once, at its oldest keyword or collection (the lowest id), which is imported at the top level, so all
+photos' keywords in it are paths in one tree; a keyword nested too deep keeps the 64 levels nearest to it. A capture time that isn't a
+date, including an impossible one such as 2026-02-30, is left out with a warning naming the image, which imports
+without it. Such a time an earlier release stored on a library photo is cleared on reimport (with a warning when the
+catalog has no time for the photo), a new virtual copy doesn't inherit it, and undoing the import puts it back.
+
+A catalog that can't be read at all still fails the import, before any photo is imported, with an error that
+names the file and says what is wrong, not "invalid parameters": "the Lightroom catalog … can't be read: …" (it
+is missing, not allowed, too large, too short to be a database, or changed while it was read, or a table
+it needs is past an import limit), "the Lightroom catalog … is damaged: …" (the
+database or its write-ahead log is broken, or a table every catalog has — `AgLibraryRootFolder`,
+`AgLibraryFolder`, `AgLibraryFile`, `Adobe_images` — can't be read), or "… is not a Lightroom Classic catalog
+(or is damaged): it has no … table". A library import index (`Interop/lightroom-index.json`) that can't be read
+is an error naming that file. These are `ErrorKind::Other`; a cancelled import stays `Cancelled`.
 Virtual copies count as added records too; reimport reports zero additions when all
 records already exist. Existing LightCraft
 edits are preserved by default; `updateExisting=true` explicitly replaces them. Persistent import
@@ -98,7 +125,11 @@ playback, frame previews or video discovery through folder synchronization.
 
 Before changing records, the importer attempts to save source image records, decoded XMP,
 verbatim develop settings, history, snapshots and collection content to compressed
-`Interop/lightroom-import-N.lca` recovery archives in the LightCraft library. Archiving is
+`Interop/lightroom-import-N.lca` recovery archives in the LightCraft library. The records of skipped images are
+kept there too (`skipped_photos`, with the reasons in `skipped`), as an imported image's are; one skipped for a
+repeated id has only its own row, since the other records under that id go to the image that keeps it, and so has one
+skipped for a damaged id, with that id as the catalog has it. An archive too big
+for the size limit leaves these records out first (below). Archiving is
 best-effort: a size limit, or a failure writing the archive itself, produces a warning (naming the
 `Interop` folder) and does not prevent photo import; an `Interop` folder that can't hold the import
 index refuses the import first (below). On a volume without hard links (exFAT, FAT, some network
@@ -106,10 +137,14 @@ shares) an archive is published by claiming its name with an exclusive create an
 it, so it still never replaces an existing archive or one another writer claims the same way; a
 process that deletes or replaces the claimed placeholder before the rename is not guarded against.
 Unchanged source data reuses its existing archive. History-step and snapshot settings that Lightroom
-Classic 13 and later store compressed are decoded into it; one that can't be decoded, or past 32 MiB of
-them in one table, is archived without its settings, with a warning. Other opaque SQL BLOBs are skipped. Each archive is
-capped at 32 MiB (uncompressed and on disk); one past that with its history-step and snapshot settings is
-saved without them, with a warning, and skipped only when still too big. At most eight archives and 128 MiB total are
+Classic 13 and later store compressed are decoded into it; settings that can't be decoded, or past 32 MiB of
+them in one table, are left out of it, with a warning. Other opaque SQL BLOBs are skipped. Each archive is
+capped at 32 MiB (uncompressed and on disk). One past that is saved without the records of skipped images. If it is
+still too big, `skipped` lists only the first 1,000 of those images, each with its id and reason, or none if there
+is no room for those either, and `skipped_unlisted` says how many more there were. With no room even for that number,
+both are left out (the import result still lists them all). Only then do the
+history-step and snapshot settings go too, again first with every skipped image listed, and only an archive too
+big even then is not saved. A warning says which of these happened. At most eight archives and 128 MiB total are
 retained. Oldest managed archives are retired; legacy `.json` archives remain untouched. When an
 archive is saved but cleanup afterwards fails (a temporary file or an old archive that can't be
 removed), the report still names the archive and a separate warning names what was left behind.
@@ -133,7 +168,7 @@ importing: metadata checks detect ordinary concurrent changes, but are not SQLit
 The in-tree, read-only Rust SQLite B-tree reader follows SQLite's public file-format
 specification; it introduces no dependency or C runtime.
 Optional history, keyword and collection tables that exceed limits are skipped with warnings;
-required photo tables still report errors. A develop settings, metadata, keyword, history, snapshot or
+required photo tables still report errors (naming the catalog and the table). A develop settings, metadata, keyword, history, snapshot or
 collection member record whose `image` is not a whole number (missing, NULL, text, a fraction or outside the 64-bit integer range)
 belongs to no photo: it is left out, with one warning per table; a collection member stays in the
 recovery archive but joins no album. A record whose `image` is a whole number naming no photo in

@@ -1989,8 +1989,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let types_only = crate::lightroom_catalog::types_only(p).map_err(|why| bad("library.inspectLightroom", why))?;
             let (cancel, total, done) = Default::default();
             let temp = crate::lightroom_catalog::backup_temp_root(s);
-            let data = crate::lightroom_catalog::read_source(std::path::Path::new(path), temp.as_deref(), &cancel, &total, &done)
-                .map_err(|e| bad("library.inspectLightroom",e))?;
+            let data = crate::lightroom_catalog::read_source(std::path::Path::new(path), temp.as_deref(), &cancel, &total, &done)?;
             Ok(data.inspection(types_only))
         }),
         cmd!(

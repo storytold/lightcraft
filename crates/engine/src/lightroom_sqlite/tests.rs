@@ -566,10 +566,10 @@ fn reader_enforces_column_page_and_cycle_limits() {
         tables: Vec::new(),
         rowid_aliases: HashMap::new(),
     };
-    assert_eq!(db.read_table(0, 1).unwrap_err(), "table root page is outside database");
-    assert_eq!(db.read_table(2, 1).unwrap_err(), "table root page is outside database");
-    assert_eq!(db.read_table(1, MAX_COLUMNS + 1).unwrap_err(), "table has too many columns");
-    assert_eq!(db.read_table(1, 1).unwrap_err(), "SQLite B-tree contains a cycle or shared page");
+    assert_eq!(db.read_table(0, 1).unwrap_err().to_string(), "table root page is outside database");
+    assert_eq!(db.read_table(2, 1).unwrap_err().to_string(), "table root page is outside database");
+    assert_eq!(db.read_table(1, MAX_COLUMNS + 1).unwrap_err().to_string(), "table has too many columns");
+    assert_eq!(db.read_table(1, 1).unwrap_err().to_string(), "SQLite B-tree contains a cycle or shared page");
     assert_eq!(decode_record(&[3, 8, 9], 1, TextEncoding::Utf8).unwrap_err(), "SQLite record has more columns than table schema");
 }
 
@@ -645,8 +645,8 @@ fn committed_wal_multi_commit_growth_and_shrink_parity() {
     let file_shrunk = Database::open_file_with_wal(FileSource::open(&scratch.0).unwrap(), &wal).unwrap();
     assert_eq!(mem_shrunk.read_table(2, 2).unwrap(), mem_db.read_table(2, 2).unwrap());
     assert_eq!(file_shrunk.read_table(2, 2).unwrap(), file_db.read_table(2, 2).unwrap());
-    assert_eq!(mem_shrunk.read_table(3, 1).unwrap_err(), "table root page is outside database");
-    assert_eq!(file_shrunk.read_table(3, 1).unwrap_err(), "table root page is outside database");
+    assert_eq!(mem_shrunk.read_table(3, 1).unwrap_err().to_string(), "table root page is outside database");
+    assert_eq!(file_shrunk.read_table(3, 1).unwrap_err().to_string(), "table root page is outside database");
 
     // Also check shrink against a main file that physically contains the page beyond the boundary.
     let mut three_page_main = make_page1(4, 3);
@@ -657,8 +657,8 @@ fn committed_wal_multi_commit_growth_and_shrink_parity() {
     let shrink_scratch = Scratch::new(&three_page_main);
     let mem_shrunk = Database::open_with_wal(three_page_main, &shrink_wal).unwrap();
     let file_shrunk = Database::open_file_with_wal(FileSource::open(&shrink_scratch.0).unwrap(), &shrink_wal).unwrap();
-    assert_eq!(mem_shrunk.read_table(3, 1).unwrap_err(), "table root page is outside database");
-    assert_eq!(file_shrunk.read_table(3, 1).unwrap_err(), "table root page is outside database");
+    assert_eq!(mem_shrunk.read_table(3, 1).unwrap_err().to_string(), "table root page is outside database");
+    assert_eq!(file_shrunk.read_table(3, 1).unwrap_err().to_string(), "table root page is outside database");
 }
 
 #[test]
@@ -788,8 +788,8 @@ fn cross_app_parity_text_blob_null_overflow_and_ordering() {
     let cyclic_scratch = Scratch::new(&cyclic);
     let cyclic_mem = Database::open_with_wal(cyclic, &[]).unwrap();
     let cyclic_file = Database::open_file_with_wal(FileSource::open(&cyclic_scratch.0).unwrap(), &[]).unwrap();
-    assert_eq!(cyclic_mem.read_table(2, 7).unwrap_err(), "invalid or cyclic SQLite overflow chain");
-    assert_eq!(cyclic_file.read_table(2, 7).unwrap_err(), "invalid or cyclic SQLite overflow chain");
+    assert_eq!(cyclic_mem.read_table(2, 7).unwrap_err().to_string(), "invalid or cyclic SQLite overflow chain");
+    assert_eq!(cyclic_file.read_table(2, 7).unwrap_err().to_string(), "invalid or cyclic SQLite overflow chain");
 
     // Truncation and corruption errors match across both readers.
     assert_eq!(Database::open_with_wal(main[..50].to_vec(), &[]).err().as_deref(), Some("truncated SQLite header"));

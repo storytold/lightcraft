@@ -37,7 +37,10 @@ impl FileSource {
             return Err("catalog exceeds 16 GiB import limit".into());
         }
         let mut header = vec![0; 100];
-        file.read_exact(&mut header).map_err(|e| format!("cannot read SQLite header: {e}"))?;
+        file.read_exact(&mut header).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => "it is too short to be a SQLite database".to_string(),
+            _ => format!("cannot read SQLite header: {e}"),
+        })?;
         let source = Self { file: Mutex::new(file), path: path.into(), before, header };
         source.ensure_unchanged()?;
         Ok(source)
@@ -91,6 +94,35 @@ const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 const MAX_TABLE_PAYLOAD: usize = 256 * 1024 * 1024;
 const MAX_OVERFLOW_PAGES: usize = 1_048_576;
 const MAX_BTREE_DEPTH: usize = 64;
+
+/// Why a table was not read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableError {
+    /// It is past one of this reader's limits; nothing says that it is broken.
+    TooLarge(String),
+    /// Its pages or records are broken, or of a kind this reader doesn't know.
+    Damaged(String),
+}
+
+impl std::fmt::Display for TableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(why) | Self::Damaged(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<String> for TableError {
+    fn from(why: String) -> Self {
+        Self::Damaged(why)
+    }
+}
+
+impl From<&str> for TableError {
+    fn from(why: &str) -> Self {
+        Self::Damaged(why.into())
+    }
+}
 
 /// Values supported by SQLite table records.
 #[derive(Clone, Debug, PartialEq)]
@@ -247,12 +279,12 @@ impl Database {
     }
 
     /// Read a table B-tree, decoding up to `ncols` values per record.
-    pub fn read_table(&self, rootpage: u32, ncols: usize) -> Result<Vec<Record>, String> {
+    pub fn read_table(&self, rootpage: u32, ncols: usize) -> Result<Vec<Record>, TableError> {
         if !(1..=MAX_PAGE_ID).contains(&rootpage) || rootpage > self.page_count {
             return Err("table root page is outside database".into());
         }
         if ncols > MAX_COLUMNS {
-            return Err("table has too many columns".into());
+            return Err(TableError::TooLarge("table has too many columns".into()));
         }
         let alias = self.rowid_aliases.get(&rootpage).copied();
         let mut state = WalkState { seen: HashSet::new(), out: Vec::new(), payload_total: 0, values_total: 0 };
@@ -276,7 +308,7 @@ impl Database {
         self.main.get(start..end).map(Cow::Borrowed).ok_or_else(|| format!("page {page_id} is truncated"))
     }
 
-    fn visit_table(&self, page_id: u32, ncols: usize, alias: Option<usize>, depth: usize, state: &mut WalkState) -> Result<(), String> {
+    fn visit_table(&self, page_id: u32, ncols: usize, alias: Option<usize>, depth: usize, state: &mut WalkState) -> Result<(), TableError> {
         if depth > MAX_BTREE_DEPTH {
             return Err("SQLite B-tree is too deep".into());
         }
@@ -295,7 +327,7 @@ impl Database {
         }
         let cells = hdr.cells;
         if cells > MAX_CELLS || state.out.len().saturating_add(cells) > MAX_ROWS.saturating_add(MAX_CELLS) {
-            return Err("SQLite B-tree contains too many cells".into());
+            return Err(TableError::TooLarge("SQLite B-tree contains too many cells".into()));
         }
         match hdr.kind {
             0x0d => {
@@ -303,17 +335,23 @@ impl Database {
                     let cell = craft_sqlite::btree_cell_offset(content, &hdr, i).map_err(|_| "invalid B-tree cell pointer")?;
                     let mut at = cell;
                     let payload_len = usize_from_u64(read_varint(content, &mut at)?, "payload length")?;
-                    if payload_len > MAX_PAYLOAD {
-                        return Err("SQLite record payload is too large".into());
-                    }
                     let rowid = i64::from_be_bytes(read_varint(content, &mut at)?.to_be_bytes());
                     state.payload_total = state.payload_total.checked_add(payload_len).ok_or("SQLite table payload total overflow")?;
-                    if state.payload_total > MAX_TABLE_PAYLOAD {
-                        return Err("SQLite table payload exceeds bounded import size".into());
+                    let limit = if payload_len > MAX_PAYLOAD {
+                        Some("SQLite record payload is too large")
+                    } else if state.payload_total > MAX_TABLE_PAYLOAD {
+                        Some("SQLite table payload exceeds bounded import size")
+                    } else {
+                        None
+                    };
+                    if let Some(limit) = limit {
+                        // a broken length can look like a large record, whose pages are all there
+                        self.walk_payload(&page, at, payload_len, |_| {})?;
+                        return Err(TableError::TooLarge(limit.into()));
                     }
                     state.values_total = state.values_total.saturating_add(ncols);
                     if state.values_total > MAX_TABLE_VALUES {
-                        return Err("SQLite table exceeds the bounded import size (values)".into());
+                        return Err(TableError::TooLarge("SQLite table exceeds the bounded import size (values)".into()));
                     }
                     let payload = self.payload(&page, at, payload_len)?;
                     let mut values = decode_record(&payload, ncols, self.encoding)?;
@@ -326,7 +364,7 @@ impl Database {
                         }
                     }
                     if state.out.len() >= MAX_ROWS {
-                        return Err("SQLite table contains more than one million records".into());
+                        return Err(TableError::TooLarge("SQLite table contains more than one million records".into()));
                     }
                     state.out.push(Record { values });
                 }
@@ -349,11 +387,19 @@ impl Database {
                 }
                 self.visit_table(right, ncols, alias, depth + 1, state)
             }
-            _ => Err(format!("unsupported SQLite B-tree page type 0x{:02x}", hdr.kind)),
+            _ => Err(format!("unsupported SQLite B-tree page type 0x{:02x}", hdr.kind).into()),
         }
     }
 
     fn payload(&self, page: &[u8], cell_at: usize, payload_len: usize) -> Result<Vec<u8>, String> {
+        let in_file = usize::try_from(self.page_count).unwrap_or(usize::MAX).saturating_mul(self.page_size);
+        let mut out = Vec::with_capacity(payload_len.min(in_file));
+        self.walk_payload(page, cell_at, payload_len, |part| out.extend_from_slice(part))?;
+        Ok(out)
+    }
+
+    /// Gives `part` each piece of a record's payload, in order; an error when one is missing.
+    fn walk_payload(&self, page: &[u8], cell_at: usize, payload_len: usize, mut part: impl FnMut(&[u8])) -> Result<(), String> {
         let usable = self.page_size.checked_sub(self.reserved).ok_or("invalid usable page size")?;
         if usable < 8 {
             return Err("SQLite usable page size is too small".into());
@@ -366,20 +412,10 @@ impl Database {
         if local_end > usable {
             return Err("truncated SQLite cell payload".into());
         }
-        let overflow_bytes = self
-            .page_count
-            .saturating_sub(1)
-            .try_into()
-            .unwrap_or(usize::MAX)
-            .min(MAX_OVERFLOW_PAGES)
-            .checked_mul(usable.checked_sub(4).ok_or("SQLite usable page size is too small")?)
-            .ok_or("SQLite overflow capacity overflow")?;
-        let capacity = local.checked_add(overflow_bytes).ok_or("SQLite payload capacity overflow")?.min(payload_len);
-        let mut out = Vec::with_capacity(capacity);
-        out.extend_from_slice(page.get(cell_at..local_end).ok_or("truncated SQLite cell payload")?);
+        part(page.get(cell_at..local_end).ok_or("truncated SQLite cell payload")?);
         let mut remaining = payload_len.checked_sub(local).ok_or("SQLite payload length is too small")?;
         if remaining == 0 {
-            return Ok(out);
+            return Ok(());
         }
         let overflow_at = local_end;
         match overflow_at.checked_add(4) {
@@ -396,13 +432,13 @@ impl Database {
             let overflow = self.page(next)?;
             let take = remaining.min(usable.checked_sub(4).ok_or("SQLite usable page size is too small")?);
             let end = 4usize.checked_add(take).ok_or("overflow payload offset")?;
-            out.extend_from_slice(overflow.get(4..end).ok_or("truncated SQLite overflow page")?);
+            part(overflow.get(4..end).ok_or("truncated SQLite overflow page")?);
             remaining -= take;
             if remaining > 0 {
                 next = be_u32_at(&overflow, 0)?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn parse_schema(&self) -> Result<SchemaInfo, String> {
@@ -410,7 +446,7 @@ impl Database {
         let mut aliases = HashMap::new();
         let mut roots = HashSet::new();
         let mut state = WalkState { seen: HashSet::new(), out: Vec::new(), payload_total: 0, values_total: 0 };
-        self.visit_table(1, 5, None, 0, &mut state)?;
+        self.visit_table(1, 5, None, 0, &mut state).map_err(|e| e.to_string())?;
         for record in state.out {
             if record.values.len() < 5 {
                 return Err("sqlite_schema row has too few columns".into());

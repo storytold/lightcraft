@@ -45,6 +45,7 @@ fn sample() -> CatalogImport {
         collection_content: Vec::new(),
         warnings: Vec::new(),
         skipped: Vec::new(),
+        skipped_photos: Vec::new(),
         keywords_read: true,
         captions_read: true,
     }
@@ -66,11 +67,12 @@ fn file_type_counts_include_video_once_and_virtual_copies_stay_with_their_master
     stills.keep_masters(stills.selected_masters(&FileTypes::from(["arw".into()])).unwrap());
     assert_eq!(stills.photos.len(), 2);
     assert_eq!(stills.members, data.members);
-    validate(&stills).unwrap();
+    skip_inconsistent_records(&mut stills);
+    assert_eq!(stills.photos.len(), 2, "the filter leaves a consistent catalog");
     data.keep_masters(data.selected_masters(&FileTypes::from(["mov".into()])).unwrap());
     assert!(data.members.is_empty());
     assert_eq!(data.photos.len(), 1);
-    assert!(is_catalog_video(&data.photos[0]));
+    assert!(is_catalog_video(&data.photos[0].image, Path::new(&data.photos[0].path)));
 }
 
 /// A crafted `.lrcat` that names a program as a photo's original gets no record for it, so
@@ -1511,23 +1513,19 @@ fn a_member_naming_no_collection_is_not_listed_under_id_0() {
         ])
     );
 }
-/// The search for the nearest set ends on a parent loop that got past `validate` (A in B in A, a collection in
+/// The search for the nearest set ends on a parent loop that got past `collection_cuts` (A in B in A, a collection in
 /// itself) and on a chain of plain collections deeper than 64: the album goes to the top level, flagged as moved.
 #[test]
 fn the_nearest_set_search_ends_on_a_parent_loop_or_a_deep_chain() {
-    let plain = |id: i64, parent: i64| row(json!({"id_local":id,"parent":parent,"name":format!("C{id}"),"creationId":"collection"}));
-    let (a, b, own) = (plain(1, 2), plain(2, 1), plain(3, 3));
-    let child = plain(4, 1);
-    let collections: HashMap<i64, &Row> = [(1, &a), (2, &b), (3, &own), (4, &child)].into_iter().collect();
+    let parents: HashMap<i64, i64> = [(1, 2), (2, 1), (3, 3), (4, 1)].into_iter().collect();
     let no_sets = HashSet::new();
-    for c in [&a, &b, &own, &child] {
-        assert_eq!(collection_parent(c, &collections, &no_sets), (None, true), "{c:?}");
+    for id in [1, 2, 3, 4] {
+        assert_eq!(collection_parent(id, &parents, &no_sets), (None, true), "{id}");
     }
     // a set in the loop is still found
-    assert_eq!(collection_parent(&child, &collections, &HashSet::from([2])), (Some(2), true));
-    let chain: Vec<Row> = (100..200).map(|id| plain(id, if id == 100 { 0 } else { id - 1 })).collect();
-    let collections: HashMap<i64, &Row> = chain.iter().map(|r| (number(r, "id_local"), r)).collect();
-    assert_eq!(collection_parent(&chain[99], &collections, &no_sets), (None, true));
+    assert_eq!(collection_parent(4, &parents, &HashSet::from([2])), (Some(2), true));
+    let chain: HashMap<i64, i64> = (100..200).map(|id| (id, if id == 100 { 0 } else { id - 1 })).collect();
+    assert_eq!(collection_parent(199, &chain, &no_sets), (None, true));
 }
 /// A damaged index that names one existing album for two collections gives the second an album of its own rather
 /// than merging its photos into the first's.
@@ -1596,20 +1594,15 @@ fn two_rows_for_one_edited_photo_report_one_preserved_edit() {
     assert_eq!(r["preservedExistingEdits"], 1);
 }
 #[test]
-fn preserves_existing_edits_and_rejects_invalid_structure_before_mutation() {
+fn preserves_existing_edits_and_rejects_unbounded_settings() {
     let mut s = crate::Session::new();
     let data = sample();
     apply(&mut s, data.clone(), false).unwrap();
     let id = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap().id;
     s.set_develop(id, lightcraft_develop::DevelopSettings::default(), "Personal edit").unwrap();
-    let r = apply(&mut s, data.clone(), false).unwrap();
+    let r = apply(&mut s, data, false).unwrap();
     assert!(r["preservedExistingEdits"].as_u64().unwrap() > 0);
     assert_eq!(s.catalog.photo(id).unwrap().develop.light.exposure, 0.0);
-    let before = s.catalog.to_snapshot();
-    let mut cyclic = data;
-    cyclic.collections[0].insert("parent".into(), json!(10));
-    assert!(apply(&mut s, cyclic, false).is_err());
-    assert_eq!(s.catalog.to_snapshot(), before);
     assert!(
         mapped_settings(
             &format!("{}0{}", "{".repeat(1000), "}".repeat(1000)),
@@ -1621,6 +1614,182 @@ fn preserves_existing_edits_and_rejects_invalid_structure_before_mutation() {
         .is_err()
     );
 }
+/// A damaged catalog used to fail the whole import (#1588): a repeated image id, or a virtual copy
+/// whose master is gone or is itself a copy, now costs that image, and the rest is imported.
+#[test]
+fn contradictory_images_are_skipped_and_the_rest_imports() {
+    let mut data = sample();
+    let mut twin = data.photos[1].clone();
+    twin.uuid = "twin".into();
+    twin.path = "/missing/twin.ARW".into();
+    data.photos.push(twin);
+    for (id, master) in [(5, 99), (6, 2), (7, 7)] {
+        let mut copy = data.photos[0].clone();
+        copy.source_id = id;
+        copy.uuid = format!("copy-{id}");
+        copy.image = row(json!({"id_local": id, "masterImage": master, "copyName": "Bad"}));
+        data.photos.push(copy);
+    }
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap();
+    assert_eq!(r["photos"], 2, "the master and its copy: {r}");
+    assert_eq!(
+        r["skipped"],
+        json!([
+            {"image": 1, "reason": "duplicateId"},
+            {"image": 5, "reason": "missingMaster"},
+            {"image": 6, "reason": "masterIsCopy"},
+            {"image": 7, "reason": "masterIsCopy"},
+        ])
+    );
+    assert_eq!(s.catalog.len(), 2);
+    assert!(s.catalog.photos().all(|p| source_path(p) == Some("/missing/test.ARW")), "the first image with id 1 is the one imported");
+    assert!(s.catalog.albums().any(|a| a.name == "Keepers"));
+    assert_eq!(s.undo.len(), 1);
+}
+
+/// A second image with an id already used must not take the first one, or its virtual copy, with
+/// it: refusing its original, or finding its file record gone, used to drop every image with that id. In a catalog
+/// file the one kept is the first that can be imported, wherever the damaged one is, with its caption.
+#[test]
+fn a_duplicate_image_id_costs_only_the_duplicate() {
+    let mut data = sample();
+    let mut planted = data.photos[1].clone();
+    planted.uuid = "planted".into();
+    planted.path = "/Users/sky/Downloads/payload.exe".into();
+    data.photos.push(planted);
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap();
+    assert_eq!(r["photos"], 2, "the first image with id 1 and its copy: {r}");
+    assert_eq!(r["skipped"], json!([{"image": 1, "reason": "duplicateId"}]));
+    assert!(!r["warnings"].to_string().contains("payload.exe"), "the duplicate is skipped before its original is looked at: {r}");
+    assert!(s.catalog.photos().all(|p| source_path(p) == Some("/missing/test.ARW")));
+    assert_eq!(s.catalog.photos().filter(|p| p.copy_of.is_some()).count(), 1);
+
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    for (duplicate_file, case) in [(2, "a refused file type"), (9, "no file record")] {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[2].2.push(vec![N, I(1), T("payload.exe".into())]);
+        tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, image", vec![vec![N, T("Mine".into()), I(1)]]));
+        let image = |id, uuid: &str, file, master| vec![I(id), T(uuid.into()), I(file), I(master), T("ARW".into()), I(20), I(10)];
+        let (master, copy, duplicate) = (image(1, "master", 1, 0), image(2, "copy", 1, 1), image(1, "duplicate", duplicate_file, 0));
+        for images in [vec![master.clone(), copy.clone(), duplicate.clone()], vec![duplicate, master, copy]] {
+            tables[3] = ("Adobe_images", "id_local, id_global, rootFile, masterImage, fileFormat, fileWidth, fileHeight", images);
+            let catalog = read_tables(&tables, &format!("duplicate-{duplicate_file}"));
+            let read: Vec<_> = catalog.photos.iter().map(|p| (p.source_id, p.uuid.as_str(), p.caption.as_str())).collect();
+            assert_eq!(read, [(1, "master", "Mine"), (2, "copy", "")], "{case}");
+            assert_eq!(catalog.skipped, [SkippedImage { image: Some(1), reason: SkipReason::DuplicateId }], "{case}");
+            assert!(catalog.warnings.is_empty(), "{case}: {:?}", catalog.warnings);
+            let mut s = crate::Session::new();
+            let r = apply(&mut s, catalog, false).unwrap();
+            assert_eq!(r["photos"], 2, "{case}: {r}");
+            assert_eq!(s.catalog.photos().filter(|p| p.copy_of.is_some()).count(), 1, "{case}");
+        }
+    }
+}
+
+/// Which of the images with one id is imported when a virtual copy is among them: an original before a copy, and a
+/// copy of an original that is imported before one that would be left out. With none to import, the first row gives
+/// the reason.
+#[test]
+fn a_repeated_image_id_goes_to_the_image_that_can_be_imported() {
+    use SqlValue::{Integer as I, Text as T};
+    let image = |id, uuid: &str, file, master| vec![I(id), T(uuid.into()), I(file), I(master), T("ARW".into()), I(20), I(10)];
+    let duplicate = SkipReason::DuplicateId;
+    let cases = [
+        (
+            "a copy, then an original",
+            vec![image(1, "other", 1, 0), image(2, "copy", 1, 1), image(2, "original", 1, 0)],
+            vec!["other", "original"],
+            vec![duplicate],
+        ),
+        (
+            "a copy of nothing, then a good copy",
+            vec![image(2, "stray", 1, 99), image(2, "copy", 1, 1), image(1, "other", 1, 0)],
+            vec!["copy", "other"],
+            vec![duplicate],
+        ),
+        (
+            "a copy without a file, then a good copy",
+            vec![image(2, "no-file", 9, 1), image(2, "copy", 1, 1), image(1, "other", 1, 0)],
+            vec!["copy", "other"],
+            vec![duplicate],
+        ),
+        ("none that can be imported", vec![image(2, "stray", 1, 99), image(2, "no-file", 9, 0)], vec![], vec![duplicate, SkipReason::MissingMaster]),
+    ];
+    for (case, images, imported, reasons) in cases {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[3] = ("Adobe_images", "id_local, id_global, rootFile, masterImage, fileFormat, fileWidth, fileHeight", images);
+        let catalog = read_tables(&tables, "repeated-id");
+        assert_eq!(catalog.photos.iter().map(|p| p.uuid.as_str()).collect::<Vec<_>>(), imported, "{case}");
+        assert_eq!(catalog.skipped.iter().map(|s| s.reason).collect::<Vec<_>>(), reasons, "{case}");
+    }
+}
+
+/// A repeated image id goes past an original on another computer, which is never added, to one that is.
+#[test]
+fn a_repeated_image_id_goes_past_an_original_that_is_not_opened() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    tables[0].2.push(vec![N, T("//192.0.2.1/share/".into()), T("Far".into()), T(String::new())]);
+    tables[1].2.push(vec![N, I(2), T("Photos/".into())]);
+    tables[2].2.push(vec![N, I(2), T("far.ARW".into())]);
+    let image = |uuid: &str, file| vec![I(1), T(uuid.into()), I(file), T("ARW".into()), I(20), I(10)];
+    tables[3] = ("Adobe_images", "id_local, id_global, rootFile, fileFormat, fileWidth, fileHeight", vec![image("far", 2), image("local", 1)]);
+    let catalog = read_tables(&tables, "repeated-id-refused");
+    assert_eq!(catalog.photos.iter().map(|p| p.uuid.as_str()).collect::<Vec<_>>(), ["local"]);
+    assert_eq!(catalog.skipped, [SkippedImage { image: Some(1), reason: SkipReason::DuplicateId }]);
+}
+
+/// An impossible date (2026-02-30) is not a capture time either: stored, it would roll over to
+/// another day in date grouping.
+#[test]
+fn an_impossible_capture_date_is_left_out() {
+    let mut data = sample();
+    data.photos[1].image.insert("captureTime".into(), json!("2026-02-30T10:00:00"));
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap();
+    let id = PhotoId(r["mapping"]["1"].as_u64().unwrap());
+    assert_eq!(s.catalog.photo(id).unwrap().captured, None);
+    assert_eq!(r["warnings"], json!(["image 1 capture time \"2026-02-30T10:00:00\" is not a date and was left out"]));
+}
+
+/// A looping (or too deep) collection hierarchy used to fail the whole import: it is cut at the
+/// loop's oldest collection, which goes to the top level with a warning.
+#[test]
+fn a_looping_collection_hierarchy_is_cut_not_fatal() {
+    let mut data = sample();
+    data.collections[0].insert("parent".into(), json!(10));
+    data.collections.push(row(json!({"id_local": 11, "parent": 11, "name": "Self", "creationId": "collection"})));
+    // a chain of 70 sets, each in the one before
+    data.collections.extend((100..170).map(|id| {
+        row(json!({"id_local": id, "parent": if id == 100 { 0 } else { id - 1 }, "name": format!("Set {id}"), "creationId": "collection.group"}))
+    }));
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap();
+    assert_eq!(r["photos"], 2);
+    assert_eq!(r["collections"], 73);
+    let album = |name: &str| s.catalog.albums().find(|a| a.name == name).unwrap();
+    assert_eq!(album("Travel").parent, None, "the loop's oldest collection is at the top level");
+    assert_eq!(album("Keepers").parent, Some(album("Travel").id));
+    assert_eq!(album("Keepers").photos.len(), 2);
+    assert_eq!(album("Self").parent, None);
+    assert_eq!(album("Set 164").parent, None, "cut once, 64 below the top");
+    assert_eq!(album("Set 165").parent, Some(album("Set 164").id));
+    assert_eq!(album("Set 163").parent, Some(album("Set 162").id));
+    assert_eq!(album("Set 101").parent, Some(album("Set 100").id));
+    let warnings: Vec<_> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(
+        warnings,
+        [
+            "collection “Travel”: its parent collections form a loop; imported at the top level",
+            "collection “Self”: its parent collections form a loop; imported at the top level",
+            "collection “Set 164”: it is nested more than 64 collections deep; imported at the top level",
+        ]
+    );
+    assert_eq!(s.undo.len(), 1);
+}
+
 #[test]
 fn compressed_xmp_is_bounded_and_settings_are_data_only() {
     let packet = b"<x:xmpmeta>example</x:xmpmeta>";
@@ -2723,6 +2892,59 @@ fn complementary_file_type_imports_reuse_the_complete_recovery_archive() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The images a damaged catalog has skipped are in the recovery archive with the reasons, each with what the catalog
+/// keeps for it. A repeated image id has only its own row: the other records under that id go to the image that
+/// keeps it. So has an id that is not a whole number, which no other record can name.
+#[test]
+fn the_recovery_archive_keeps_the_skipped_images_records() {
+    use SqlValue::{Integer as I, Null as N, Real as R, Text as T};
+    let root = std::env::temp_dir().join(format!("lightcraft-lrcat-skipped-archive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut tables = one_row(photo_tables((root.to_str().unwrap(), "")));
+    let image = |id, uuid: &str, file, master| vec![id, T(uuid.into()), I(file), I(master), T("ARW".into()), I(20), I(10)];
+    tables[3] = (
+        "Adobe_images",
+        "id_local INTEGER PRIMARY KEY, id_global, rootFile, masterImage, fileFormat, fileWidth, fileHeight",
+        vec![
+            image(N, "whole", 1, 0),
+            image(N, "no-file", 9, 0),
+            image(N, "copy-of-none", 1, 99),
+            image(I(1), "twin", 1, 0),
+            image(R(1.5), "no-id", 1, 0),
+        ],
+    );
+    tables.push((
+        "Adobe_imageDevelopSettings",
+        "id_local INTEGER PRIMARY KEY, image, text",
+        (1..=3).map(|id| vec![N, I(id), T(format!("s = {{ Exposure2012 = {id} }}"))]).collect(),
+    ));
+    let source = root.join("damaged.lrcat");
+    std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(root.join("library"), false).unwrap();
+    let r = s.execute("library.importLightroom", &json!({"path": source})).unwrap();
+    assert_eq!(r["photos"], 1, "{r}");
+    let archive = crate::lightroom_fixture::read_archive(Path::new(r["archive"].as_str().unwrap()));
+    assert_eq!(archive["skipped"], r["skipped"]);
+    let photos = |key: &str| -> Vec<(String, String)> {
+        let photos = archive[key].as_array().unwrap().iter();
+        photos.map(|p| (p["image"]["id_global"].as_str().unwrap().into(), p["settings"].as_str().unwrap().into())).collect()
+    };
+    let settings = |id| format!("s = {{ Exposure2012 = {id} }}");
+    assert_eq!(photos("photos"), [("whole".to_string(), settings(1))]);
+    let mut skipped = photos("skipped_photos");
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        [("copy-of-none".to_string(), settings(3)), ("no-file".into(), settings(2)), ("no-id".into(), String::new()), ("twin".into(), String::new())]
+    );
+    let no_id = archive["skipped_photos"].as_array().unwrap().iter().find(|p| p["image"]["id_global"] == "no-id").unwrap();
+    assert_eq!(no_id["image"]["id_local"], 1.5, "the row is kept as the catalog has it");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn excluded_file_types_are_never_probed_or_imported() {
     let root = std::env::temp_dir().join(format!("lightcraft-lrcat-file-types-{}", std::process::id()));
@@ -3054,9 +3276,9 @@ fn a_reference_names_a_record_only_by_a_whole_number() {
             ("null", None),
             ("nan_like", None),
             ("missing", None),
-            // an integer rounds through f64 as `number` reads the `id_local` it names
-            ("past_f64", Some(number(&r, "past_f64"))),
-            ("max", Some(number(&r, "max"))),
+            // an integer exactly, as `number` reads the `id_local` it names
+            ("past_f64", Some(9_007_199_254_740_993)),
+            ("max", Some(i64::MAX)),
             // 2^63, the first value past i64::MAX: a cast would saturate onto record i64::MAX
             ("edge", None),
             ("low_edge", Some(i64::MIN)),
@@ -3346,7 +3568,7 @@ fn reads_native_sqlite_tables_without_lightroom_or_external_processes() {
         assert!(session.catalog.is_empty());
     }
     std::fs::write(&path, b"bad catalog").unwrap();
-    assert!(read(&path).is_err());
+    assert_eq!(read(&path).unwrap_err().kind(), crate::ErrorKind::Other);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -3410,7 +3632,7 @@ fn images_with_incomplete_records_are_skipped_not_fatal() {
         tables[table].2[0][column] = value;
         let catalog = read_tables(&tables, &format!("skipped-{reason:?}"));
         assert!(catalog.photos.is_empty(), "{reason:?}");
-        assert_eq!(catalog.skipped, [SkippedImage { image: 1, reason }]);
+        assert_eq!(catalog.skipped, [SkippedImage { image: Some(1), reason }]);
         assert!(catalog.warnings.is_empty(), "{reason:?}: {:?}", catalog.warnings);
     }
 }
@@ -3470,7 +3692,7 @@ fn an_image_whose_path_reference_is_not_a_whole_number_is_skipped() {
             let catalog = read(&path).unwrap();
             std::fs::remove_file(path).unwrap();
             let got = (catalog.photos.iter().map(|p| p.path.clone()).collect::<Vec<_>>(), catalog.skipped);
-            if got != (Vec::new(), vec![SkippedImage { image: 1, reason }]) {
+            if got != (Vec::new(), vec![SkippedImage { image: Some(1), reason }]) {
                 wrong.push(format!("{} = {bad:?}: {got:?}", tables[table].0));
             }
         }
@@ -3515,15 +3737,196 @@ fn a_virtual_copy_of_a_skipped_master_is_skipped_too() {
             vec![N, T("master".into()), I(2), N, T("ARW".into()), I(20), I(10), I(5), I(1)],
             // … and its virtual copy goes with it, although its own file record is there
             vec![N, T("copy".into()), I(1), I(1), T("ARW".into()), I(20), I(10), I(3), I(0)],
+            // (a copy of that copy names a record that is there, so its master is not "missing")
+            vec![N, T("copy of copy".into()), I(1), I(2), T("ARW".into()), I(20), I(10), I(3), I(0)],
         ],
     );
     let catalog = read_tables(&tables, "skipped-copy");
     assert!(catalog.photos.is_empty());
     assert_eq!(
         catalog.skipped,
-        [SkippedImage { image: 1, reason: SkipReason::MissingFile }, SkippedImage { image: 2, reason: SkipReason::MasterSkipped }]
+        [
+            SkippedImage { image: Some(1), reason: SkipReason::MissingFile },
+            SkippedImage { image: Some(2), reason: SkipReason::MasterSkipped },
+            SkippedImage { image: Some(3), reason: SkipReason::MasterIsCopy },
+        ]
     );
-    validate(&catalog).unwrap();
+    let mut again = catalog.clone();
+    skip_inconsistent_records(&mut again);
+    assert_eq!(again.skipped, catalog.skipped, "the second pass finds nothing");
+
+    // a copy of a copy is contradictory for its own sake, also when the one it copies was skipped
+    // because its file record or its path is gone, and their master is kept
+    for (file, reason) in [(9, SkipReason::MissingFile), (2, SkipReason::IncompletePath)] {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[2].2.push(vec![N, I(1), T(String::new())]);
+        tables[3] = (
+            "Adobe_images",
+            "id_local INTEGER PRIMARY KEY, id_global, rootFile, masterImage, fileFormat, fileWidth, fileHeight, rating, pick",
+            vec![
+                vec![N, T("master".into()), I(1), N, T("ARW".into()), I(20), I(10), I(5), I(1)],
+                vec![N, T("copy".into()), I(file), I(1), T("ARW".into()), I(20), I(10), I(3), I(0)],
+                vec![N, T("copy of copy".into()), I(1), I(2), T("ARW".into()), I(20), I(10), I(3), I(0)],
+            ],
+        );
+        let catalog = read_tables(&tables, &format!("copy-of-skipped-copy-{file}"));
+        assert_eq!(catalog.photos.iter().map(|p| p.source_id).collect::<Vec<_>>(), [1]);
+        assert_eq!(catalog.skipped, [SkippedImage { image: Some(2), reason }, SkippedImage { image: Some(3), reason: SkipReason::MasterIsCopy }]);
+    }
+}
+
+/// A keyword whose parents loop used to fail the whole read; each loop is now cut once, at its
+/// oldest keyword, so the paths of all the keywords in it or below it are in one tree, with one
+/// warning however many of them the photos have.
+#[test]
+fn a_looping_keyword_hierarchy_is_cut_not_fatal() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    tables.push((
+        "AgLibraryKeyword",
+        "id_local INTEGER PRIMARY KEY, name, parent",
+        vec![
+            vec![N, T("Travel".into()), I(2)],
+            vec![N, T("Goa".into()), I(1)],
+            vec![N, T("Beach".into()), I(2)], // below the loop, not in it
+            vec![N, T("Self".into()), I(4)],  // no photo has it: not reported
+            vec![N, T("Fauna".into()), I(6)],
+            vec![N, T("Birds".into()), I(5)],
+        ],
+    ));
+    // opposite members of the loop on two photos
+    tables[2].2.push(vec![N, I(1), T("second.ARW".into())]);
+    tables[3].2.push(vec![N, T("second-image".into()), I(2), T("ARW".into()), I(20), I(10), I(5), I(1)]);
+    let assigned = [(1, 3), (1, 2), (2, 1), (2, 1), (2, 6)].map(|(image, tag)| vec![N, I(image), I(tag)]);
+    tables.push(("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", assigned.to_vec()));
+    let catalog = read_tables(&tables, "keyword-loop");
+    assert_eq!(catalog.photos[0].keywords, ["Travel|Goa|Beach", "Travel|Goa"]);
+    assert_eq!(catalog.photos[1].keywords, ["Travel", "Travel", "Fauna|Birds"]);
+    assert_eq!(
+        catalog.warnings,
+        [
+            "keyword “Travel”: its parent keywords form a loop; taken as a top-level keyword",
+            "keyword “Fauna”: its parent keywords form a loop; taken as a top-level keyword",
+        ]
+    );
+    assert!(catalog.skipped.is_empty());
+}
+
+/// A keyword nested too deep keeps the 64 levels nearest to it, with a warning that says so (and not that it loops).
+#[test]
+fn a_keyword_nested_too_deep_is_cut_to_64_levels() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    let chain = (1..=65).map(|id| vec![N, T(format!("K{id}")), I(id - 1)]).collect();
+    tables.push(("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, name, parent", chain));
+    tables.push(("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", vec![vec![N, I(1), I(64)], vec![N, I(1), I(65)]]));
+    let catalog = read_tables(&tables, "keyword-deep");
+    let path = |ids: std::ops::RangeInclusive<i64>| ids.map(|id| format!("K{id}")).collect::<Vec<_>>().join("|");
+    assert_eq!(catalog.photos[0].keywords, [path(1..=64), path(2..=65)]);
+    assert_eq!(catalog.warnings, [format!("keyword “K65”: its parent keywords are nested more than 64 deep; its path is cut to “{}”", path(2..=65))]);
+}
+
+/// A whole path of 64 keywords whose top one names a parent that isn't in the catalog was not cut, so nothing warns.
+#[test]
+fn a_keyword_path_of_64_levels_below_a_missing_parent_is_whole() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    let chain = (1..=64).map(|id| vec![N, T(format!("K{id}")), I(if id == 1 { 999 } else { id - 1 })]).collect();
+    tables.push(("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, name, parent", chain));
+    tables.push(("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", vec![vec![N, I(1), I(64)]]));
+    let catalog = read_tables(&tables, "keyword-64-dangling");
+    assert_eq!(catalog.photos[0].keywords, [(1..=64).map(|id| format!("K{id}")).collect::<Vec<_>>().join("|")]);
+    assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+}
+
+/// A table with a record past an import limit is not called damaged, unless the record's pages aren't all there: then
+/// it is its length that is broken.
+#[test]
+fn a_required_table_over_a_limit_is_too_large_not_damaged() {
+    const PAGE: usize = 2048;
+    let path = std::env::temp_dir().join(format!("lightcraft-lrcat-too-large-{}.lrcat", std::process::id()));
+    let mut bytes = native_catalog(&photo_tables(("/catalog/", "")));
+    // the one Adobe_images record, on the last page, gets a payload of 65 MiB: 232 bytes in its cell, the rest on
+    // the pages added after it
+    let (images, overflow) = (bytes.len() - PAGE, 33_400);
+    let first = bytes.len() / PAGE + 1;
+    let mut cell = varint((232 + overflow * (PAGE - 4)) as u64);
+    cell.push(1); // the rowid
+    cell.resize(cell.len() + 232, 0);
+    cell.extend((first as u32).to_be_bytes());
+    let at = PAGE - cell.len();
+    bytes[images + at..].copy_from_slice(&cell);
+    bytes[images + 8..images + 10].copy_from_slice(&(at as u16).to_be_bytes());
+    for page in first..first + overflow {
+        let next = if page + 1 < first + overflow { page as u32 + 1 } else { 0 };
+        bytes.extend(next.to_be_bytes());
+        bytes.resize(page * PAGE, 0);
+    }
+    let error = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        read(&path).unwrap_err().to_string()
+    };
+    let whole = error(&bytes);
+    assert!(whole.contains("can't be read: table Adobe_images is too large to import: ") && !whole.contains("damaged"), "{whole}");
+    // its chain of pages ends half way
+    let middle = (first + overflow / 2) * PAGE;
+    bytes[middle..middle + 4].fill(0);
+    let broken = error(&bytes);
+    std::fs::remove_file(&path).unwrap();
+    assert!(broken.contains("is damaged: table Adobe_images can't be read: "), "{broken}");
+}
+
+/// A catalog that can't be read at all is still an error, but it names the file and says what is
+/// wrong (not "invalid parameters"), and nothing is changed.
+#[test]
+fn an_unreadable_catalog_is_an_error_naming_it_and_changes_nothing() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-damaged-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("source.lrcat");
+    let mut no_files = photo_tables(("/catalog/", ""));
+    no_files.remove(2);
+    let cases = [
+        // the Adobe_images table points past the end of the file
+        (native_catalog_with_last_table_page(&photo_tables(("/catalog/", "")), Some(99)), "is damaged: table Adobe_images can't be read: "),
+        (native_catalog(&no_files), "is not a Lightroom Classic catalog (or is damaged): it has no AgLibraryFile table"),
+        (b"bad catalog".to_vec(), "can't be read: it is too short to be a SQLite database"),
+        (vec![b'x'; 4096], "is damaged: not a readable SQLite database: "),
+    ];
+    for (bytes, expected) in cases {
+        std::fs::write(&source, bytes).unwrap();
+        let mut s = crate::Session::new();
+        apply(&mut s, sample(), false).unwrap();
+        let before = s.catalog.to_snapshot();
+        let undo = s.undo.len();
+        let e = import(&mut s, &source, false).unwrap_err();
+        assert_eq!(e.kind(), crate::ErrorKind::Other, "{e}");
+        let message = e.to_string();
+        assert!(message.contains(&*source.to_string_lossy()) && message.contains(expected), "{message}");
+        assert_eq!(s.catalog.to_snapshot(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    let e = import(&mut crate::Session::new(), &dir.join("gone.lrcat"), false).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Other, "{e}");
+    assert!(e.to_string().starts_with(&format!("the Lightroom catalog {} can't be read: ", dir.join("gone.lrcat").display())), "{e}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The library's import index that can't be read is an error naming it, not "invalid parameters".
+#[test]
+fn an_unreadable_import_index_is_an_error_naming_it() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lr-index-unreadable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let index = dir.join("lightroom-index.json");
+    std::fs::create_dir_all(&index).unwrap();
+    let Err(e) = load_index(Some(&index)) else { panic!("a folder is not an index") };
+    assert_eq!(e.kind(), crate::ErrorKind::Other, "{e}");
+    assert!(e.to_string().starts_with(&format!("can't read the Lightroom import index {}: ", index.display())), "{e}");
+    std::fs::remove_dir(&index).unwrap();
+    std::fs::write(&index, b"{not json").unwrap();
+    let Err(e) = load_index(Some(&index)) else { panic!("not an index") };
+    assert!(e.to_string().contains("it is damaged"), "{e}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -3531,7 +3934,7 @@ fn skipped_images_are_in_the_import_report() {
     let mut data = sample();
     data.photos.retain(|p| p.source_id != 1);
     drop_copies_of(&mut data, &HashSet::from([1]));
-    data.skipped.insert(0, SkippedImage { image: 1, reason: SkipReason::MissingFile });
+    data.skipped.insert(0, SkippedImage { image: Some(1), reason: SkipReason::MissingFile });
     let mut s = crate::Session::new();
     let report = apply(&mut s, data, false).unwrap();
     assert_eq!(report["photos"], 0);
@@ -3733,7 +4136,7 @@ fn row_entries_are_charged_against_a_per_table_budget() {
     assert!(charge_entry(&mut used, &name, 3 * each, "T").is_ok());
     assert!(charge_entry(&mut used, &name, 3 * each, "T").is_ok());
     let err = charge_entry(&mut used, &name, 3 * each, "T").unwrap_err();
-    assert!(err.starts_with("T: "), "{err}");
+    assert!(matches!(&err, TableError::TooLarge(why) if why.starts_with("T: ")), "{err}");
 
     use SqlValue::{Integer as I, Null as N};
     let columns = (0..200).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
@@ -3743,7 +4146,7 @@ fn row_entries_are_charged_against_a_per_table_budget() {
     let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
     std::fs::remove_file(&path).unwrap();
     let reader = Reader { tables: db.live_tables().unwrap(), db };
-    let rows = reader.table("AgLibraryRootFolder", true, &mut Vec::new()).unwrap();
+    let rows = reader.table("AgLibraryRootFolder", &mut Vec::new()).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].len(), 2, "{:?}", rows[0]);
 }
@@ -3801,7 +4204,7 @@ fn xmp_packets_past_the_total_budget_are_left_out_with_one_warning_and_respect_c
     assert!(warnings[0].starts_with(&left_out.to_string()), "the warning leads with the number of packets left out: {warnings:?}");
     assert!(warnings[0].contains("Adobe_AdditionalMetadata"), "the warning names the table: {warnings:?}");
     assert!(warnings[0].contains("more than 1 MiB"), "the warning names the budget that was exceeded: {warnings:?}");
-    assert_eq!(reader.xmp_table_within(MAX_XMP_PACKET, 1 << 20, &AtomicBool::new(true)).unwrap_err(), "Lightroom import cancelled");
+    assert_eq!(reader.xmp_table_within(MAX_XMP_PACKET, 1 << 20, &AtomicBool::new(true)).unwrap_err().to_string(), "Lightroom import cancelled");
 }
 
 /// A catalog whose settings decode to more than the budget keeps every row, archives the settings that fit, and
@@ -3817,10 +4220,10 @@ fn settings_past_the_decode_budget_are_left_out_with_one_warning() {
     let db = Database::open_file_with_wal(FileSource::open(&catalog).unwrap(), &[]).unwrap();
     let reader = Reader { tables: db.live_tables().unwrap(), db };
     let mut warnings = Vec::new();
-    let rows = reader.table_within("Adobe_libraryImageDevelopHistoryStep", true, 1 << 20, &mut warnings).unwrap();
+    let rows = reader.table_within("Adobe_libraryImageDevelopHistoryStep", 1 << 20, &mut warnings).unwrap();
     assert_eq!(rows.len(), 4, "every step is still read");
     assert_eq!(rows.iter().filter(|r| r.contains_key("text")).count(), 2, "the two steps within 1 MiB keep their settings");
-    assert_eq!(warnings, ["2 history steps archived without their settings: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep"]);
+    assert_eq!(warnings, ["the settings of 2 history steps are not archived: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -3849,14 +4252,14 @@ fn settings_that_fail_to_decode_still_count_against_the_budget() {
     let db = Database::open_file_with_wal(FileSource::open(&catalog).unwrap(), &[]).unwrap();
     let reader = Reader { tables: db.live_tables().unwrap(), db };
     let mut warnings = Vec::new();
-    let rows = reader.table_within("Adobe_libraryImageDevelopHistoryStep", true, 1 << 20, &mut warnings).unwrap();
+    let rows = reader.table_within("Adobe_libraryImageDevelopHistoryStep", 1 << 20, &mut warnings).unwrap();
     assert_eq!(rows.len(), 4, "every step is still read");
     assert_eq!(
         warnings,
         [
-            "image 1: history step 1: invalid compressed settings; archived without its settings",
-            "image 1: history step 2: invalid compressed settings; archived without its settings",
-            "2 history steps archived without their settings: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep",
+            "image 1: history step 1: invalid compressed settings; its settings are not archived",
+            "image 1: history step 2: invalid compressed settings; its settings are not archived",
+            "the settings of 2 history steps are not archived: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep",
         ],
         "the two damaged steps within 1 MiB are tried; the other two aren't"
     );
@@ -3933,6 +4336,66 @@ fn a_new_virtual_copy_does_not_inherit_its_masters_zeroed_capture_date() {
     let copy = s.catalog.photos().find(|p| p.copy_of == Some(id)).expect("the virtual copy was imported");
     assert_eq!(copy.captured, None, "the copy inherited the zeroed date: {r}");
     assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)), "{r}");
+}
+
+/// A library record an earlier release stored with a capture time that isn't a date (#5001) takes Lightroom's time,
+/// or none, on reimport, and undoing the import puts the record back as it was, albums and stack included.
+/// `SetCaptured` refuses the old time, so an import that set a time over it used to fail on undo.
+#[test]
+fn a_reimport_over_a_stored_capture_time_that_is_not_a_date_can_be_undone() {
+    const ZERO: &str = "0000-00-00T00:00:00";
+    for lightroom in [Some("2024-01-16T12:34:56"), None] {
+        let mut s = crate::Session::new();
+        let mut index = ImportIndex::default();
+        import_indexed(&mut s, sample(), &mut index).unwrap();
+        let master = s.catalog.photos().find(|p| p.copy_of.is_none()).map(|p| p.id).unwrap();
+        let copy = s.catalog.photos().find(|p| p.copy_of == Some(master)).map(|p| p.id).unwrap();
+        let stack = s.catalog.group_ops(master, &[copy], false).unwrap();
+        s.commit("stack", stack).unwrap();
+        // what an earlier release left: the zeroed value stored unchecked on the photo record
+        let mut legacy = (**s.catalog.photo(master).unwrap()).clone();
+        legacy.captured = Some(ZERO.into());
+        s.commit("legacy record", Op::Batch { ops: vec![Op::RemovePhoto { id: master }, Op::AddPhoto { photo: Box::new(legacy) }] }).unwrap();
+        let before = (**s.catalog.photo(master).unwrap()).clone();
+        let mut data = sample();
+        match lightroom {
+            Some(t) => data.photos[1].image.insert("captureTime".into(), json!(t)),
+            None => data.photos[1].image.remove("captureTime"),
+        };
+        let r = import_indexed(&mut s, data, &mut index).unwrap();
+        let after = (**s.catalog.photo(master).unwrap()).clone();
+        assert_eq!(after.captured.as_deref(), lightroom, "{r}");
+        s.undo_step().unwrap_or_else(|e| panic!("Lightroom time {lightroom:?}: undoing the import failed: {e}"));
+        assert_eq!(**s.catalog.photo(master).unwrap(), before, "the record is back as it was");
+        assert!(s.catalog.stack_of(master).is_some_and(|st| st.photos.contains(&copy)), "the stack is kept");
+        assert!(album_named(&s, "Keepers").photos.contains(&master), "the album is kept");
+        s.redo_step().unwrap_or_else(|e| panic!("Lightroom time {lightroom:?}: redoing the import failed: {e}"));
+        assert_eq!(**s.catalog.photo(master).unwrap(), after, "redo applies the import again");
+    }
+}
+
+/// An impossible date (2026-02-30) an earlier release stored unchecked is cleared on reimport like the zeroed one,
+/// when Lightroom has no time for the photo: a new virtual copy cloned from the master doesn't inherit it.
+#[test]
+fn a_stored_impossible_capture_date_is_cleared_on_reimport_and_not_copied() {
+    const IMPOSSIBLE: &str = "2026-02-30T10:00:00";
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let mut masters = sample();
+    masters.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    import_indexed(&mut s, masters, &mut index).unwrap();
+    let id = s.catalog.photos().next().map(|p| p.id).unwrap();
+    let mut legacy = (**s.catalog.photo(id).unwrap()).clone();
+    legacy.captured = Some(IMPOSSIBLE.into());
+    s.commit("legacy record", Op::Batch { ops: vec![Op::RemovePhoto { id }, Op::AddPhoto { photo: Box::new(legacy) }] }).unwrap();
+    let mut data = sample();
+    data.photos[1].image.remove("captureTime");
+    let r = import_indexed(&mut s, data, &mut index).unwrap();
+    assert!(s.catalog.photos().all(|p| p.captured.is_none()), "{r}");
+    let warned = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains("library capture time"));
+    assert!(warned, "{r}");
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().captured.as_deref(), Some(IMPOSSIBLE), "undo puts it back");
 }
 
 /// A side-table row whose `image` is missing, NULL, text or not a whole number names no photo. It used to read as
@@ -4078,8 +4541,77 @@ fn caption_rows_without_a_photo_id_go_to_no_photo() {
     assert_eq!(missing.warnings, ["skipping optional Lightroom table AgLibraryIPTC: it has no image column"]);
 }
 
-/// A photo's `id_local` is read through f64 ([`number`]), so past 2^53 it is rounded. Its side-table rows are rounded
-/// the same way and still find it, with no warning, as before this check existed.
+/// Two photos whose ids f64 can't tell apart (past 2^53) stay two photos, each with its own file and caption.
+#[test]
+fn ids_past_f64_precision_name_their_own_photo() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let (one, two) = (9_007_199_254_740_992_i64, 9_007_199_254_740_993_i64);
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    let file = |id, name: &str| vec![I(id), I(1), T(name.into())];
+    let photo = |id, uuid: &str| vec![I(id), T(uuid.into()), I(id), T("ARW".into()), I(20), I(10), I(1), I(0)];
+    tables[2].2 = vec![file(one, "one.ARW"), file(two, "two.ARW")];
+    tables[3].2 = vec![photo(one, "a"), photo(two, "b")];
+    tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, image", vec![vec![N, T("Second".into()), I(two)]]));
+    let catalog = read_tables(&tables, "ids-past-f64");
+    let read: Vec<_> = catalog.photos.iter().map(|p| (p.source_id, p.path.rsplit(['/', '\\']).next().unwrap(), p.caption.as_str())).collect();
+    assert_eq!(read, [(one, "one.ARW", ""), (two, "two.ARW", "Second")]);
+    assert!(catalog.skipped.is_empty() && catalog.warnings.is_empty(), "{:?} {:?}", catalog.skipped, catalog.warnings);
+}
+
+/// An image whose id is a fraction is not the image the fraction is cut to: whichever row comes first, only the image
+/// with the whole id takes that id's caption and mapping, and the damaged one is skipped under its own reason.
+#[test]
+fn a_fractional_image_id_takes_nothing_from_the_image_it_truncates_to() {
+    use SqlValue::{Integer as I, Null as N, Real as R, Text as T};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-fractional-id-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("damaged.lrcat");
+    let photo = |id, uuid: &str, file| vec![id, T(uuid.into()), I(file), T("ARW".into()), I(20), I(10), I(1), I(0)];
+    let (valid, damaged) = (photo(I(1), "valid", 1), photo(R(1.5), "damaged", 2));
+    for images in [vec![valid.clone(), damaged.clone()], vec![damaged, valid]] {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[2].2 = vec![vec![I(1), I(1), T("valid.ARW".into())], vec![I(2), I(1), T("damaged.ARW".into())]];
+        tables[3].2 = images;
+        tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, image", vec![vec![N, T("Mine".into()), I(1)]]));
+        std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+        let mut s = crate::Session::new();
+        let report = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+        assert_eq!(report["skipped"], json!([{"image": null, "reason": "invalidId"}]), "{report}");
+        assert_eq!(report["mapping"].as_object().unwrap().len(), 1, "{report}");
+        let mapped = s.catalog.photo(PhotoId(report["mapping"]["1"].as_u64().unwrap())).unwrap();
+        assert_eq!(mapped.file_name, "valid.ARW");
+        assert_eq!(mapped.meta.caption, "Mine");
+        assert_eq!(s.catalog.len(), 1);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Which image ids count: a whole number in `i64` range, stored as an integer or as a REAL. Any other value is no id,
+/// so its row is skipped and reported, not read as image 0.
+#[test]
+fn an_image_id_is_a_whole_number_or_its_row_is_skipped() {
+    use SqlValue::{Integer as I, Null as N, Real as R, Text as T};
+    let read = |ids: Vec<SqlValue>| {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        // (not an INTEGER PRIMARY KEY, whose NULL is the row's number)
+        tables[3].1 = "id_local, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick";
+        tables[3].2 = ids.into_iter().map(|id| vec![id, N, I(1), T("ARW".into()), I(20), I(10), I(1), I(0)]).collect();
+        let catalog = read_tables(&tables, "image-id-forms");
+        (catalog.photos.iter().map(|p| p.source_id).collect::<Vec<_>>(), catalog.skipped)
+    };
+    for (stored, id) in [(I(0), 0), (I(-3), -3), (I(i64::MAX), i64::MAX), (R(1.0), 1), (R(-2.0), -2)] {
+        assert_eq!(read(vec![stored]), (vec![id], vec![]), "{id}");
+    }
+    let invalid = SkippedImage { image: None, reason: SkipReason::InvalidId };
+    for (case, stored) in [("fraction", R(0.5)), ("negative fraction", R(-0.5)), ("past i64", R(1e19)), ("text", T("1".into())), ("NULL", N)] {
+        // beside an image 0 too: neither takes the other for a repeated id
+        assert_eq!(read(vec![stored, I(0)]), (vec![0], vec![invalid]), "{case}");
+    }
+    // the same whole number twice is one id, however each is stored
+    assert_eq!(read(vec![I(1), R(1.0)]), (vec![1], vec![SkippedImage { image: Some(1), reason: SkipReason::DuplicateId }]));
+}
+
+/// A photo whose `id_local` is past 2^53 has its side-table rows, with no warning.
 #[test]
 fn side_table_rows_find_a_photo_whose_id_is_past_f64_precision() {
     use SqlValue::{Integer as I, Null as N, Text as T};
@@ -4149,11 +4681,11 @@ fn undecodable_settings_are_reported_under_their_own_image() {
     assert_eq!(
         catalog.warnings,
         [
-            "image 1: history step 1: truncated settings header; archived without its settings",
+            "image 1: history step 1: truncated settings header; its settings are not archived",
             "Adobe_libraryImageDevelopHistoryStep: history step 2: truncated settings header; skipped",
             "Adobe_libraryImageDevelopHistoryStep: history step 3: truncated settings header; skipped",
             "Adobe_libraryImageDevelopHistoryStep: 2 records skipped; their image is not a photo id",
-            "image 1: snapshot 1: truncated settings header; archived without its settings",
+            "image 1: snapshot 1: truncated settings header; its settings are not archived",
             "Adobe_libraryImageDevelopSnapshot: snapshot 2: truncated settings header; skipped",
             "Adobe_libraryImageDevelopSnapshot: snapshot 3: truncated settings header; skipped",
             "Adobe_libraryImageDevelopSnapshot: 2 records skipped; their image is not a photo id",
@@ -4168,8 +4700,8 @@ fn a_side_table_row_names_a_photo_only_by_a_whole_number() {
     assert_eq!(image(json!(0)), Some(0));
     assert_eq!(image(json!(2.0)), Some(2));
     assert_eq!(image(json!(-3)), Some(-3));
-    // as `number` reads a photo's `id_local`: rounded through f64, saturating at i64::MAX
-    assert_eq!(image(json!(9_007_199_254_740_993_i64)), Some(9_007_199_254_740_992));
+    // exactly, as `number` reads a photo's `id_local`, though f64 can't hold it
+    assert_eq!(image(json!(9_007_199_254_740_993_i64)), Some(9_007_199_254_740_993));
     assert_eq!(image(json!(i64::MAX)), Some(i64::MAX));
     for bad in [json!(null), json!(2.5), json!("2"), json!(1e19), json!(-1e19), json!(u64::MAX)] {
         assert_eq!(image(bad.clone()), None, "{bad}");

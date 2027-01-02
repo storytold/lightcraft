@@ -477,6 +477,13 @@
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
 
+### A damaged Lightroom catalog imports everything it can
+- A Lightroom catalog with a few damaged records no longer fails the whole import. A second image with an id already
+  used, an image whose id is damaged, and a virtual copy whose master record is gone or is itself a virtual copy, are
+  skipped and counted in the result window, and the recovery archive keeps their records when they fit. Keywords or
+  collections whose parents loop are imported with a warning. A catalog that can't be read at all now says which file
+  and what is wrong ("the Lightroom catalog … is damaged: table Adobe_images can't be read: …") instead of "invalid parameters".
+
 ### Faster Lightroom catalog imports
 - LightCraft reads only the parts it needs from supported raw files. In one test, a 38,500-photo catalog
   with 1.1 TB of originals on a USB SSD imported in about two minutes, down from about half an hour.

@@ -1,7 +1,7 @@
 //! Direct, read-only Lightroom Classic catalog import. SQLite pages are read in Rust;
 //! Lightroom, Python and a C SQLite runtime are not needed. Original paths stay in place.
 //! Raw settings are archived before mutation; mapped edits are approximations, not Adobe renders.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -9,7 +9,7 @@ use std::sync::{
 };
 
 use crate::import::{CatalogScans, ScanRead, TurnedLook, Unmeasured};
-use crate::lightroom_sqlite::{Database, FileSource, LiveTable, Value as SqlValue};
+use crate::lightroom_sqlite::{Database, FileSource, LiveTable, TableError, Value as SqlValue};
 use lightcraft_catalog::{Album, Flag, Op, Photo, PhotoId, Source};
 use lightcraft_geom::Orientation;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,6 @@ mod file_types;
 pub use file_types::{FileTypes, parse_file_types, types_only};
 
 pub(crate) type Row = BTreeMap<String, Value>;
-const COMMAND: &str = "library.importLightroom";
 /// Largest catalog database or WAL read into memory (4 GiB). The whole file is held in RAM, so the cap stays finite.
 const MAX_FILE: u64 = 1 << 32;
 /// The longest XMP packet kept for one image (what a compressed one may expand to).
@@ -35,18 +34,28 @@ const MAX_ROW_BYTES: usize = 2 << 30;
 const ROW_ENTRY_OVERHEAD: usize = 64;
 
 /// Charges one entry named `column` to `used`, which may not go past `limit`; `table` names the culprit.
-fn charge_entry(used: &mut usize, column: &str, limit: usize, table: &str) -> Result<(), String> {
+fn charge_entry(used: &mut usize, column: &str, limit: usize, table: &str) -> Result<(), TableError> {
     *used = used.saturating_add(column.len()).saturating_add(ROW_ENTRY_OVERHEAD);
     if *used > limit {
-        return Err(format!("{table}: the rows are too large to import (columns or column names too big)"));
+        return Err(TableError::TooLarge(format!("{table}: the rows are too large to import (columns or column names too big)")));
     }
     Ok(())
 }
 /// Keyword paths kept for the photos of one catalog, all together (a million photos at ~1 KB of paths each still fit).
 const MAX_KEYWORD_BYTES: usize = 1 << 30;
+/// Deepest keyword or collection hierarchy followed; a deeper chain is cut there.
+const MAX_DEPTH: usize = 64;
 
-fn error(why: impl Into<String>) -> crate::EngineError {
-    crate::EngineError::BadParams { cmd: COMMAND.into(), msg: why.into() }
+/// The catalog at `path` can't be read (it is missing, not allowed, too large or changing): an
+/// error naming it, not "invalid parameters".
+fn unreadable(path: &Path, why: impl std::fmt::Display) -> crate::EngineError {
+    crate::EngineError::Other(format!("the Lightroom catalog {} can't be read: {why}", path.display()))
+}
+
+/// The catalog at `path` is read but isn't a whole catalog (its database or a table it needs is
+/// broken): an error naming it.
+fn damaged(path: &Path, why: impl std::fmt::Display) -> crate::EngineError {
+    crate::EngineError::Other(format!("the Lightroom catalog {} is damaged: {why}", path.display()))
 }
 
 fn text<'a>(r: &'a Row, k: &str) -> &'a str {
@@ -57,35 +66,28 @@ fn text<'a>(r: &'a Row, k: &str) -> &'a str {
 /// truncates a fraction (1.5 names record 1).
 fn id_of(r: &Row, k: &str) -> Option<i64> {
     let n = r.get(k)?.as_number()?;
-    let f = n.as_f64()?;
-    // An integer goes through f64 as [`number`] takes the `id_local` of the record it names, so both get the same key
-    // past 2^53 too.
-    if n.is_i64() {
-        return Some(f as i64);
+    // An integer is read exactly, as [`number`] reads the `id_local` it names: through f64 two ids past 2^53 can be one.
+    if let Some(id) = n.as_i64() {
+        return Some(id);
     }
+    let f = n.as_f64()?;
     // (2^63 is the first value past i64::MAX; a cast would saturate onto a real id)
     (f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0).then_some(f as i64)
 }
+/// A row's `k` column as a whole number: an integer exactly, a fraction truncated, and 0 when it is missing, NULL or text.
 fn number(r: &Row, k: &str) -> i64 {
-    r.get(k).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(0.0) as i64
+    let Some(v) = r.get(k) else { return 0 };
+    v.as_i64().unwrap_or_else(|| v.as_f64().filter(|n| n.is_finite()).unwrap_or(0.0) as i64)
 }
 
 pub(crate) fn number_for_job(r: &Row, k: &str) -> i64 {
     number(r, k)
 }
 /// The photo a side-table row (captions, develop settings, XMP, keywords, history, snapshots, collection members) belongs to:
-/// its `image` as a whole number, or `None` when that is missing, NULL, text, a fraction or outside the 64-bit integer range. [`number`] would read
-/// those as 0, giving the row to a photo whose `id_local` is 0, and 2.5 as 2, giving it to photo 2.
+/// its `image` ([`id_of`]). [`number`] would read a missing, NULL or text one as 0, giving the row to a photo whose
+/// `id_local` is 0, and 2.5 as 2, giving it to photo 2.
 fn image_of(r: &Row) -> Option<i64> {
-    let n = r.get("image")?.as_number()?;
-    let f = n.as_f64()?;
-    // An integer goes through f64 as [`number`] takes a photo's `id_local`, so a row and its photo get the same key
-    // past 2^53 too (read exactly, the row would miss its rounded photo and be lost without a warning).
-    if n.is_i64() {
-        return Some(f as i64);
-    }
-    // (2^63 is the first value past i64::MAX; a cast would saturate onto a real id)
-    (f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0).then_some(f as i64)
+    id_of(r, "image")
 }
 /// `rows` of `table` with the photo each belongs to ([`image_of`]). Rows that name no photo are left out, with one
 /// warning for the table.
@@ -135,23 +137,27 @@ fn compressed_settings(name: &str) -> Option<(&'static str, &'static str, &'stat
 }
 
 impl Reader {
-    fn table(&self, name: &str, required: bool, warnings: &mut Vec<String>) -> Result<Vec<Row>, String> {
-        self.table_within(name, required, MAX_DECODED_SETTINGS, warnings)
+    fn has(&self, name: &str) -> bool {
+        self.tables.iter().any(|t| t.name == name)
     }
 
-    /// The rows of table `name`. Its compressed settings column ([`compressed_settings`]) is decoded within `budget`
-    /// bytes for the whole table: each value is charged its declared length before it is inflated, even one that then
-    /// fails to decode. A value that can't be decoded is left out of its row with a warning naming the image (or the
-    /// table, when the row names no photo), and those past the budget with one warning for all. Other BLOB columns are
-    /// always left out.
-    fn table_within(&self, name: &str, required: bool, budget: usize, warnings: &mut Vec<String>) -> Result<Vec<Row>, String> {
-        let Some(t) = self.tables.iter().find(|t| t.name == name) else {
-            return if required { Err(format!("unsupported Lightroom catalog: missing {name}")) } else { Ok(Vec::new()) };
-        };
-        let columns = t.column_names.as_ref().ok_or_else(|| format!("cannot read {name} columns"))?;
-        let rows = self.db.read_table(t.rootpage, columns.len()).map_err(|e| format!("{name}: {e:?}"))?;
+    /// The rows of table `name` (none when it is not in the catalog); an error says what is wrong
+    /// with the table, the caller names it.
+    fn table(&self, name: &str, warnings: &mut Vec<String>) -> Result<Vec<Row>, TableError> {
+        self.table_within(name, MAX_DECODED_SETTINGS, warnings)
+    }
+
+    /// The rows of table `name` (none when it is not in the catalog). Its compressed settings column
+    /// ([`compressed_settings`]) is decoded within `budget` bytes for the whole table: each value is charged its declared
+    /// length before it is inflated, even one that then fails to decode. A value that can't be decoded is left out of
+    /// its row with a warning naming the image (or the table, when the row names no photo), and those past the budget
+    /// with one warning for all. Other BLOB columns are always left out.
+    fn table_within(&self, name: &str, budget: usize, warnings: &mut Vec<String>) -> Result<Vec<Row>, TableError> {
+        let Some(t) = self.tables.iter().find(|t| t.name == name) else { return Ok(Vec::new()) };
+        let columns = t.column_names.as_ref().ok_or("cannot read its columns")?;
+        let rows = self.db.read_table(t.rootpage, columns.len())?;
         if rows.len() > 1_000_000 {
-            return Err(format!("{name}: more than one million records"));
+            return Err(TableError::TooLarge("more than one million records".into()));
         }
         let compressed = compressed_settings(name);
         let mut left = budget;
@@ -197,7 +203,7 @@ impl Reader {
                             // as in `xmp_table_within`: a row that names no photo is reported under its table, and
                             // is skipped (`by_image` leaves it out), not archived
                             let (label, outcome) = match image_of(&row) {
-                                Some(image) => (format!("image {image}"), "archived without its settings"),
+                                Some(image) => (format!("image {image}"), "its settings are not archived"),
                                 None => (name.to_string(), "skipped"),
                             };
                             warnings.push(format!("{label}: {what} {}: {why}; {outcome}", number(&row, "id_local")));
@@ -209,7 +215,7 @@ impl Reader {
         }
         if let (Some((_, one, many)), 1..) = (compressed, over_budget) {
             let what = if over_budget == 1 { one } else { many };
-            warnings.push(format!("{over_budget} {what} archived without their settings: more than {} MiB of settings in {name}", budget >> 20));
+            warnings.push(format!("the settings of {over_budget} {what} are not archived: more than {} MiB of settings in {name}", budget >> 20));
         }
         Ok(out)
     }
@@ -217,7 +223,7 @@ impl Reader {
     /// The catalog's `Adobe_storeProviderID` (a UUID), kept by Lightroom in its backups; `None`
     /// when the table or the value is missing or doesn't look like an id.
     fn catalog_id(&self) -> Option<String> {
-        let rows = self.table("Adobe_variablesTable", false, &mut Vec::new()).ok()?;
+        let rows = self.table("Adobe_variablesTable", &mut Vec::new()).ok()?;
         let row = rows.iter().find(|r| text(r, "name") == "Adobe_storeProviderID")?;
         let id = text(row, "value").trim();
         (!id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then(|| id.to_string())
@@ -236,10 +242,10 @@ impl Reader {
             warnings.push(format!("skipping optional Lightroom table {name}: it has no {missing} column"));
             return None;
         }
-        self.table(name, false, warnings).inspect_err(|error| warnings.push(format!("skipping optional Lightroom table {name}: {error}"))).ok()
+        self.table(name, warnings).inspect_err(|error| warnings.push(format!("skipping optional Lightroom table {name}: {error}"))).ok()
     }
 
-    fn xmp_table(&self, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), String> {
+    fn xmp_table(&self, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), TableError> {
         self.xmp_table_within(MAX_XMP_PACKET, MAX_XMP_TOTAL, cancel)
     }
 
@@ -247,12 +253,12 @@ impl Reader {
     /// its row and named in the warnings. Decoded XMP across the whole table is bounded by
     /// `max_total` bytes: each packet is charged before it is inflated, and packets past the
     /// budget are left out without being inflated and reported in one summary warning.
-    fn xmp_table_within(&self, max_packet: usize, max_total: usize, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), String> {
+    fn xmp_table_within(&self, max_packet: usize, max_total: usize, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), TableError> {
         let Some(t) = self.tables.iter().find(|t| t.name == "Adobe_AdditionalMetadata") else { return Ok((Vec::new(), Vec::new())) };
-        let columns = t.column_names.as_ref().ok_or_else(|| "cannot read Adobe_AdditionalMetadata columns".to_string())?;
-        let rows = self.db.read_table(t.rootpage, columns.len()).map_err(|e| format!("Adobe_AdditionalMetadata: {e:?}"))?;
+        let columns = t.column_names.as_ref().ok_or("cannot read its columns")?;
+        let rows = self.db.read_table(t.rootpage, columns.len())?;
         if rows.len() > 1_000_000 {
-            return Err("Adobe_AdditionalMetadata: more than one million records".into());
+            return Err(TableError::TooLarge("more than one million records".into()));
         }
         let mut warnings = Vec::new();
         let mut left = max_total;
@@ -260,7 +266,7 @@ impl Reader {
         let mut row_bytes = 0usize;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            ensure_read_active(cancel)?;
+            ensure_read_active(cancel).map_err(|e| e.to_string())?;
             let mut mapped = Row::new();
             let mut errors = Vec::new();
             for (column, value) in columns.iter().zip(row.values) {
@@ -392,10 +398,17 @@ pub struct CatalogImport {
     pub members: Vec<Row>,
     pub collection_content: Vec<Row>,
     pub warnings: Vec<String>,
-    /// Catalog images left out because their records are incomplete; reported as data (not text)
-    /// so each front end can say so in its own language.
+    /// Catalog images left out because their records are incomplete or contradictory; reported as data
+    /// (not text) so each front end can say so in its own language.
     #[serde(default)]
     pub skipped: Vec<SkippedImage>,
+    /// The records of the images in `skipped`, kept for the recovery archive and to tell a copy of a
+    /// skipped virtual copy from one whose master is gone. One whose file, folder or root record is
+    /// gone, or whose path is empty, has an empty `path`; one with the id of another image has only
+    /// its own row, since what the catalog keeps under that id goes to that image, and so has one
+    /// whose id names no image: its `source_id` is 0, which no virtual copy names as its master.
+    #[serde(skip)]
+    pub skipped_photos: Vec<CatalogPhoto>,
     /// Whether the catalog's keywords and their assignments were read. Then a photo without any has none in Lightroom;
     /// otherwise (the catalog lacks the tables, or they were skipped with a warning) nothing is known of its keywords.
     #[serde(default)]
@@ -408,12 +421,17 @@ pub struct CatalogImport {
 /// A catalog image that was not imported, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedImage {
-    /// The image's `Adobe_images.id_local`.
-    pub image: i64,
+    /// The image's `Adobe_images.id_local`; `None` when that names no image ([`SkipReason::InvalidId`]).
+    pub image: Option<i64>,
     pub reason: SkipReason,
 }
 
-/// Why a catalog image was not imported. Lightroom leaves such records behind and ignores them.
+/// Why a catalog image was not imported. Incomplete records, which Lightroom leaves behind and
+/// ignores, refer to a record that is gone or empty: every reason up to [`SkipReason::MissingMaster`]
+/// (a virtual copy whose master is gone). Contradictory ones, [`SkipReason::MasterIsCopy`] and
+/// [`SkipReason::DuplicateId`], conflict with another record of a damaged catalog. A record with
+/// [`SkipReason::InvalidId`] can't be told apart from others at all. The desktop result window counts
+/// the three kinds on a line each. Any of them costs that image, not the import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SkipReason {
@@ -427,6 +445,14 @@ pub enum SkipReason {
     IncompletePath,
     /// A virtual copy whose master was skipped.
     MasterSkipped,
+    /// A virtual copy whose master is not in the catalog.
+    MissingMaster,
+    /// A virtual copy whose master is itself a virtual copy (or the copy itself).
+    MasterIsCopy,
+    /// An image whose id another image of the catalog keeps: the first one with it that can be imported.
+    DuplicateId,
+    /// An image whose id is not a whole number (NULL, text or a fraction) or is out of `i64` range.
+    InvalidId,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -446,24 +472,27 @@ impl ImportIndex {
     }
 }
 
+/// The library's record of earlier imports (`Interop/lightroom-index.json`; none yet: empty). An
+/// error names the file: it is the library's, not the catalog's.
 pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
     match path {
         Some(path) => {
+            let failed = |why: String| crate::EngineError::Other(format!("can't read the Lightroom import index {}: {why}", path.display()));
             let file = match std::fs::File::open(path) {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ImportIndex::default()),
-                Err(e) => return Err(error(e.to_string())),
+                Err(e) => return Err(failed(e.to_string())),
             };
-            if file.metadata().map_err(|e| error(e.to_string()))?.len() > 16 * 1024 * 1024 {
-                return Err(error("Lightroom import index exceeds 16 MiB"));
+            if file.metadata().map_err(|e| failed(e.to_string()))?.len() > 16 * 1024 * 1024 {
+                return Err(failed("it exceeds 16 MiB".into()));
             }
             let mut bytes = Vec::new();
             use std::io::Read;
-            file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| error(e.to_string()))?;
+            file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| failed(e.to_string()))?;
             if bytes.len() > 16 * 1024 * 1024 {
-                return Err(error("Lightroom import index exceeds 16 MiB"));
+                return Err(failed("it exceeds 16 MiB".into()));
             }
-            serde_json::from_slice(&bytes).map_err(|e| error(format!("invalid Lightroom import index: {e}")))
+            serde_json::from_slice(&bytes).map_err(|e| failed(format!("it is damaged: {e}")))
         }
         None => Ok(ImportIndex::default()),
     }
@@ -477,45 +506,125 @@ fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
     }
 }
 
-fn validate(data: &CatalogImport) -> Result<(), String> {
-    let photos: HashMap<_, _> = data.photos.iter().map(|p| (p.source_id, p)).collect();
-    if photos.len() != data.photos.len() {
-        return Err("duplicate source photo ids".into());
+impl CatalogImport {
+    /// Leave `photo` out of the import: listed in `skipped` with the `reason`, and kept for the archive.
+    fn skip(&mut self, photo: CatalogPhoto, reason: SkipReason) {
+        let image = (reason != SkipReason::InvalidId).then_some(photo.source_id);
+        self.skipped.push(SkippedImage { image, reason });
+        self.skipped_photos.push(photo);
     }
-    for photo in &data.photos {
-        let master = number(&photo.image, "masterImage");
-        if master != 0
-            && (master == photo.source_id
-                || !photos.contains_key(&master)
-                || photos.get(&master).is_some_and(|p| number(&p.image, "masterImage") != 0))
-        {
-            return Err(format!("invalid virtual copy master for {}", photo.source_id));
+
+    /// [`Self::skip`] every photo that `reason` gives a reason for.
+    fn skip_where(&mut self, mut reason: impl FnMut(&CatalogPhoto) -> Option<SkipReason>) {
+        let mut reasons = Vec::new();
+        let photos: Vec<CatalogPhoto> = self
+            .photos
+            .extract_if(.., |p| {
+                let why = reason(p);
+                reasons.extend(why);
+                why.is_some()
+            })
+            .collect();
+        for (photo, reason) in photos.into_iter().zip(reasons) {
+            self.skip(photo, reason);
         }
     }
-    let collections: HashMap<_, _> = data.collections.iter().map(|r| (number(r, "id_local"), r)).collect();
-    for id in collections.keys() {
-        let mut seen = HashSet::new();
-        let mut at = *id;
-        while let Some(r) = collections.get(&at) {
-            if seen.len() >= 64 || !seen.insert(at) {
-                return Err("cyclic or overly deep collection hierarchy".into());
-            }
-            at = number(r, "parent");
-            if at == 0 {
-                break;
-            }
-        }
-    }
-    Ok(())
 }
 
-pub(crate) fn validate_for_job(data: &CatalogImport) -> Result<(), String> {
-    validate(data)
+/// Leave out the catalog's contradictory images, so one bad record costs that record and not the
+/// import (#1588): an image with an id an earlier image has, and a virtual copy whose master is not
+/// in the catalog or is itself a virtual copy. Called on the whole catalog, before it is archived,
+/// narrowed to the chosen file types or split into batches: a master is then never missing only
+/// because it is in another batch or wasn't chosen.
+pub(crate) fn skip_inconsistent_records(data: &mut CatalogImport) {
+    let mut seen = HashSet::new();
+    data.skip_where(|p| (!seen.insert(p.source_id)).then_some(SkipReason::DuplicateId));
+    // (`masterImage` is 0 for a master)
+    let ids = |photos: &[CatalogPhoto], copies: bool| -> HashSet<i64> {
+        photos.iter().filter(|p| (number(&p.image, "masterImage") != 0) == copies).map(|p| p.source_id).collect()
+    };
+    let (masters, copies, skipped_copies) = (ids(&data.photos, false), ids(&data.photos, true), ids(&data.skipped_photos, true));
+    data.skip_where(|p| match number(&p.image, "masterImage") {
+        0 => None,
+        master if masters.contains(&master) => None,
+        // (a copy already skipped with its own master is still a copy, not a missing record)
+        master if copies.contains(&master) || skipped_copies.contains(&master) => Some(SkipReason::MasterIsCopy),
+        _ => Some(SkipReason::MissingMaster),
+    });
+}
+
+/// Cut each loop among `parents` (a record's id to its parent's, 0 for none), and give the records it
+/// was cut at, which are now at the top level. A loop is cut once, at its oldest record (the lowest id:
+/// Lightroom numbers records as they are made, so it is most likely the loop's real top). Each chain is
+/// followed once.
+fn cut_loops(parents: &mut HashMap<i64, i64>) -> HashSet<i64> {
+    let ids: Vec<i64> = parents.keys().copied().collect();
+    let mut cut = HashSet::new();
+    // a record met again on the chain being followed closes a loop
+    let mut done = HashSet::new();
+    for start in ids {
+        let mut chain = Vec::new();
+        let mut on_chain = HashMap::new();
+        let mut at = start;
+        while at != 0 && !done.contains(&at) {
+            let Some(&parent) = parents.get(&at) else { break };
+            if let Some(&i) = on_chain.get(&at) {
+                if let Some(&top) = chain.get(i..).and_then(|looped: &[i64]| looped.iter().min()) {
+                    parents.insert(top, 0);
+                    cut.insert(top);
+                }
+                break;
+            }
+            on_chain.insert(at, chain.len());
+            chain.push(at);
+            at = parent;
+        }
+        done.extend(chain);
+    }
+    cut
+}
+
+/// The collections whose parent link must go for the hierarchy to be a tree no deeper than
+/// [`MAX_DEPTH`], and why. A loop is cut as [`cut_loops`] does; a chain too deep is cut every
+/// [`MAX_DEPTH`] levels from its top, the collection there going to the top level. Each chain is
+/// followed once.
+fn collection_cuts(collections: &[&Row]) -> HashMap<i64, &'static str> {
+    let mut parents: HashMap<i64, i64> = collections.iter().map(|r| (number(r, "id_local"), number(r, "parent"))).collect();
+    let ids: Vec<i64> = collections.iter().map(|r| number(r, "id_local")).filter(|id| *id != 0).collect();
+    let mut cut: HashMap<i64, &'static str> = cut_loops(&mut parents).into_iter().map(|id| (id, "its parent collections form a loop")).collect();
+    // depth from the top, now that no chain loops (bounded all the same)
+    let mut depth: HashMap<i64, usize> = HashMap::new();
+    for &start in &ids {
+        let mut chain = Vec::new();
+        let mut at = start;
+        let top = loop {
+            if let Some(&known) = depth.get(&at) {
+                break known + 1;
+            }
+            match parents.get(&at) {
+                Some(&parent) if at != 0 && chain.len() <= ids.len() => {
+                    chain.push(at);
+                    at = parent;
+                }
+                // `chain`'s last collection is at the top level
+                _ => break 0,
+            }
+        };
+        for (i, id) in chain.into_iter().rev().enumerate() {
+            depth.insert(id, top + i);
+        }
+    }
+    for (id, d) in depth {
+        if d > 0 && d.is_multiple_of(MAX_DEPTH) {
+            cut.insert(id, "it is nested more than 64 collections deep");
+        }
+    }
+    cut
 }
 
 fn bytes(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     if len > MAX_FILE {
         return Err("catalog or WAL exceeds 4 GiB import limit".into());
@@ -617,7 +726,7 @@ fn original_path(root: &str, folder: &str, name: &str, catalog: &Path) -> (Strin
 }
 
 /// Inspect `.lrcat` plus committed WAL pages without modifying either source file.
-pub fn read(path: &Path) -> Result<CatalogImport, String> {
+pub fn read(path: &Path) -> crate::Result<CatalogImport> {
     let cancel = AtomicBool::new(false);
     let total = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
@@ -625,9 +734,12 @@ pub fn read(path: &Path) -> Result<CatalogImport, String> {
 }
 
 /// Read a Lightroom Classic catalog for import, counting the tables read in `total` / `done` and
-/// stopping when `cancel` is set. Images whose catalog records are incomplete are left out and
-/// listed in [`CatalogImport::skipped`] instead of failing the read.
-pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize, done: &AtomicUsize) -> Result<CatalogImport, String> {
+/// stopping when `cancel` is set ([`crate::EngineError::Cancelled`]). A bad record costs that
+/// record, not the read: images whose records are incomplete or contradictory are left out and
+/// listed in [`CatalogImport::skipped`], a looping keyword hierarchy is cut with a warning (a looping
+/// collection hierarchy is cut, with its warning, when the import adds its albums). Only a catalog
+/// that can't be read, or whose database or required tables are broken, is an error, naming the file.
+pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize, done: &AtomicUsize) -> crate::Result<CatalogImport> {
     read_source(path, None, cancel, total, done)
 }
 
@@ -640,22 +752,26 @@ pub fn backup_temp_root(s: &crate::Session) -> Option<PathBuf> {
 /// [`read_with_progress`] of a catalog or of a Lightroom catalog backup (`.zip`, issue #2592): a
 /// backup's catalog is unpacked into a private folder under `temp_root` (else the system's temporary
 /// folder), read, and removed again ([`crate::lightroom_backup`]). Paths the catalog records
-/// relative to itself are taken from where the catalog was before it was backed up.
+/// relative to itself are taken from where the catalog was before it was backed up. An error names
+/// the file given, the backup and not its unpacked catalog.
 pub fn read_source(
     path: &Path,
     temp_root: Option<&Path>,
     cancel: &AtomicBool,
     total: &AtomicUsize,
     done: &AtomicUsize,
-) -> Result<CatalogImport, String> {
-    // 13 catalog tables, the optional IPTC table (captions, #4043) and one validation stage; ImportJob adds one unit
+) -> crate::Result<CatalogImport> {
+    // 13 catalog tables, the optional IPTC table (captions, #4043) and one last stage (archive, index); ImportJob adds one unit
     // per original path.
     total.store(15, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
     ensure_read_active(cancel)?;
     if crate::lightroom_backup::is_backup(path) {
         let root = temp_root.map_or_else(std::env::temp_dir, Path::to_path_buf);
-        let extracted = crate::lightroom_backup::extract(path, &root, cancel)?;
+        let extracted = crate::lightroom_backup::extract(path, &root, cancel);
+        // (a cancelled unpacking is not a backup that can't be read)
+        ensure_read_active(cancel)?;
+        let extracted = extracted.map_err(|e| unreadable(path, e))?;
         let (document, known) = crate::lightroom_backup::original_catalog(path, &extracted.entry);
         let mut data = read_file(&extracted.catalog, &document, path, cancel, done)?;
         if !known {
@@ -668,51 +784,62 @@ pub fn read_source(
 }
 
 /// Read the catalog file `path`, resolving the paths it records with `document` as the catalog's
-/// place and reporting `source` as where it came from.
-fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, done: &AtomicUsize) -> Result<CatalogImport, String> {
-    let before = std::fs::metadata(path).map_err(|e| e.to_string())?;
+/// place and reporting `source` as where it came from; an error names `source`.
+fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, done: &AtomicUsize) -> crate::Result<CatalogImport> {
+    let before = std::fs::metadata(path).map_err(|e| unreadable(source, e))?;
     // Preserve the native filename when the catalog path cannot be represented as Unicode.
     let mut wal_path = path.as_os_str().to_os_string();
     wal_path.push("-wal");
     let wal_path = PathBuf::from(wal_path);
     let wal_before = std::fs::metadata(&wal_path).ok().map(|m| (m.len(), m.modified().ok()));
-    let main = FileSource::open(path)?;
+    let main = FileSource::open(path).map_err(|e| unreadable(source, e))?;
+    let wal_error = |e: String| format!("its write-ahead log {}: {e}", wal_path.display());
     let wal = match std::fs::metadata(&wal_path) {
-        Ok(_) => bytes(&wal_path)?,
+        Ok(_) => bytes(&wal_path).map_err(|e| unreadable(source, wal_error(e)))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(unreadable(source, wal_error(e.to_string()))),
     };
-    let wal_len = committed_wal_len(main.header(), &wal)?;
+    let wal_len = committed_wal_len(main.header(), &wal).map_err(|e| damaged(source, wal_error(e)))?;
     ensure_read_active(cancel)?;
-    let db = Database::open_file_with_wal(main, &wal[..wal_len]).map_err(|e| format!("invalid SQLite catalog: {e:?}"))?;
-    let after = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let db = Database::open_file_with_wal(main, &wal[..wal_len]).map_err(|e| damaged(source, format!("not a readable SQLite database: {e}")))?;
+    let after = std::fs::metadata(path).map_err(|e| unreadable(source, e))?;
     let wal_after = std::fs::metadata(&wal_path).ok().map(|m| (m.len(), m.modified().ok()));
     if before.len() != after.len() || before.modified().ok() != after.modified().ok() || wal_before != wal_after {
-        return Err("catalog changed during reading; close Lightroom and retry".into());
+        return Err(unreadable(source, "it changed during reading; close Lightroom and retry"));
     }
-    let reader = Reader { tables: db.live_tables()?, db };
+    let reader = Reader { tables: db.live_tables().map_err(|e| damaged(source, e))?, db };
     let mut warnings = Vec::new();
-    let table = |name: &str, required: bool, warnings: &mut Vec<String>| -> Result<Vec<Row>, String> {
+    // a table every catalog has: without it, or with it broken, there is nothing to import
+    let table = |name: &str, warnings: &mut Vec<String>| -> crate::Result<Vec<Row>> {
         ensure_read_active(cancel)?;
-        let rows = reader.table(name, required, warnings)?;
+        if !reader.has(name) {
+            return Err(crate::EngineError::Other(format!(
+                "{} is not a Lightroom Classic catalog (or is damaged): it has no {name} table",
+                source.display()
+            )));
+        }
+        let rows = reader.table(name, warnings).map_err(|e| match e {
+            TableError::TooLarge(why) => unreadable(source, format!("table {name} is too large to import: {why}")),
+            TableError::Damaged(why) => damaged(source, format!("table {name} can't be read: {why}")),
+        })?;
         done.fetch_add(1, Ordering::Relaxed);
         Ok(rows)
     };
-    let optional_table = |name: &str, warnings: &mut Vec<String>| -> Result<Vec<Row>, String> {
+    let optional_table = |name: &str, warnings: &mut Vec<String>| -> crate::Result<Vec<Row>> {
         ensure_read_active(cancel)?;
         let rows = reader.optional_table(name, warnings);
         done.fetch_add(1, Ordering::Relaxed);
         Ok(rows)
     };
-    let table_if_read = |name: &str, needs: &[&str], warnings: &mut Vec<String>| -> Result<Option<Vec<Row>>, String> {
+    let table_if_read = |name: &str, needs: &[&str], warnings: &mut Vec<String>| -> crate::Result<Option<Vec<Row>>> {
         ensure_read_active(cancel)?;
         let rows = reader.table_if_read(name, needs, warnings);
         done.fetch_add(1, Ordering::Relaxed);
         Ok(rows)
     };
-    let roots: HashMap<_, _> = table("AgLibraryRootFolder", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
-    let folders: HashMap<_, _> = table("AgLibraryFolder", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
-    let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
+    let roots: HashMap<_, _> = table("AgLibraryRootFolder", &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
+    let folders: HashMap<_, _> = table("AgLibraryFolder", &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
+    let files: HashMap<_, _> = table("AgLibraryFile", &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     // the caption each image has in Lightroom's own IPTC table (the cached XMP below may not restate it)
     let caption_rows = table_if_read("AgLibraryIPTC", &["image", "caption"], &mut warnings)?;
     let captions_read = caption_rows.is_some();
@@ -729,9 +856,11 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         .map(|(image, r)| (image, (text(&r, "text").to_string(), number(&r, "hasDevelopAdjustmentsEx") == -1)))
         .collect();
     ensure_read_active(cancel)?;
-    let (metadata_rows, metadata_warnings) = match reader.xmp_table(cancel) {
+    let metadata_table = reader.xmp_table(cancel);
+    // (a cancelled read is not a table that can't be read)
+    ensure_read_active(cancel)?;
+    let (metadata_rows, metadata_warnings) = match metadata_table {
         Ok(result) => result,
-        Err(error) if cancel.load(Ordering::Relaxed) => return Err(error),
         Err(error) => {
             warnings.push(format!("skipping optional Lightroom table Adobe_AdditionalMetadata: {error}"));
             (Vec::new(), Vec::new())
@@ -743,8 +872,11 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let keyword_rows = table_if_read("AgLibraryKeyword", &["id_local", "name"], &mut warnings)?;
     let names_read = keyword_rows.is_some();
     let keyword_rows: HashMap<_, _> = keyword_rows.unwrap_or_default().into_iter().map(|r| (number(&r, "id_local"), r)).collect();
+    // loops are cut once for the whole table, so every photo's keywords are paths in one tree
+    let mut keyword_parents: HashMap<i64, i64> = keyword_rows.iter().map(|(id, r)| (*id, number(r, "parent"))).collect();
+    let mut unreported_loops = cut_loops(&mut keyword_parents);
     let mut keywords: HashMap<i64, Vec<String>> = HashMap::new();
-    // each keyword's path is resolved once, however many photos carry it
+    // each keyword's path is resolved once, however many photos carry it (so one nested too deep is reported once)
     let mut paths: HashMap<i64, Option<String>> = HashMap::new();
     let mut keyword_bytes = 0usize;
     let keyword_images = table_if_read("AgLibraryKeywordImage", &["image", "tag"], &mut warnings)?;
@@ -755,23 +887,16 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         let path = match paths.get(&tag) {
             Some(p) => p.clone(),
             None => {
-                let mut parts = Vec::new();
-                let mut at = tag;
-                let mut seen = HashSet::new();
-                while at != 0 {
-                    // every ancestor visited counts towards the depth, named or not
-                    if seen.len() >= 64 || !seen.insert(at) {
-                        return Err("cyclic or overly deep keyword hierarchy".into());
-                    }
-                    let Some(k) = keyword_rows.get(&at) else { break };
-                    let name = text(k, "name");
-                    if !name.is_empty() {
-                        parts.push(name.to_string());
-                    }
-                    at = number(k, "parent");
-                }
-                parts.reverse();
+                let name = |id: i64| keyword_rows.get(&id).map_or("", |k| text(k, "name"));
+                let (parts, top, too_deep) = keyword_path(tag, &keyword_rows, &keyword_parents);
                 let p = (!parts.is_empty()).then(|| parts.join("|"));
+                if too_deep {
+                    let outcome = p.as_ref().map_or("none of them has a name, so it is left out".into(), |p| format!("its path is cut to “{p}”"));
+                    warnings.push(format!("keyword “{}”: its parent keywords are nested more than 64 deep; {outcome}", name(tag)));
+                }
+                if unreported_loops.remove(&top) {
+                    warnings.push(format!("keyword “{}”: its parent keywords form a loop; taken as a top-level keyword", name(top)));
+                }
                 paths.insert(tag, p.clone());
                 p
             }
@@ -779,7 +904,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         if let Some(p) = path {
             keyword_bytes = keyword_bytes.saturating_add(p.len());
             if keyword_bytes > MAX_KEYWORD_BYTES {
-                return Err("the catalog's keyword assignments together exceed 1 GiB".into());
+                return Err(unreadable(source, "its keyword assignments together exceed 1 GiB"));
             }
             keywords.entry(image).or_default().push(p);
         }
@@ -831,77 +956,168 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         collection_content: optional_table("AgLibraryCollectionContent", &mut warnings)?,
         warnings,
         skipped: Vec::new(),
+        skipped_photos: Vec::new(),
         keywords_read,
         captions_read,
     };
     // images whose file, folder or root record is gone, or whose path is empty (Lightroom leaves
     // these behind and ignores them); they and their virtual copies are skipped and reported
-    // instead of failing the import
+    // instead of failing the import. Only the masters are listed here: a copy of a skipped virtual
+    // copy is contradictory whatever happened to that one, which `skip_inconsistent_records` says
     let mut orphans = HashSet::new();
-    for image in table("Adobe_images", true, &mut out.warnings)? {
-        ensure_read_active(cancel)?;
-        let id = number(&image, "id_local");
-        // read strictly: a NULL, text or fractional reference names no record, not record 0 (or 1 for 1.5), whose
-        // path would merge this image into another photo
-        let record = id_of(&image, "rootFile").and_then(|f| files.get(&f)).ok_or(SkipReason::MissingFile).and_then(|file| {
-            let folder = id_of(file, "folder").and_then(|f| folders.get(&f)).ok_or(SkipReason::MissingFolder)?;
-            let root = id_of(folder, "rootFolder").and_then(|r| roots.get(&r)).ok_or(SkipReason::MissingRoot)?;
-            Ok((file, folder, root))
-        });
-        let (file, folder, root) = match record {
-            Ok(found) => found,
-            Err(reason) => {
-                out.skipped.push(SkippedImage { image: id, reason });
-                orphans.insert(id);
-                continue;
-            }
-        };
-        let root_id = number(root, "id_local");
+    // the root folder's id and path, the folder's path and the file name of an image's original.
+    // Read strictly: a NULL, text or fractional reference names no record, not record 0 (or 1 for 1.5), whose
+    // path would merge this image into another photo
+    let original_of = |image: &Row| -> Result<(i64, &str, &str, &str), SkipReason> {
+        let file = id_of(image, "rootFile").and_then(|f| files.get(&f)).ok_or(SkipReason::MissingFile)?;
+        let folder = id_of(file, "folder").and_then(|f| folders.get(&f)).ok_or(SkipReason::MissingFolder)?;
+        let root_id = id_of(folder, "rootFolder").filter(|r| roots.contains_key(r)).ok_or(SkipReason::MissingRoot)?;
         let root_path = root_paths.get(&root_id).map_or("", String::as_str);
-        let folder_path = text(folder, "pathFromRoot");
         let name = text(file, "idx_filename");
         if root_path.is_empty() || name.is_empty() {
-            out.skipped.push(SkippedImage { image: id, reason: SkipReason::IncompletePath });
-            orphans.insert(id);
+            return Err(SkipReason::IncompletePath);
+        }
+        Ok((root_id, root_path, text(folder, "pathFromRoot"), name))
+    };
+    let images = table("Adobe_images", &mut out.warnings)?;
+    // of the images with one id, all but one are skipped before anything is keyed by the id, so they
+    // can't take that one's records or its virtual copies with them (#1588)
+    let owners = id_owners(&images, |image| {
+        let (_, root, folder, name) = original_of(image).ok()?;
+        (!matches!(original_path(root, folder, name, document).1, Original::Refused(_))).then_some(name)
+    });
+    for (row, image) in images.into_iter().enumerate() {
+        ensure_read_active(cancel)?;
+        // read strictly, as the rows that name an image read theirs: 1.5 is not image 1, whose records it would take
+        let id = id_of(&image, "id_local");
+        let mut photo = CatalogPhoto {
+            source_id: id.unwrap_or(0),
+            uuid: text(&image, "id_global").into(),
+            path: String::new(),
+            image,
+            settings: String::new(),
+            untouched: false,
+            xmp: String::new(),
+            keywords: Vec::new(),
+            history: Vec::new(),
+            snapshots: Vec::new(),
+            caption: String::new(),
+            original: Original::NotHere,
+        };
+        let Some(id) = id else {
+            out.skip(photo, SkipReason::InvalidId);
+            continue;
+        };
+        if owners.get(&id) != Some(&row) {
+            out.skip(photo, SkipReason::DuplicateId);
             continue;
         }
-        let (photo_path, original) = original_path(root_path, folder_path, name, document);
-        if let Original::Refused(why) = &original
-            && !refused_roots.contains(&root_id)
-        {
-            out.warnings.push(format!("image {id}: {photo_path} is not opened: {why}; listed as missing and not added"));
-        }
-        let packet = match xmp(metadata.get(&id).and_then(|r| r.get("xmp"))) {
+        (photo.settings, photo.untouched) = develops.get(&id).cloned().unwrap_or_default();
+        photo.xmp = match xmp(metadata.get(&id).and_then(|r| r.get("xmp"))) {
             Ok(s) => s,
             Err(e) => {
                 out.warnings.push(format!("image {id}: {e}"));
                 String::new()
             }
         };
-        out.photos.push(CatalogPhoto {
-            source_id: id,
-            uuid: text(&image, "id_global").into(),
-            path: photo_path,
-            image,
-            settings: develops.get(&id).map(|d| d.0.clone()).unwrap_or_default(),
-            untouched: develops.get(&id).is_some_and(|d| d.1),
-            xmp: packet,
-            keywords: keywords.remove(&id).unwrap_or_default(),
-            history: history.remove(&id).unwrap_or_default(),
-            snapshots: snapshots.remove(&id).unwrap_or_default(),
-            caption: captions.remove(&id).unwrap_or_default(),
-            original,
-        });
+        photo.keywords = keywords.remove(&id).unwrap_or_default();
+        photo.history = history.remove(&id).unwrap_or_default();
+        photo.snapshots = snapshots.remove(&id).unwrap_or_default();
+        photo.caption = captions.remove(&id).unwrap_or_default();
+        let is_master = number(&photo.image, "masterImage") == 0;
+        let (root_id, root_path, folder_path, name) = match original_of(&photo.image) {
+            Ok(found) => found,
+            Err(reason) => {
+                out.skip(photo, reason);
+                orphans.extend(is_master.then_some(id));
+                continue;
+            }
+        };
+        (photo.path, photo.original) = original_path(root_path, folder_path, name, document);
+        if let Original::Refused(why) = &photo.original
+            && !refused_roots.contains(&root_id)
+        {
+            out.warnings.push(format!("image {id}: {} is not opened: {why}; listed as missing and not added", photo.path));
+        }
+        out.photos.push(photo);
     }
     drop_copies_of(&mut out, &orphans);
+    skip_inconsistent_records(&mut out);
     refuse_non_media(&mut out);
     ensure_read_active(cancel)?;
-    reader.db.ensure_unchanged()?;
+    reader.db.ensure_unchanged().map_err(|e| unreadable(source, e))?;
     let wal_after = std::fs::metadata(&wal_path).ok().map(|m| (m.len(), m.modified().ok()));
     if wal_before != wal_after {
-        return Err("catalog changed during reading; close Lightroom and retry".into());
+        return Err(unreadable(source, "it changed during reading; close Lightroom and retry"));
     }
     Ok(out)
+}
+
+/// The row in `images` that keeps each image id. That is the id's only row, unless a damaged catalog
+/// repeats it. Then it is the first original that can be imported, else the first virtual copy of
+/// such an original, else the first row: a row that would be left out anyway takes nothing from one
+/// that wouldn't. `file_name` gives the file name of an image's original, when the catalog has its
+/// records and its path is one that may be opened.
+fn id_owners<'a>(images: &[Row], file_name: impl Fn(&Row) -> Option<&'a str>) -> HashMap<i64, usize> {
+    let mut owners = HashMap::new();
+    let mut repeated: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (row, id) in images.iter().enumerate().filter_map(|(row, image)| Some((row, id_of(image, "id_local")?))) {
+        match owners.entry(id) {
+            Entry::Vacant(free) => {
+                free.insert(row);
+            }
+            Entry::Occupied(first) => repeated.entry(id).or_insert_with(|| vec![*first.get()]).push(row),
+        }
+    }
+    let imports = |row: usize| {
+        let image = &images[row];
+        number(image, "masterImage") == 0 && file_name(image).is_some_and(|name| reads_original(image, Path::new(name)))
+    };
+    // originals first, since which copies can be imported depends on them
+    repeated.retain(|id, rows| match rows.iter().find(|row| imports(**row)) {
+        Some(original) => {
+            owners.insert(*id, *original);
+            false
+        }
+        None => true,
+    });
+    for (id, rows) in repeated {
+        let copy = rows.into_iter().find(|row| {
+            let master = number(&images[*row], "masterImage");
+            master != 0 && file_name(&images[*row]).is_some() && owners.get(&master).is_some_and(|master| imports(*master))
+        });
+        if let Some(copy) = copy {
+            owners.insert(id, copy);
+        }
+    }
+    owners
+}
+
+/// A keyword's path from the top of its hierarchy (`Travel|Goa`), the id of the keyword it starts at,
+/// and whether it was cut there because the hierarchy is deeper than [`MAX_DEPTH`]. `parents` are the
+/// keywords' parents, their loops cut ([`cut_loops`]).
+fn keyword_path(tag: i64, keywords: &HashMap<i64, Row>, parents: &HashMap<i64, i64>) -> (Vec<String>, i64, bool) {
+    let mut parts = Vec::new();
+    let (mut at, mut top) = (tag, tag);
+    let mut levels = 0;
+    let mut too_deep = false;
+    while at != 0 {
+        // (a parent that isn't in the catalog is no level: a path that ends at one is whole)
+        let Some(k) = keywords.get(&at) else { break };
+        if levels >= MAX_DEPTH {
+            too_deep = true;
+            break;
+        }
+        let name = text(k, "name");
+        if !name.is_empty() {
+            parts.push(name.to_string());
+        }
+        levels += 1;
+        top = at;
+        at = parents.get(&at).copied().unwrap_or(0);
+    }
+    parts.reverse();
+    (parts, top, too_deep)
 }
 
 /// Drop the virtual copies whose master was skipped, adding them to the skipped images: a copy has
@@ -910,25 +1126,24 @@ fn drop_copies_of(data: &mut CatalogImport, masters: &HashSet<i64>) {
     if masters.is_empty() {
         return;
     }
-    let mut skipped = Vec::new();
-    data.photos.retain(|p| {
+    data.skip_where(|p| {
         let master = number(&p.image, "masterImage");
         // 0 marks a master, never a copy
-        if master == 0 || !masters.contains(&master) {
-            return true;
-        }
-        skipped.push(SkippedImage { image: p.source_id, reason: SkipReason::MasterSkipped });
-        false
+        (master != 0 && masters.contains(&master)).then_some(SkipReason::MasterSkipped)
     });
-    data.skipped.extend(skipped);
 }
 
 /// A video the catalog lists with the format `VIDEO` and a video extension. Videos aren't image
 /// types, but they become video records (never opened by the system opener), so they pass.
-fn is_catalog_video(p: &CatalogPhoto) -> bool {
+fn is_catalog_video(image: &Row, path: &Path) -> bool {
     const EXTENSIONS: [&str; 12] = ["mp4", "mov", "m4v", "avi", "mts", "m2ts", "3gp", "mkv", "webm", "wmv", "mpg", "mpeg"];
-    text(&p.image, "fileFormat").eq_ignore_ascii_case("VIDEO")
-        && Path::new(&p.path).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    text(image, "fileFormat").eq_ignore_ascii_case("VIDEO")
+        && path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Whether LightCraft reads the file type of the original at `path` that `image` lists.
+fn reads_original(image: &Row, path: &Path) -> bool {
+    crate::open_path::is_media(path) || is_catalog_video(image, path)
 }
 
 /// Drop the catalog's images whose original is not a file type LightCraft reads, saying so in the
@@ -947,7 +1162,7 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
     let refused: HashSet<i64> = data
         .photos
         .iter()
-        .filter(|p| number(&p.image, "masterImage") == 0 && !crate::open_path::is_media(Path::new(&p.path)) && !is_catalog_video(p))
+        .filter(|p| number(&p.image, "masterImage") == 0 && !reads_original(&p.image, Path::new(&p.path)))
         .map(|p| p.source_id)
         .collect();
     if refused.is_empty() {
@@ -974,8 +1189,8 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
     data.warnings.extend(warnings);
 }
 
-fn ensure_read_active(cancel: &AtomicBool) -> Result<(), String> {
-    if cancel.load(Ordering::Relaxed) { Err("Lightroom import cancelled".into()) } else { Ok(()) }
+fn ensure_read_active(cancel: &AtomicBool) -> crate::Result<()> {
+    if cancel.load(Ordering::Relaxed) { Err(crate::EngineError::Cancelled("Lightroom import cancelled".into())) } else { Ok(()) }
 }
 
 struct MappedSettings {
@@ -1500,8 +1715,9 @@ fn assign_collection_albums(
         if data.catalog_id.is_none()
             && [Some(&path_key), original_key.as_ref()].into_iter().flatten().any(|k| index.collection_owners.contains_key(k))
         {
-            return Err(error(
-                "the Lightroom catalog has no stable identity and its path was previously associated with a catalog; cannot safely match collections",
+            return Err(crate::EngineError::Other(
+                "the Lightroom catalog has no stable identity and its path was previously associated with a catalog; cannot safely match collections"
+                    .into(),
             ));
         }
         // a key recorded for another catalog (by its id) is not this one, whatever its path
@@ -1521,7 +1737,7 @@ fn assign_collection_albums(
             None => {
                 let id = allocation.get_or_insert_with(|| catalog.clone()).alloc_album_id();
                 if catalog.album(id).is_some() || assigned.contains(&id) {
-                    return Err(error(format!(
+                    return Err(crate::EngineError::Other(format!(
                         "collection “{}”: the library has no unused album id left for it (its album numbering is exhausted or damaged)",
                         text(collection, "name")
                     )));
@@ -1554,7 +1770,15 @@ fn stage_collections(
     warnings: &mut Vec<String>,
 ) -> Vec<Op> {
     let mut ops = Vec::new();
-    let parents: HashMap<_, _> = rows.iter().map(|r| (number(r, "id_local"), number(r, "parent"))).collect();
+    // a hierarchy that loops or is too deep is cut here, not where it is read: the archive keeps it as it was
+    let cuts = collection_cuts(&rows);
+    let parents: HashMap<i64, i64> = rows
+        .iter()
+        .map(|r| {
+            let id = number(r, "id_local");
+            (id, if cuts.contains_key(&id) { 0 } else { number(r, "parent") })
+        })
+        .collect();
     let collections: HashMap<_, _> = rows.iter().map(|r| (number(r, "id_local"), *r)).collect();
     let mut grouped_members: HashMap<i64, Vec<&Row>> = HashMap::new();
     // read strictly: a NULL, text or fractional `collection` names no collection, not collection 0 (or 1 for 1.5)
@@ -1574,8 +1798,8 @@ fn stage_collections(
     let mut ordered = rows;
     ordered.sort_by_key(|r| {
         let mut depth = 0;
-        let mut at = number(r, "parent");
-        while at != 0 && depth < 64 {
+        let mut at = parents.get(&number(r, "id_local")).copied().unwrap_or(0);
+        while at != 0 && depth < MAX_DEPTH {
             depth += 1;
             at = parents.get(&at).copied().unwrap_or(0);
         }
@@ -1622,11 +1846,15 @@ fn stage_collections(
                 ops.push(Op::SetAlbumPhotos { id, photos });
             }
         } else {
-            let (set, moved) = collection_parent(collection, &collections, &sets);
+            let lr_id = number(collection, "id_local");
+            if let Some(why) = cuts.get(&lr_id) {
+                warnings.push(format!("collection “{}”: {why}; imported at the top level", album.name));
+            }
+            let (set, moved) = collection_parent(lr_id, &parents, &sets);
             album.parent = set.and_then(|set| albums.get(&set).copied());
             // `AddAlbum` rejects a parent that isn't a folder yet, and that would roll back the whole batch: every
             // album and every catalog-only photo. `collection_parent` already prevents it; this keeps a bug there
-            // (or a cycle `validate` missed) from doing so.
+            // (or a loop `collection_cuts` missed) from doing so.
             if let Some(parent) = album.parent
                 && !added_folders.contains(&parent)
                 && !catalog.album(parent).is_some_and(|a| a.folder)
@@ -1859,7 +2087,7 @@ pub(crate) fn catalog_photo(src: &CatalogPhoto, id: PhotoId, now: &str) -> Photo
     if ["RAW", "DNG", "ARW", "CR2", "CR3", "CRW", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
         p.kind = lightcraft_catalog::MediaKind::Raw;
     }
-    if is_catalog_video(src) {
+    if is_catalog_video(&src.image, Path::new(&src.path)) {
         p.kind = lightcraft_catalog::MediaKind::Video;
     }
     p.sidecar_read_profile = Some(crate::sidecar::NONE_READ.into());
@@ -2063,12 +2291,18 @@ fn note_unmeasured(
 }
 
 fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) {
-    if before.kind != p.kind || before.import_look != p.import_look {
+    // An earlier release could store a capture time that isn't a date (#5001). `SetCaptured` refuses such a
+    // time, so an import that set any time over it couldn't be undone.
+    let bad_captured = before.captured.as_deref().is_some_and(|c| lightcraft_catalog::dates::normalize_iso(c).is_none());
+    if before.kind != p.kind || before.import_look != p.import_look || bad_captured {
         // Repair older imports with existing reversible operations. Removing just the
         // record leaves album/stack membership intact; the enclosing batch is atomic.
         let mut repaired = before.clone();
         repaired.kind = p.kind;
         repaired.import_look.clone_from(&p.import_look);
+        if bad_captured {
+            repaired.captured = None;
+        }
         ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
     }
     if promoted {
@@ -2383,7 +2617,7 @@ impl LightroomApply {
                     .or_else(|| self.rows.ids.get(&master))
                     .copied()
                     .filter(|id| planned.contains_key(id) || s.catalog.photo(*id).is_some())
-                    .ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
+                    .ok_or_else(|| crate::EngineError::Other(format!("virtual copy {}: missing master", src.source_id)))?;
                 // (the master's own row: two master rows of one new file share a record, and `planned` holds the last row's)
                 let mut p = copy_master_states
                     .get(&master)
@@ -2391,7 +2625,7 @@ impl LightroomApply {
                     .or(planned.get(&master_id))
                     .cloned()
                     .or_else(|| library_photo(s, master_id, self.update_existing).map(|p| (*p).clone()))
-                    .ok_or_else(|| error("virtual copy master is unavailable"))?;
+                    .ok_or_else(|| crate::EngineError::Other("virtual copy master is unavailable".into()))?;
                 p.id = s.catalog.alloc_photo_id();
                 p.copy_of = Some(master_id);
                 p.copy_name = Some(text(&src.image, "copyName").to_string());
@@ -2488,7 +2722,7 @@ impl LightroomApply {
             };
             p.label = s.catalog.label_from_name(text(&src.image, "colorLabels"));
             let capture_time = text(&src.image, "captureTime");
-            if lightcraft_catalog::dates::iso_seconds(capture_time).is_some() {
+            if lightcraft_catalog::dates::normalize_iso(capture_time).is_some() {
                 p.captured = Some(capture_time.into());
             } else if !capture_time.is_empty() {
                 merge.warnings.push(format!("image {} capture time {capture_time:?} is not a date and was left out", src.source_id));
@@ -2521,7 +2755,7 @@ impl LightroomApply {
             // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first. A new
             // record can carry the same value from its file or from the master it was cloned from, and
             // `AddPhoto` does not check it, so clear it there too.
-            if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none()) {
+            if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::normalize_iso(c).is_none()) {
                 warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
                 p.captured = None;
             }
@@ -2758,17 +2992,18 @@ impl AddedRecords {
 /// Lightroom parent. A LightCraft album nests only in a folder, but Lightroom also keeps a print, book, slideshow or
 /// web gallery (or, in an odd catalog, a collection) inside a plain or smart collection, and a parent can be
 /// system-only (not imported) or gone from the catalog. Such an album joins the nearest collection set above it.
-fn collection_parent(collection: &Row, collections: &HashMap<i64, &Row>, sets: &HashSet<i64>) -> (Option<i64>, bool) {
-    let mut at = number(collection, "parent");
-    let mut seen = HashSet::from([number(collection, "id_local")]);
+fn collection_parent(id: i64, parents: &HashMap<i64, i64>, sets: &HashSet<i64>) -> (Option<i64>, bool) {
+    let parent = parents.get(&id).copied().unwrap_or(0);
+    let mut at = parent;
+    let mut seen = HashSet::from([id]);
     while at != 0 && !sets.contains(&at) {
-        // `validate` rejects cycles and deep chains; stop at the top level if one got here anyway.
-        if seen.len() > 64 || !seen.insert(at) {
+        // `collection_cuts` cuts loops and deep chains; stop at the top level if one got here anyway.
+        if seen.len() > MAX_DEPTH || !seen.insert(at) {
             return (None, true);
         }
-        at = collections.get(&at).map_or(0, |r| number(r, "parent"));
+        at = parents.get(&at).copied().unwrap_or(0);
     }
-    ((at != 0).then_some(at), at != number(collection, "parent"))
+    ((at != 0).then_some(at), at != parent)
 }
 
 /// An import's undo steps as one. The steps a batch takes fold into the import's step while that
@@ -2823,8 +3058,8 @@ struct AppliedImport {
 #[cfg(test)]
 fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
     let ApplyPrepared { update_existing, files, index, archive_path, missing_sources, undo0 } = context;
+    skip_inconsistent_records(&mut data);
     refuse_non_media(&mut data);
-    validate(&data).map_err(error)?;
     let mut photos = std::mem::take(&mut data.photos);
     photos.sort_by_key(|p| number(&p.image, "masterImage") != 0);
     let mut apply = LightroomApply::new(data, &photos, update_existing, index.clone());
