@@ -20,7 +20,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let format = crate::probe(bytes);
     // the white balance of these two is measured from the samples, so the probe decodes them too
     let estimate_wb = matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
-    let (mut img, balanced_with) = if mode == Mode::Full || estimate_wb {
+    let (mut img, balanced_with) = if mode != Mode::Header || estimate_wb {
         let raw = craft_raw::decode(bytes)?;
         let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
         let balanced_with = raw.color.balanced_with;
@@ -37,7 +37,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     if mode == Mode::Header {
         img.data = craft_raw::RawData::U16(Vec::new());
     }
-    finish(bytes, &mut img, balanced_with);
+    finish(bytes, &mut img, balanced_with, mode != Mode::Stored);
     Ok(img)
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<Raw
     let metadata = metadata(bytes, full.format, &full.camera, full.developed_size());
     let balanced_with = raw.color.balanced_with;
     let mut img = image(raw, metadata);
-    finish(bytes, &mut img, balanced_with);
+    finish(bytes, &mut img, balanced_with, true);
     Ok(Some(img))
 }
 
@@ -60,10 +60,10 @@ const SONY_TONE_CURVE: u16 = 0x7010;
 const SONY_YCBCR_WB: u16 = 0x7039;
 
 /// What LightCraft adds to every decoded file of these makers.
-fn finish(bytes: &[u8], img: &mut RawImage, balanced_with: Option<[f32; 3]>) {
+fn finish(bytes: &[u8], img: &mut RawImage, balanced_with: Option<[f32; 3]>, lift_clipped: bool) {
     // DNG writers state a white level the sensor may never reach; samples stuck at the real saturation point are
     // raised to the white level so they count as clipped
-    if matches!(img.format, RawFormat::Dng | RawFormat::CfaTiff) {
+    if lift_clipped && matches!(img.format, RawFormat::Dng | RawFormat::CfaTiff) {
         img.lift_clipped_samples();
     }
     if img.format == RawFormat::Arw && img.metadata.model.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case("DSC-RX1RM3")) {
@@ -474,7 +474,7 @@ mod sony_ycbcr_tests {
             lens_metadata: Default::default(),
         };
         let mut img = raw.clone();
-        finish(&tiff, &mut img, full_wb);
+        finish(&tiff, &mut img, full_wb, true);
         let wb = img.wb_multipliers.unwrap();
         assert!((wb[0] - 1.7126).abs() < 1e-3 && (wb[2] - 0.4980).abs() < 1e-3, "{wb:?}");
         let ab = img.color.analog_balance.unwrap();
@@ -483,7 +483,7 @@ mod sony_ycbcr_tests {
 
         // no usable 0x7039: the samples count as fully balanced, so the full gains are the analog balance
         let mut img = raw.clone();
-        finish(&synthetic_sony_ycbcr_tiff(rx1rm3, false), &mut img, full_wb);
+        finish(&synthetic_sony_ycbcr_tiff(rx1rm3, false), &mut img, full_wb, true);
         assert_eq!(img.wb_multipliers, raw.wb_multipliers);
         let ab = img.color.analog_balance.unwrap();
         assert!((ab[0] - 2.2929688).abs() < 1e-6 && ab[1] == 1.0 && (ab[2] - 1.8417969).abs() < 1e-6, "{ab:?}");
@@ -497,7 +497,7 @@ mod sony_ycbcr_tests {
             let tags = craft_raw::ColorData { balanced_with: source_balance, ..Default::default() };
             img.color = image_color(tags, img.format, cpp, Some(model), img.wb_multipliers);
             let baked = img.color.analog_balance;
-            finish(&tiff, &mut img, source_balance);
+            finish(&tiff, &mut img, source_balance, true);
             assert_eq!(img.wb_multipliers, raw.wb_multipliers, "{model}, {cpp}, {with_7039}");
             assert_eq!(img.color.analog_balance, baked);
             assert_eq!(img.color.balanced_with, None);

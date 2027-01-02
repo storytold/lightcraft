@@ -274,11 +274,21 @@ fn encode_verified_dng(
     drop(bytes);
     let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
         .map_err(|e| e.to_string())?;
-    let back = lightcraft_raw::decode(&dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
-    if !same_raw_samples(&back, &raw) {
+    let back = verify_written_dng(&dng, &raw, path)?;
+    Ok((dng, back))
+}
+
+/// Check that the written DNG decodes back to `raw`'s stored samples bit-for-bit, before raising any
+/// early-clipping plateau so the returned image matches [`lightcraft_raw::decode`].
+fn verify_written_dng(dng: &[u8], raw: &lightcraft_raw::RawImage, path: &str) -> std::result::Result<lightcraft_raw::RawImage, String> {
+    let mut back = lightcraft_raw::decode_stored(dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
+    if !same_raw_samples(&back, raw) {
         return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
     }
-    Ok((dng, back))
+    if matches!(back.format, lightcraft_raw::RawFormat::Dng | lightcraft_raw::RawFormat::CfaTiff) {
+        back.lift_clipped_samples();
+    }
+    Ok(back)
 }
 
 /// Keep the relinks and any Local removals together until the batch's final verification.
@@ -2361,5 +2371,61 @@ mod tests {
         }
         let other = cat.photo(PhotoId(3)).unwrap();
         assert_eq!((other.kind, other.format.as_str()), (lightcraft_catalog::MediaKind::Raw, "DNG"));
+    }
+
+    /// A 64×64 RGGB vendor raw (black 528, white 4095) whose samples pile up at 3567 so decoding
+    /// its DNG lifts the plateau to 4095 ([`lightcraft_raw::RawImage::lift_clipped_samples`]).
+    fn early_clipping_vendor_raw() -> lightcraft_raw::RawImage {
+        let data = (0..64 * 64).map(|i| (528 + ((i % 64) * 60 + (i / 64) * 7) as u16 % 4000).min(3567)).collect();
+        lightcraft_raw::RawImage {
+            format: lightcraft_raw::RawFormat::Nef,
+            width: 64,
+            height: 64,
+            cpp: 1,
+            data: lightcraft_raw::RawData::U16(data),
+            cfa: lightcraft_raw::Cfa::bayer("RGGB"),
+            bits: 12,
+            black: lightcraft_raw::BlackLevel::uniform(528.0),
+            white: vec![4095.0],
+            active_area: lightcraft_raw::Rect::new(0, 0, 64, 64),
+            crop: lightcraft_raw::Rect::new(0, 0, 64, 64),
+            orientation: lightcraft_raw::Orientation::Normal,
+            color: lightcraft_raw::ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: lightcraft_raw::OpcodeLists::default(),
+            metadata: lightcraft_raw::Metadata::default(),
+            lens_metadata: Default::default(),
+        }
+    }
+
+    /// Issue #7774: a vendor raw whose sensor clips below its stated white level has its plateau
+    /// lifted when decoded as a DNG. Verification compares stored samples before that lift, still
+    /// rejects any altered plateau sample, and returns the lifted DNG image that `decode` produces.
+    #[test]
+    fn encode_verified_dng_accepts_early_clipping_vendor_raw_and_rejects_corrupt_plateau() {
+        let raw = early_clipping_vendor_raw();
+        assert!(raw.saturation_points().iter().all(|p| *p == Some(3567)), "{:?}", raw.saturation_points());
+
+        let (dng, back) = encode_verified_dng(raw.clone(), Vec::new(), "/shot.nef", String::new()).unwrap();
+        let decoded = lightcraft_raw::decode(&dng).unwrap();
+        assert!(!same_raw_samples(&decoded, &raw), "decoding the DNG lifts the plateau above the vendor samples");
+        assert_eq!(back, decoded);
+        assert!(same_dng_image(&decoded, &back));
+        assert_eq!(DngImage::of(&decoded), DngImage::of(&back));
+
+        // Altering even a single plateau sample must still be rejected, even though decoding the
+        // corrupted DNG lifts that sample to the same white level as the uncorrupted one.
+        for altered in [3568u16, 4095u16] {
+            let mut corrupt = raw.clone();
+            let lightcraft_raw::RawData::U16(samples) = &mut corrupt.data else { panic!("expected u16 samples") };
+            let idx = samples.iter().position(|&v| v == 3567).unwrap();
+            samples[idx] = altered;
+            let bad_dng = lightcraft_raw::write_dng(&corrupt, &Default::default()).unwrap();
+            assert_eq!(lightcraft_raw::decode(&bad_dng).unwrap().data, decoded.data, "post-lift samples would hide {altered}");
+            let err = verify_written_dng(&bad_dng, &raw, "/shot.nef").unwrap_err();
+            assert!(err.contains("doesn't hold the same raw data"), "{altered}: {err}");
+        }
     }
 }
