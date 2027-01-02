@@ -456,6 +456,20 @@ impl LightcraftApp {
         let _ = self.try_end_drag();
     }
 
+    /// [`LightcraftApp::end_drag`] for a panel or tool being left: a slider drag ends only the interaction it began.
+    /// One that another client began meanwhile stays open; the slider just lets go (#7091).
+    pub(crate) fn end_left_drag(&mut self) {
+        // (a gesture on the photo keeps no such record, so one that holds an interaction of its own is ended as before. A
+        // Remove or Red Eye stroke and a pan hold none: one left here never saw its release)
+        use panels::detail::Gesture;
+        let holds_none = matches!(self.gesture, None | Some(Gesture::Spot { .. } | Gesture::Eye { .. } | Gesture::Pan { .. }));
+        let replaced = self.ui.dragging_interaction.clone().filter(|drag| holds_none && !drag.owner.is_live(&self.session));
+        match replaced {
+            Some(drag) => panels::edit::cancel_captured_slider(self, &drag),
+            None => self.end_drag(),
+        }
+    }
+
     /// A command that ends a drag must report a failed write to its caller.
     pub(crate) fn try_end_drag(&mut self) -> Result<(), String> {
         // A panel or tool change interrupts the mixer. Its SDK release commits through its own serial.
@@ -1773,6 +1787,7 @@ impl LightcraftApp {
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
+        crate::panels::masking::end_hidden_mask_drag(self, &ctx);
         crate::shortcuts::finish_deferred(self, &ctx);
         // Capture for the next input pass using the sidebar visibility and focus just drawn.
         crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);

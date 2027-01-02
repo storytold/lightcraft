@@ -1574,6 +1574,196 @@ fn g_toggles_grids_and_shift_g_starts_guided_upright() {
     h.settle(SETTLE);
 }
 
+/// A mask drag whose row goes away mid-drag (the panel closed, another mask picked) never sees its release: it is
+/// ended then, so no drag marker or interaction stays behind (#7091).
+#[test]
+fn a_mask_drag_ends_when_its_row_stops_being_drawn() {
+    for row in ["lumRange:0", "slider:smoothness", "slider:maskLocal:amount"] {
+        for hide in ["panel", "mask"] {
+            let case = format!("{row} {hide}");
+            let mut h = detail("panel.masking");
+            exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+            let other = h.app.session.active_mask.unwrap();
+            exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+            assert!(h.settle(SETTLE), "{case}");
+            let undo = h.app.session.undo.len();
+            let rect = h.app.widgets.iter().find(|(id, _)| id == row).unwrap_or_else(|| panic!("{case}: no row")).1;
+            let at = |x: f32| egui::pos2(egui::lerp(rect.x_range(), x), rect.center().y);
+            let button = egui::PointerButton::Primary;
+            h.events.push(egui::Event::PointerMoved(at(0.3)));
+            h.events.push(egui::Event::PointerButton { pos: at(0.3), button, pressed: true, modifiers: egui::Modifiers::NONE });
+            h.step();
+            for x in [0.4, 0.5, 0.6] {
+                h.events.push(egui::Event::PointerMoved(at(x)));
+                h.step();
+            }
+            h.step();
+            assert!(h.app.session.interaction.is_some() && h.app.ui.dragging_interaction.is_some(), "{case}: a held drag stays");
+            let dragged = develop(&h);
+            match hide {
+                "panel" => exec(&mut h, "panel.edit", json!({})),
+                _ => exec(&mut h, "mask.select", json!({"id": other})),
+            };
+            h.step();
+            h.step();
+            assert!(h.app.session.interaction.is_none(), "{case}: the drag's interaction is ended");
+            assert!(h.app.ui.dragging_interaction.is_none() && h.app.ui.dragging_control.is_none(), "{case}: and no marker stays");
+            assert_eq!(develop(&h).masks, dragged.masks, "{case}: what was dragged stays");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "{case}: as one undo step");
+        }
+    }
+}
+
+/// Headless screenshots taken while a mask slider is held draw a copy of the window: they neither commit nor roll back its
+/// drag, which goes on and ends on screen as one undo step.
+#[test]
+fn a_screenshot_leaves_a_held_mask_drag_alone() {
+    for row in ["lumRange:0", "slider:smoothness", "slider:maskLocal:amount"] {
+        let mut h = detail("panel.masking");
+        exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+        assert!(h.settle(SETTLE), "{row}");
+        let undo = h.app.session.undo.len();
+        let rect = h.app.widgets.iter().find(|(id, _)| id == row).unwrap_or_else(|| panic!("no {row}")).1;
+        let at = |x: f32| egui::pos2(egui::lerp(rect.x_range(), x), rect.center().y);
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.events.extend([egui::Event::PointerMoved(at(0.3)), press(at(0.3), true)]);
+        h.step();
+        for x in [0.35, 0.4] {
+            h.events.push(egui::Event::PointerMoved(at(x)));
+            h.step();
+        }
+        let (serial, preview) = (h.app.session.interaction_serial(), develop(&h));
+        assert!(serial.is_some() && h.app.ui.dragging_interaction.is_some(), "{row}: the slider is held");
+
+        // (several: the offscreen frames count their own passes, far from the window's and next to them)
+        let ctx = h.view.ctx.clone();
+        for shot in 0..4 {
+            h.app.headless_screenshot(&ctx, false);
+            assert_eq!(h.app.session.interaction_serial(), serial, "{row} shot {shot}: the same interaction stays open");
+            assert!(h.app.ui.dragging_interaction.is_some(), "{row} shot {shot}: and the slider held");
+            assert_eq!(develop(&h).masks, preview.masks, "{row} shot {shot}: with the value it showed");
+        }
+
+        h.events.push(egui::Event::PointerMoved(at(0.6)));
+        h.step();
+        assert_eq!(h.app.session.interaction_serial(), serial, "{row}: the drag goes on");
+        let last = develop(&h);
+        assert_ne!(last.masks, preview.masks, "{row}: and moves the value");
+        h.events.push(press(at(0.6), false));
+        h.step();
+        h.step();
+        assert!(h.app.session.interaction.is_none() && h.app.ui.dragging_interaction.is_none(), "{row}: the release ends it");
+        assert_eq!(develop(&h).masks, last.masks, "{row}: with the last value");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{row}: as one undo step");
+    }
+}
+
+/// A mask slider held without changing its value, whose row goes away and comes back: the drag is over, so a value typed
+/// into the row next is set, as one undo step.
+#[test]
+fn a_value_typed_after_a_hidden_mask_drag_applies() {
+    for row in ["smoothness", "maskLocal:amount"] {
+        let mut h = detail("panel.masking");
+        exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+        assert!(h.settle(SETTLE), "{row}");
+        let rect = |h: &Headless, kind: &str| {
+            let id = format!("{kind}:{row}");
+            h.app.widgets.iter().find(|(w, _)| *w == id).unwrap_or_else(|| panic!("no {id}")).1
+        };
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let track = rect(&h, "slider");
+        let at = egui::pos2(egui::lerp(track.x_range(), 0.3), track.center().y);
+        // (a press on the track moves the value to it: one click first, so that holding there changes nothing, and a
+        // pause, so that the hold is no double-click)
+        h.events.extend([egui::Event::PointerMoved(at), press(at, true)]);
+        h.step();
+        h.events.push(press(at, false));
+        for _ in 0..60 {
+            h.step();
+        }
+        let (before, undo) = (develop(&h), h.app.session.undo.len());
+        h.events.extend([egui::Event::PointerMoved(at), press(at, true)]);
+        h.step();
+        // (straight down: the drag begins and the value stays)
+        h.events.push(egui::Event::PointerMoved(at + egui::vec2(0.0, 20.0)));
+        h.step();
+        assert!(h.app.ui.dragging_interaction.is_some(), "{row}: the slider is held");
+        exec(&mut h, "panel.edit", json!({}));
+        h.step();
+        h.events.push(press(at, false));
+        // (long enough that the framework forgets the hidden slider, which otherwise cancels its own drag when it is
+        // shown again)
+        for _ in 0..60 {
+            h.step();
+        }
+        assert_eq!((&develop(&h).masks, h.app.session.undo.len()), (&before.masks, undo), "{row}: the drag changed nothing");
+        exec(&mut h, "panel.masking", json!({}));
+        assert!(h.settle(SETTLE), "{row}");
+
+        let field = rect(&h, "sliderValue").center();
+        for pressed in [true, false] {
+            h.events.extend([egui::Event::PointerMoved(field), press(field, pressed)]);
+            h.step();
+        }
+        h.step();
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+        h.events.push(key(egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() }));
+        h.step();
+        h.events.push(egui::Event::Text("12".into()));
+        h.step();
+        h.events.push(key(egui::Key::Enter, egui::Modifiers::NONE));
+        h.step();
+        h.step();
+        assert_ne!(develop(&h).masks, before.masks, "{row}: the typed value is set");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{row}: as one undo step");
+        assert!(h.app.session.interaction.is_none(), "{row}: and nothing stays open");
+    }
+}
+
+/// Another client replaces a held mask slider's interaction and the panel is left before the slider is drawn again:
+/// the client's edit stays open and uncommitted (#7091), also when a drag left in Red Eye never saw its release.
+#[test]
+fn leaving_the_panel_does_not_end_the_interaction_another_client_began() {
+    for stroke in [false, true] {
+        leave_the_panel_with_another_clients_edit_open(stroke);
+    }
+}
+
+fn leave_the_panel_with_another_clients_edit_open(stroke: bool) {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+    assert!(h.settle(SETTLE));
+    if stroke {
+        h.app.gesture = Some(crate::panels::detail::Gesture::Eye { a: lightcraft_geom::Point::new(0.4, 0.4) });
+    }
+    let rect = h.app.widgets.iter().find(|(id, _)| id == "slider:smoothness").expect("the slider").1;
+    let at = |x: f32| egui::pos2(egui::lerp(rect.x_range(), x), rect.center().y);
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.extend([egui::Event::PointerMoved(at(0.3)), press(at(0.3), true)]);
+    h.step();
+    for x in [0.4, 0.5] {
+        h.events.push(egui::Event::PointerMoved(at(x)));
+        h.step();
+    }
+    assert!(h.app.ui.dragging_interaction.is_some(), "the slider is held");
+    // (no frame in between: the slider has not seen that its interaction was replaced)
+    h.app.run("develop.beginInteraction", json!({"label": "Client edit"})).unwrap();
+    h.app.run("develop.set", json!({"control": "light.contrast", "value": 25.0})).unwrap();
+    let (client, undo) = (h.app.session.interaction_serial(), h.app.session.undo.len());
+    h.app.run("panel.edit", json!({})).unwrap();
+    h.step();
+    h.events.push(press(at(0.5), false));
+    h.step();
+    h.step();
+    assert!(client.is_some());
+    assert_eq!(h.app.session.interaction_serial(), client, "the client's interaction stays open");
+    assert_eq!(h.app.session.undo.len(), undo, "and nothing was committed");
+    assert_eq!(develop(&h).light.contrast, 25.0);
+    assert!(h.app.ui.dragging_control.is_none() && h.app.ui.dragging_interaction.is_none(), "the slider lets go");
+}
+
 #[test]
 fn luminance_range_drag_keeps_the_grabbed_handle() {
     let mut h = detail("panel.masking");

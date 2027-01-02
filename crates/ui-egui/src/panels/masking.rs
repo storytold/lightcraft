@@ -6,12 +6,13 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{ControlSpec, LocalAdjustments, MaskShape, Section, Track};
 use serde_json::json;
 
-use super::edit::apply_slider_out;
+use super::edit::{apply_slider_out, cancel_captured_slider, captured_slider_is_live, end_hidden_drag};
 use super::right::header;
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
+use crate::state::SliderInteraction;
 use crate::theme::Tokens;
-use crate::widgets::{HitArea, divider, icon_button, one_line, register, text_button, text_button_quiet};
+use crate::widgets::{HitArea, SliderOut, divider, icon_button, one_line, register, text_button, text_button_quiet};
 
 #[path = "mask_controls.rs"]
 pub(in crate::panels) mod controls;
@@ -763,6 +764,58 @@ fn mask_local_row_height(ui: &egui::Ui, spec: &ControlSpec, current: f64) -> f32
     height
 }
 
+/// Begin a mask slider's drag through the shared slider adapter: the interaction it begins is the only one
+/// the drag updates, commits or cancels, so one another client begins meanwhile is left alone.
+fn begin_mask_drag(app: &mut LightcraftApp, spec: &ControlSpec) -> Option<SliderInteraction> {
+    let out = SliderOut { drag_started: true, ..Default::default() };
+    apply_slider_out(app, spec, out, |_, _| Ok(serde_json::Value::Null)).then(|| app.ui.dragging_interaction.clone()).flatten()
+}
+
+/// Commit a mask slider's drag, with `last` as its final value. A drag whose interaction was replaced only
+/// lets go of the slider.
+fn release_mask_drag(
+    app: &mut LightcraftApp,
+    spec: &ControlSpec,
+    drag: &SliderInteraction,
+    last: Option<f64>,
+    set: impl FnMut(&mut LightcraftApp, f64) -> Result<serde_json::Value, String>,
+) {
+    if captured_slider_is_live(app, drag) {
+        apply_slider_out(app, spec, SliderOut { value: last, drag_stopped: true, ..Default::default() }, set);
+    } else {
+        // nothing is live to cancel: this only retires the drag
+        cancel_captured_slider(app, drag);
+    }
+}
+
+/// The mask drag whose row was drawn last, and the pass it was drawn in.
+fn shown_drag_key() -> egui::Id {
+    egui::Id::unique("mask-drag-shown")
+}
+
+/// A row that holds `drag` was drawn this pass (see [`end_hidden_mask_drag`]).
+fn mask_drag_shown(app: &LightcraftApp, ctx: &egui::Context, drag: &SliderInteraction) {
+    if app.ui.dragging_interaction.as_ref().is_some_and(|active| active.same_drag(drag)) {
+        let shown = (drag.clone(), ctx.cumulative_pass_nr());
+        ctx.data_mut(|data| data.insert_temp(shown_drag_key(), shown));
+    }
+}
+
+/// A mask row that is no longer drawn (the panel closed, its group folded, another mask picked) never sees its
+/// release: end the drag it began, as a release would. Runs once the window is drawn.
+pub(crate) fn end_hidden_mask_drag(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let Some((drag, pass)) = ctx.data(|data| data.get_temp::<(SliderInteraction, u64)>(shown_drag_key())) else { return };
+    if pass == ctx.cumulative_pass_nr() {
+        return;
+    }
+    ctx.data_mut(|data| data.remove::<(SliderInteraction, u64)>(shown_drag_key()));
+    if captured_slider_is_live(app, &drag) {
+        end_hidden_drag(app, drag.control);
+    } else {
+        cancel_captured_slider(app, &drag);
+    }
+}
+
 /// Sliders on the selected mask use this binding.
 /// Scalar keys belong to the SDK's real composite row; no app key handler or hover proxy routes them.
 pub(super) fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoId, u32), spec: &ControlSpec, current: f64) {
@@ -771,14 +824,14 @@ pub(super) fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, targ
     use craft::ui::runtime::env::{WheelScope, with_env};
     use craft::ui::runtime::keys::{ScalarKeyPolicy, ScalarKeyTrigger};
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     struct Visit {
         owner: (u64, PhotoId, u32),
         revision: u64,
         epoch: u64,
         pass: u64,
         enabled: bool,
-        editing: bool,
+        drag: Option<SliderInteraction>,
     }
     let set = |app: &mut LightcraftApp, value: f64| match spec.id {
         "refine" => app.run("mask.refine", json!({"id": target.1, "value": value})),
@@ -810,19 +863,25 @@ pub(super) fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, targ
     let enabled = ui.is_enabled();
     let key = ui.scope_id().with(("mask-local-visit", spec.id));
     let revision = app.session.catalog.revision;
-    let marker = format!("mask-local:{}", spec.id);
-    let mut visit = ui.data(|data| data.get_temp::<Visit>(key)).unwrap_or(Visit { owner, revision, epoch: 0, pass, enabled, editing: false });
+    let mut visit = ui.data(|data| data.get_temp::<Visit>(key)).unwrap_or(Visit { owner, revision, epoch: 0, pass, enabled, drag: None });
+    // (a screenshot's offscreen frame draws a copy of the window's memory, without a pointer: the window's drag is not its
+    // to end or to move)
+    if app.drawing_offscreen {
+        visit.drag = None;
+    }
     let foreign = visit.owner != owner || visit.revision != revision;
     let retired = visit.pass != pass && visit.pass.checked_add(1) != Some(pass);
     if foreign || retired || visit.enabled != enabled {
-        if visit.editing && app.ui.dragging_control.as_deref() == Some(marker.as_str()) {
+        if let Some(drag) = visit.drag.take() {
             // Do not restore an old snapshot across another mask/photo/revision. End that owned interaction;
             // a same-document disable can cancel safely. A missing pass also retires pending SDK proposals.
-            let command = if foreign { "develop.endInteraction" } else { "develop.cancelInteraction" };
-            let _ = app.run(command, json!({}));
-            app.ui.dragging_control = None;
+            if foreign {
+                release_mask_drag(app, spec, &drag, None, set);
+            } else {
+                cancel_captured_slider(app, &drag);
+            }
         }
-        visit = Visit { owner, revision: app.session.catalog.revision, epoch: visit.epoch.wrapping_add(1), pass, enabled, editing: false };
+        visit = Visit { owner, revision: app.session.catalog.revision, epoch: visit.epoch.wrapping_add(1), pass, enabled, drag: None };
     }
     let id = ui.scope_id().with(("mask-local", owner, spec.id, visit.epoch));
     let nudge = crate::widgets::nudge_unit(spec);
@@ -878,36 +937,34 @@ pub(super) fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, targ
     crate::widgets::register_geometry(ui.ctx(), format!("sliderRow:maskLocal:{}", spec.id), out.response.rect);
     // The composite's typing proposal is local until Commit. Pointer scrubs and wheel runs remain live.
     let live = ui.input(|input| input.pointer.primary_down() || input.events.iter().any(|event| matches!(event, egui::Event::MouseWheel { .. })));
-    if enabled {
+    if enabled && !app.drawing_offscreen {
         let mut pending: Option<f64> = None;
         for event in &out.events {
             match event {
                 EditEvent::Begin { .. } if live => {
-                    if app.run("develop.beginInteraction", json!({"label":spec.label})).is_ok() {
-                        app.ui.dragging_control = Some(marker.clone());
-                        visit.editing = true;
+                    if let Some(drag) = begin_mask_drag(app, spec) {
+                        visit.drag = Some(drag);
                     }
                 }
-                EditEvent::Update { value, .. } if visit.editing && value.is_finite() => {
-                    let _ = set(app, *value);
-                }
-                EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } if after.is_finite() && !visit.editing => {
-                    // Typed commits and a step of the editor can arrive together (the pending text, then its
-                    // nudge): they are one edit of this row, so only the last value is set, as one Undo step.
-                    pending = Some(*after);
+                EditEvent::Update { value, .. } if value.is_finite() => {
+                    if visit.drag.as_ref().is_some_and(|drag| captured_slider_is_live(app, drag)) {
+                        let _ = set(app, *value);
+                    }
                 }
                 EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } if after.is_finite() => {
-                    if actual(app).is_some_and(|value| (value - *after).abs() > 1e-12) {
-                        let _ = set(app, *after);
-                    }
-                    let _ = app.run("develop.endInteraction", json!({}));
-                    app.ui.dragging_control = None;
-                    visit.editing = false;
+                    let Some(drag) = visit.drag.take() else {
+                        // Typed commits and a step of the editor can arrive together (the pending text, then its
+                        // nudge): they are one edit of this row, so only the last value is set, as one Undo step.
+                        pending = Some(*after);
+                        continue;
+                    };
+                    let last = actual(app).is_some_and(|value| (value - *after).abs() > 1e-12).then_some(*after);
+                    release_mask_drag(app, spec, &drag, last, set);
                 }
-                EditEvent::Cancel { .. } if visit.editing => {
-                    let _ = app.run("develop.cancelInteraction", json!({}));
-                    app.ui.dragging_control = None;
-                    visit.editing = false;
+                EditEvent::Cancel { .. } => {
+                    if let Some(drag) = visit.drag.take() {
+                        cancel_captured_slider(app, &drag);
+                    }
                 }
                 _ => {}
             }
@@ -917,6 +974,9 @@ pub(super) fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, targ
         {
             let _ = set(app, after);
         }
+    }
+    if let Some(drag) = &visit.drag {
+        mask_drag_shown(app, ui.ctx(), drag);
     }
     visit.revision = app.session.catalog.revision;
     visit.pass = pass;
@@ -1355,26 +1415,33 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
         use craft::ui::contract::{Bind, Props as _, Show as _};
         use craft::ui::{text::NumberField, value_drag::Slider};
 
-        #[derive(Clone, Copy)]
+        #[derive(Clone)]
         struct Visit {
             owner: (u64, Option<PhotoId>, Option<u32>),
             revision: u64,
             epoch: u64,
-            editing: bool,
+            pass: u64,
+            drag: Option<SliderInteraction>,
         }
         let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
         let owner = (app.session.library_generation(), app.session.active(), app.session.active_mask);
         let key = ui.scope_id().with(("mask-range-visit", comp, spec.id));
         let revision = app.session.catalog.revision;
-        let mut visit = ui.data(|d| d.get_temp::<Visit>(key)).unwrap_or(Visit { owner, revision, epoch: 0, editing: false });
-        if visit.owner != owner || visit.revision != revision {
+        let pass = ui.ctx().cumulative_pass_nr();
+        let mut visit = ui.data(|d| d.get_temp::<Visit>(key)).unwrap_or(Visit { owner, revision, epoch: 0, pass, drag: None });
+        // (the window's drag is not a screenshot's offscreen frame's to end or to move)
+        if app.drawing_offscreen {
+            visit.drag = None;
+        }
+        // (a row that was not drawn for a while: its drag was ended then, and what is typed next is no release of it)
+        let retired = visit.pass != pass && visit.pass.checked_add(1) != Some(pass);
+        if visit.owner != owner || visit.revision != revision || retired {
             // A foreign document/structural edit gives the slot a fresh SDK identity. Do not
             // cancel an old engine snapshot over a later edit; finish it without replaying input.
-            if real && visit.editing && app.ui.dragging_control.as_deref() == Some(spec.id) {
-                let _ = app.run("develop.endInteraction", json!({}));
-                app.ui.dragging_control = None;
+            if real && let Some(drag) = visit.drag.take() {
+                release_mask_drag(app, spec, &drag, None, &mut set);
             }
-            visit = Visit { owner, revision: app.session.catalog.revision, epoch: visit.epoch.wrapping_add(1), editing: false };
+            visit = Visit { owner, revision: app.session.catalog.revision, epoch: visit.epoch.wrapping_add(1), pass, drag: None };
         }
         let t = Tokens::get(ui.ctx());
         let width = ui.available_width();
@@ -1434,68 +1501,67 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             app: &mut LightcraftApp,
             spec: &ControlSpec,
             event: &EditEvent<T>,
-            editing: &mut bool,
+            drag: &mut Option<SliderInteraction>,
             live_begin: bool,
             number: impl Fn(&T) -> Option<f64>,
             set: &mut impl FnMut(&mut LightcraftApp, f64) -> Result<serde_json::Value, String>,
         ) {
             match event {
                 EditEvent::Begin { .. } if live_begin => {
-                    let _ = app.run("develop.beginInteraction", json!({"label":spec.label}));
-                    app.ui.dragging_control = Some(spec.id.to_owned());
-                    *editing = true;
+                    if let Some(begun) = begin_mask_drag(app, spec) {
+                        *drag = Some(begun);
+                    }
                 }
-                EditEvent::Update { value, .. } if *editing => {
+                EditEvent::Update { value, .. } if drag.as_ref().is_some_and(|drag| captured_slider_is_live(app, drag)) => {
                     if let Some(value) = number(value).filter(|value| value.is_finite()) {
                         let _ = set(app, value);
                     }
                 }
                 EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
                     let after = number(after).filter(|value| value.is_finite());
-                    if let Some(value) = after {
-                        let _ = set(app, value);
-                    }
-                    if *editing {
+                    match (drag.take(), after) {
+                        (Some(drag), Some(value)) => release_mask_drag(app, spec, &drag, Some(value), set),
                         // Clearing an optional field is not a numeric zero. A live edit
                         // with no final value restores its snapshot; a draft does nothing.
-                        let end = if after.is_some() { "develop.endInteraction" } else { "develop.cancelInteraction" };
-                        let _ = app.run(end, json!({}));
-                        app.ui.dragging_control = None;
-                        *editing = false;
+                        (Some(drag), None) => cancel_captured_slider(app, &drag),
+                        (None, Some(value)) => {
+                            let _ = set(app, value);
+                        }
+                        (None, None) => {}
                     }
                 }
-                EditEvent::Cancel { .. } if *editing => {
-                    let _ = app.run("develop.cancelInteraction", json!({}));
-                    app.ui.dragging_control = None;
-                    *editing = false;
+                EditEvent::Cancel { .. } => {
+                    if let Some(drag) = drag.take() {
+                        cancel_captured_slider(app, &drag);
+                    }
                 }
                 _ => {}
             }
         }
-        if enabled {
+        if enabled && !app.drawing_offscreen {
             for event in &track.events {
-                apply(app, spec, event, &mut visit.editing, true, |value| Some(*value), &mut set);
+                apply(app, spec, event, &mut visit.drag, true, |value| Some(*value), &mut set);
             }
             // Typing drafts stay local until commit, as in the original native field.
             // A pointer scrub or wheel run does begin a live engine interaction and keeps one Undo step.
             let live_number = ui.input(|i| i.pointer.primary_down() || i.events.iter().any(|event| matches!(event, egui::Event::MouseWheel { .. })));
             for event in &field.events {
-                apply(app, spec, event, &mut visit.editing, live_number, |value| *value, &mut set);
+                apply(app, spec, event, &mut visit.drag, live_number, |value| *value, &mut set);
             }
             if label.double_clicked() {
                 let _ = set(app, spec.default);
-                if visit.editing {
-                    let _ = app.run("develop.endInteraction", json!({}));
-                    visit.editing = false;
-                    app.ui.dragging_control = None;
+                if let Some(drag) = visit.drag.take() {
+                    release_mask_drag(app, spec, &drag, None, &mut set);
                 }
             }
-        } else if visit.editing {
-            let _ = app.run("develop.cancelInteraction", json!({}));
-            app.ui.dragging_control = None;
-            visit.editing = false;
+        } else if let Some(drag) = visit.drag.take() {
+            cancel_captured_slider(app, &drag);
+        }
+        if let Some(drag) = &visit.drag {
+            mask_drag_shown(app, ui.ctx(), drag);
         }
         visit.revision = app.session.catalog.revision;
+        visit.pass = pass;
         ui.data_mut(|d| d.insert_temp(key, visit));
     }
     let t = Tokens::get(ui.ctx());
@@ -1508,7 +1574,12 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             let (lo, hi) = (*lo, *hi);
             let w = ui.available_width().min(240.0);
             let (_, rect) = ui.allocate_space(vec2(w, 18.0));
-            let resp = Hit::new(&format!("lumRange:{comp}"), crate::i18n::tr("Select Luminance Range")).drag(true).show_at(ui, rect);
+            // another photo's or mask's handles are another widget: a held drag does not carry over to them
+            let owner = (app.session.library_generation(), app.session.active(), app.session.active_mask);
+            let resp = Hit::new(&format!("lumRange:{comp}"), crate::i18n::tr("Select Luminance Range"))
+                .id(ui.scope_id().with(("lumRange", owner, comp)))
+                .drag(true)
+                .show_at(ui, rect);
             let p = ui.painter();
             // dark → light ramp, the selected span outlined
             let n = 24;
@@ -1536,16 +1607,36 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             // Choose at the press position, then keep that handle for the entire drag. Testing
             // proximity on every frame can move the opposite endpoint after a fast/crossing drag.
             let handle_id = resp.id.with("luminance-handle");
+            let drag_key = handle_id.with("drag");
+            // the two handles share one drag, bound to the interaction it began like the sliders'
+            let range = ControlSpec {
+                id: "lumRange",
+                label: "Luminance Range",
+                section: Section::Light,
+                min: 0.0,
+                max: 1.0,
+                default: 0.0,
+                step: 0.01,
+                decimals: 2,
+                track: Track::Plain,
+            };
             let nearer_low = |px: f32| (px - x(lo)).abs() <= (px - x(hi)).abs();
             if resp.drag_started() {
                 if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
                     ui.data_mut(|d| d.insert_temp(handle_id, nearer_low(origin.x)));
                 }
-                let _ = app.run("develop.beginInteraction", json!({"label": "Luminance Range"}));
-                ui.data_mut(|d| d.insert_temp(handle_id.with("begun"), true));
+                match begin_mask_drag(app, &range) {
+                    Some(drag) => {
+                        ui.data_mut(|d| d.insert_temp(drag_key, drag));
+                    }
+                    None => ui.data_mut(|d| d.remove::<SliderInteraction>(drag_key)),
+                }
             }
             // (a drag's position is the framework's: egui drops its own drag when another button comes up)
+            let replaced =
+                resp.dragged() && ui.data(|d| d.get_temp::<SliderInteraction>(drag_key)).is_some_and(|drag| !captured_slider_is_live(app, &drag));
             if (resp.dragged() || resp.clicked())
+                && !replaced
                 && let Some(pos) = if resp.dragged() { resp.drag_pos() } else { resp.interact_pointer_pos() }
             {
                 let v = (((pos.x - rect.left()) / w) as f64).clamp(0.0, 1.0);
@@ -1554,12 +1645,17 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 let (nlo, nhi) = if low { (v.min((hi - 0.01).max(0.0)), hi) } else { (lo, v.max((lo + 0.01).min(1.0))) };
                 update(app, MaskShape::LuminanceRange { lo: nlo, hi: nhi, lo_feather: *lo_feather, hi_feather: *hi_feather });
             }
-            if resp.drag_ended() && ui.data(|d| d.get_temp::<bool>(handle_id.with("begun"))).is_some() {
+            if resp.drag_ended()
+                && let Some(drag) = ui.data(|d| d.get_temp::<SliderInteraction>(drag_key))
+            {
                 ui.data_mut(|d| {
                     d.remove::<bool>(handle_id);
-                    d.remove::<bool>(handle_id.with("begun"));
+                    d.remove::<SliderInteraction>(drag_key);
                 });
-                let _ = app.run("develop.endInteraction", json!({}));
+                release_mask_drag(app, &range, &drag, None, |_, _| Ok(serde_json::Value::Null));
+            }
+            if let Some(drag) = ui.data(|d| d.get_temp::<SliderInteraction>(drag_key)) {
+                mask_drag_shown(app, ui.ctx(), &drag);
             }
             // Smoothness: both falloffs at once
             let smooth = ControlSpec {
