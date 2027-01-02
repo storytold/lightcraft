@@ -35,6 +35,133 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+/// While it lives, its file can be read, but not replaced or removed.
+pub(crate) struct Held {
+    #[cfg(windows)]
+    _open: std::fs::File,
+    #[cfg(unix)]
+    folder: PathBuf,
+}
+
+impl Held {
+    /// `None` (the test is skipped) as root, whom a read-only folder doesn't stop.
+    pub(crate) fn new(file: &Path) -> Option<Held> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // (1: FILE_SHARE_READ)
+            Some(Held { _open: std::fs::OpenOptions::new().read(true).share_mode(1).open(file).unwrap() })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let folder = file.parent().unwrap();
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let held = Held { folder: folder.to_path_buf() };
+            let probe = folder.join("probe");
+            if std::fs::File::create(&probe).is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                lightcraft_testkit::skip!(System, "running as root: a read-only folder can still be written");
+                return None;
+            }
+            Some(held)
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Blocks cleanup inside `home/nested/locked.txt` without blocking renaming `home` to `.removing-<id>` or deleting
+/// `model.onnx`, so tests can exercise a failure after the rename and weights deletion.
+pub(crate) struct NestedBlocker {
+    home_nested: PathBuf,
+    leaving_nested: PathBuf,
+    armed: bool,
+}
+
+/// Let (`allow`) or stop everyone deleting `folder/locked.txt`. Only its permissions do that: `remove_dir_all` takes
+/// read-only files too, and a file held open would stop the folder above it from being renamed.
+#[cfg(windows)]
+fn set_deletable(folder: &Path, allow: bool) -> bool {
+    let set = |path: &Path, right: &str| {
+        let rule = format!("*S-1-1-0:({right})");
+        let args = if allow { ["/remove:d", "*S-1-1-0"] } else { ["/deny", rule.as_str()] };
+        std::process::Command::new("icacls").arg(path).args(args).output().is_ok_and(|out| out.status.success())
+    };
+    let (file, children) = (set(&folder.join("locked.txt"), "DE"), set(folder, "DC"));
+    file && children
+}
+
+impl NestedBlocker {
+    /// `None` (the test is skipped) as root on Unix, whom a read-only folder doesn't stop.
+    pub(crate) fn new(home: &Path) -> Option<Self> {
+        let leaving = home.with_file_name(format!(".removing-{}", home.file_name().unwrap().to_string_lossy()));
+        let home_nested = home.join("nested");
+        let leaving_nested = leaving.join("nested");
+        std::fs::create_dir_all(&home_nested).unwrap();
+        let locked = home_nested.join("locked.txt");
+        std::fs::write(&locked, b"locked").unwrap();
+        #[cfg(windows)]
+        {
+            let blocker = Self { home_nested: home_nested.clone(), leaving_nested, armed: true };
+            assert!(set_deletable(&home_nested, false), "icacls sets the permissions");
+            if std::fs::remove_dir_all(&home_nested).is_ok() {
+                lightcraft_testkit::skip!(System, "this account may delete files whatever their permissions say");
+                return None;
+            }
+            Some(blocker)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home_nested, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let blocker = Self { home_nested: home_nested.clone(), leaving_nested, armed: true };
+            let probe = home_nested.join("probe");
+            if std::fs::File::create(&probe).is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                lightcraft_testkit::skip!(System, "running as root: a read-only folder can still be written");
+                return None;
+            }
+            Some(blocker)
+        }
+    }
+
+    pub(crate) fn release(mut self) {
+        self.unlock();
+        self.armed = false;
+    }
+
+    fn unlock(&self) {
+        for dir in [&self.home_nested, &self.leaving_nested] {
+            #[cfg(windows)]
+            if dir.exists() {
+                set_deletable(dir, true);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if dir.exists() {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for NestedBlocker {
+    fn drop(&mut self) {
+        if self.armed {
+            self.unlock();
+        }
+    }
+}
+
 fn write_png(path: &Path, seed: u8) {
     let (w, h) = (40usize, 24usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 6) as u8, (i / w * 9) as u8, seed, 255]).collect();

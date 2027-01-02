@@ -61,11 +61,27 @@ fn row(m: &DenoiserManifest, installed: bool, selected: bool, accepted: &Value) 
     })
 }
 
+fn pending_removals(dir: &Path) -> Vec<Value> {
+    super::pending_model_removals(dir, |id| id != lightcraft_denoise::builtin::ID && lightcraft_denoise::licence::valid_id(id))
+        .into_iter()
+        .map(|(id, path)| {
+            let name = read_capped(&path.join("denoise-model.json"), MAX_MANIFEST_BYTES)
+                .and_then(|b| manifest::parse(&b).ok())
+                .filter(|m| m.id == id)
+                .map(|m| m.name)
+                .or_else(|| known::find(&id).map(|k| k.manifest.name))
+                .unwrap_or_else(|| id.clone());
+            json!({"id": id, "name": name})
+        })
+        .collect()
+}
+
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     s.denoise_refresh_active(true);
     let dir = s.denoise.models_dir.clone();
     let st = dir.as_deref().map(read_settings).unwrap_or_default();
     let installed = dir.as_deref().map(installed_models).unwrap_or_default();
+    let pending = dir.as_deref().map(pending_removals).unwrap_or_default();
     let on_disk = |id: &str| installed.iter().find(|i| i.manifest.id == id);
     let chosen = |id: &str| st.model.as_deref() == Some(id);
     let mut models: Vec<Value> = Vec::new();
@@ -91,6 +107,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
         "threads": st.threads,
         "runOn": st.run_on().name(),
         "models": models,
+        "pendingRemovals": pending,
     }))
 }
 
@@ -559,23 +576,44 @@ fn test(s: &mut Session, p: &Value) -> Result<Value> {
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.models.remove";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing `id`"))?;
-    let dir = model_change_dir(s, C)?;
+    let pending_only = match p.get("pendingOnly") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(C, "`pendingOnly` must be true or false"))?,
+    };
+    if id == lightcraft_denoise::builtin::ID {
+        return Err(bad(C, "the built-in denoiser cannot be removed"));
+    }
     if !lightcraft_denoise::licence::valid_id(id) {
         return Err(bad(C, "not a model id"));
     }
+    if pending_only {
+        let dir = models_dir(s, C)?;
+        let home = dir.join(id);
+        match super::remove_pending_model_folder(&home) {
+            Ok(()) => return Ok(json!({"removed": id, "model": read_settings(&dir).model})),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(bad(C, "no incomplete removal for that model")),
+            Err(e) => return Err(fail("could not remove the model", e)),
+        }
+    }
+    let dir = model_change_dir(s, C)?;
     let home = dir.join(id);
-    // only a folder that is a model (it has a manifest) is ever deleted
-    if !home.join("denoise-model.json").is_file() {
+    // Refuse an unrecognized `.removing-<id>` collision before changing settings.
+    super::ensure_model_removal_slot(&home).map_err(|e| fail("could not remove the model", e))?;
+    // only a folder that is a model (it has a manifest) is ever deleted, and what is left of one
+    if !home.join("denoise-model.json").is_file() && !super::model_removal_pending(&home) {
         return Err(bad(C, "that model is not installed"));
     }
-    std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
+    // the settings go first: when they can't be written, the model is still there and in use, and this can be tried again
     let mut st = read_settings(&dir);
     if st.model.as_deref() == Some(id) {
         st.model = installed_models(&dir).into_iter().map(|i| i.manifest.id).find(|m| m != id);
         write_settings(&dir, &st).map_err(EngineError::Other)?;
     }
+    let removed = super::remove_model_folder(&home, "denoise-model.json");
+    // (also when the folder stays: another model may have been chosen)
     s.denoise.touch();
     s.denoise_refresh_active(true);
+    removed.map_err(|e| fail("could not remove the model", e))?;
     Ok(json!({"removed": id, "model": st.model}))
 }
 
@@ -836,14 +874,14 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             photo_model
         ),
-        cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, tile, known, downloadHost, downloadSizeBytes, installed, selected, accepted}]} — `sizeBytes` is the ONNX model size. `downloadSizeBytes` is the transfer size, or null when there is no pinned download", always, list),
+        cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, tile, known, downloadHost, downloadSizeBytes, installed, selected, accepted}], pendingRemovals: [{id, name}]} — `sizeBytes` is the ONNX model size. `downloadSizeBytes` is the transfer size, or null when there is no pinned download", always, list),
         cmd!(query "denoise.models.inspect", "Inspect Denoise Model", [], None, "{path} → model terms from the catalog or an adjacent manifest; never executes the file", always, inspect),
         cmd!(query "denoise.models.install", "Install Denoise Model", [], None, "{path, acknowledged: true, activate?: true, background?: false, inspectedModel?: manifest} → {installed, model} or {started} — install a denoise model from a file: an .onnx with a denoise-model.json beside it, or an archive LightCraft knows (the darktable `.dtmodel`). `acknowledged` must be true: the user has been shown the model's licence and accepted it. Pass the manifest from inspect as `inspectedModel` to reject a changed description. Unless `activate` is false it becomes the default for new denoise edits", always, install),
         cmd!(query "denoise.models.download", "Download Denoise Model", [], None, "{id, acknowledged: true} → {started, from} — fetch a model LightCraft has a pinned address for (see `downloadHost` in the list) in the background over HTTPS with lightcraft-fetch. `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, installed and chosen if no default model is set; `denoise.models.downloads` shows how far it is", always, download),
         cmd!(query "denoise.models.downloads", "Denoise Model Downloads", [], None, "{} → {running, downloads: [{id, state: running | done | installed | failed | cancelled, bytes, total, error, from}]} — also installs any download that has arrived", always, downloads),
         cmd!(query "denoise.models.downloadCancel", "Cancel Denoise Model Download", [], None, "{id} → {discarded} — stop a download, or delete a finished one that was not installed", always, download_cancel),
         cmd!(query "denoise.models.test", "Test Denoise Model", [], None, "{id} → {ok, result} — load an installed model and check it gives sensible pictures; needs the denoise runtime", always, test),
-        cmd!(query "denoise.models.remove", "Remove Denoise Model", [], None, "{id} → {removed, model} — delete an installed model (its cached pictures stay until they are evicted)", always, remove),
+        cmd!(query "denoise.models.remove", "Remove Denoise Model", [], None, "{id, pendingOnly?: bool} → {removed, model} — delete an installed model or finish an incomplete removal (`pendingOnly: true` cleans up only a leftover `.removing-<id>` folder without touching an installed model; its cached pictures stay until they are evicted)", always, remove),
         cmd!(query "denoise.models.select", "Choose Denoise Model", [], None, "{id: installed model | null} → {model} — choose the default for new denoise edits; null uses the built-in denoiser", always, select),
         cmd!(query "denoise.settings", "Denoise Settings", [], None, "{auto?: bool, cacheGb?: 1..10000, threads?: 1..64 | null, runOn?: auto | gpu | cpu} → the settings — `auto`: make the picture of the photos being looked at that have a Denoise amount; `cacheGb`: how much the cached pictures may take; `threads`: most tiles run at once; `runOn`: where the model runs — `auto` (the default) the graphics card where it is faster than the processor (both timed on this computer when the card is set up), `gpu` the card whenever it can run the model, `cpu` the processor. X-Trans photos always use the processor. Setting `runOn` also lets the card be tried again after a set-up that failed or closed LightCraft", always, settings),
         cmd!(

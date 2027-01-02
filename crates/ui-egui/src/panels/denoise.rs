@@ -481,6 +481,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         hint(ui, t, "This build cannot run your own denoise models.");
     }
     let all: Vec<Value> = list["models"].as_array().cloned().unwrap_or_default();
+    let pending: Vec<Value> = list["pendingRemovals"].as_array().cloned().unwrap_or_default();
     let downloads = app
         .session
         .execute("denoise.models.downloads", &json!({}))
@@ -490,7 +491,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let installing = downloads.iter().any(|d| d["id"] == "local-install" && d["state"].as_str() == Some("installing"));
     install_from_file(app, ui, t, runtime, installing);
     manifest_help(ui, t);
-    if all.is_empty() {
+    if all.is_empty() && pending.is_empty() {
         hint(
             ui,
             t,
@@ -503,6 +504,9 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             Some("failed") => hint(ui, t, job["error"].as_str().unwrap_or("Model installation failed")),
             _ => {}
         }
+    }
+    for p in &pending {
+        pending_removal_row(app, ui, t, p);
     }
     for m in &all {
         let dl = downloads.iter().find(|d| d["id"] == m["id"]);
@@ -796,6 +800,36 @@ fn install_button(ui: &mut egui::Ui, enabled: bool, busy: bool) -> bool {
     real && enabled && ui.is_enabled() && shown.clicked()
 }
 
+fn pending_removal_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let Some(id) = p["id"].as_str().filter(|id| !id.is_empty()) else { return };
+    let name = p["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(id);
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, gap.tight as i8)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).color(t.text));
+                    ui.label(RichText::new(tr("removal incomplete")).color(t.caution));
+                });
+                ui.label(
+                    RichText::new(tr("Leftover files from an earlier removal could not be deleted."))
+                        .font(Tokens::role(ui, TypeRole::Label))
+                        .color(t.text_dim),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = model_button(ui, &format!("denoise:retryRemove:{id}"), "Retry removal");
+                if r.clicked() {
+                    if let Err(e) = app.run("denoise.models.remove", json!({"id": id, "pendingOnly": true})) {
+                        app.toast_error(ui.ctx(), sentence(&e));
+                    }
+                    app.caches.denoise.epoch += 1;
+                }
+            });
+        });
+    });
+}
+
 fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Option<&Value>, can_run: bool) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let id = m["id"].as_str().unwrap_or("").to_string();
@@ -864,7 +898,9 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                 if installed {
                     let r = model_button(ui, &format!("denoise:remove:{id}"), "Remove");
                     if r.clicked() {
-                        let _ = app.run("denoise.models.remove", json!({"id": id}));
+                        if let Err(e) = app.run("denoise.models.remove", json!({"id": id})) {
+                            app.toast_error(ui.ctx(), sentence(&e));
+                        }
                         app.caches.denoise.epoch += 1;
                     }
                     if selected {

@@ -382,8 +382,15 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         scan_progress(app, ui, t);
     }
     let all: Vec<Value> = list["models"].as_array().cloned().unwrap_or_default();
+    let pending: Vec<Value> = list["pendingRemovals"].as_array().cloned().unwrap_or_default();
     let downloads =
         app.session.execute("faces.models.downloads", &json!({})).map(|v| v["downloads"].as_array().cloned().unwrap_or_default()).unwrap_or_default();
+    if !pending.is_empty() {
+        heading(ui, t, "Incomplete removals");
+        for p in &pending {
+            pending_removal_row(app, ui, t, p);
+        }
+    }
     matching_section(app, ui, t, &list);
     gpu_section(app, ui, t, &list["gpu"]);
     heading(ui, t, "Face detector");
@@ -425,6 +432,36 @@ fn scan_progress(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let text = format!("Scanning photos for faces: {left} left · {faces} faces so far");
     crate::progress::Progress::new(Some(1.0 - left as f32 / peak as f32)).label(text).widget("faces:scanProgress").show(ui);
+}
+
+fn pending_removal_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let Some(id) = p["id"].as_str().filter(|id| !id.is_empty()) else { return };
+    let name = p["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(id);
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, gap.tight as i8)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).color(t.text));
+                    ui.label(RichText::new(crate::i18n::tr("removal incomplete")).color(t.caution));
+                });
+                ui.label(
+                    RichText::new(crate::i18n::tr("Leftover files from an earlier removal could not be deleted."))
+                        .font(Tokens::role(ui, TypeRole::Label))
+                        .color(t.text_dim),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = face_button(ui, &format!("faces:retryRemove:{id}"), "Retry removal", true);
+                if r.clicked() {
+                    if let Err(e) = app.run("faces.models.remove", json!({"id": id, "pendingOnly": true})) {
+                        app.toast_error(ui.ctx(), sentence(&e));
+                    }
+                    app.caches.faces_epoch += 1;
+                }
+            });
+        });
+    });
 }
 
 fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Option<&Value>, can_run: bool) {
@@ -502,7 +539,9 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                 if installed {
                     let r = face_button(ui, &format!("faces:remove:{id}"), "Remove", true);
                     if r.clicked() {
-                        let _ = app.run("faces.models.remove", json!({"id": id}));
+                        if let Err(e) = app.run("faces.models.remove", json!({"id": id})) {
+                            app.toast_error(ui.ctx(), sentence(&e));
+                        }
                         app.caches.faces_epoch += 1;
                     }
                     if !selected && !detector {

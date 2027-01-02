@@ -279,12 +279,28 @@ fn inspect_file(path: &str, cmd: &str, known_sha: Option<&str>, extra: &[ModelMa
     Ok(Inspection { sha256, size: meta.len(), file_name, suggestion })
 }
 
+fn pending_removals(s: &Session, dir: &Path) -> Vec<Value> {
+    super::pending_model_removals(dir, manifest::valid_id)
+        .into_iter()
+        .map(|(id, path)| {
+            let name = read_capped(&path.join("face-model.json"), MAX_MANIFEST_BYTES)
+                .and_then(|b| manifest::parse(&b).ok())
+                .filter(|m| m.id == id)
+                .map(|m| m.name)
+                .or_else(|| known::all().into_iter().find(|k| k.id == id).map(|k| k.name))
+                .or_else(|| s.face_catalog.entries.iter().find(|e| e.manifest.id == id).map(|e| e.manifest.name.clone()))
+                .unwrap_or_else(|| id.clone());
+            json!({"id": id, "name": name})
+        })
+        .collect()
+}
+
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     refresh_catalog(s);
     let dir = s.face_models_dir.clone();
-    let (settings, installed) = match &dir {
-        Some(d) => (read_settings(d), installed_models(d)),
-        None => (FaceSettings::default(), Vec::new()),
+    let (settings, installed, pending) = match &dir {
+        Some(d) => (read_settings(d), installed_models(d), pending_removals(s, d)),
+        None => (FaceSettings::default(), Vec::new(), Vec::new()),
     };
     let on_disk = |id: &str| installed.iter().find(|i| i.manifest.id == id);
     let mut models: Vec<Value> = Vec::new();
@@ -319,6 +335,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
         // Native builds always have the pure-Rust runner; model files/background scanning remain native-only.
         "runtime": cfg!(not(target_arch = "wasm32")),
         "models": models,
+        "pendingRemovals": pending,
         // the user's own list of models to download: where it goes, how many it holds, and what was wrong with the rest
         "catalog": {
             "path": dir.as_ref().map(|d| d.join("catalog.json").display().to_string()),
@@ -575,26 +592,40 @@ fn test(s: &mut Session, p: &Value) -> Result<Value> {
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.models.remove";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing `id`"))?;
+    let pending_only = match p.get("pendingOnly") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(C, "`pendingOnly` must be true or false"))?,
+    };
     let dir = models_dir(s, C)?;
     if !manifest::valid_id(id) {
         return Err(bad(C, "not a model id"));
     }
     let home = dir.join(id);
-    // only a folder that is a model (it has a manifest) is ever deleted
-    if !home.join("face-model.json").is_file() {
+    if pending_only {
+        return match super::remove_pending_model_folder(&home) {
+            Ok(()) => Ok(json!({"removed": id, "embedder": read_settings(&dir).embedder})),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(bad(C, "no incomplete removal for that model")),
+            Err(e) => Err(fail("could not remove the model", e)),
+        };
+    }
+    // Refuse an unrecognized `.removing-<id>` collision before changing settings.
+    super::ensure_model_removal_slot(&home).map_err(|e| fail("could not remove the model", e))?;
+    // only a folder that is a model (it has a manifest) is ever deleted, and what is left of one
+    if !home.join("face-model.json").is_file() && !super::model_removal_pending(&home) {
         return Err(bad(C, "that model is not installed"));
     }
-    std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
+    // the settings go first: when they can't be written, the model is still there and in use, and this can be tried again
     let mut st = read_settings(&dir);
     if st.embedder.as_deref() == Some(id) {
-        #[cfg(not(target_arch = "wasm32"))]
-        s.faces.model_changed();
         // another installed recogniser takes over, so recognition keeps working; with none left nothing is chosen
         st.embedder = installed_models(&dir).into_iter().find(|i| i.manifest.id != id && i.manifest.role == Role::Embedder).map(|i| i.manifest.id);
         // on with nothing to run is not a state (issue #678)
         st.enabled &= st.embedder.is_some();
         write_settings(&dir, &st)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        s.faces.model_changed();
     }
+    super::remove_model_folder(&home, "face-model.json").map_err(|e| fail("could not remove the model", e))?;
     Ok(json!({"removed": id, "embedder": st.embedder}))
 }
 
@@ -647,14 +678,14 @@ fn enable(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "faces.models.list", "Face Models", [], None, "{} → {dir, enabled, embedder, topFaces, topFacesDefault, topFacesMax, skipOdd, runtime, models: [{id, name, role, licence{name, commercial, url, notice}, provenance, source, sizeBytes, known, installed, selected}]}", always, list),
+        cmd!(query "faces.models.list", "Face Models", [], None, "{} → {dir, enabled, embedder, topFaces, topFacesDefault, topFacesMax, skipOdd, runtime, models: [{id, name, role, licence{name, commercial, url, notice}, provenance, source, sizeBytes, known, installed, selected}], pendingRemovals: [{id, name}]}", always, list),
         cmd!(query "faces.models.inspect", "Inspect Face Model File", [], None, "{path} → what a .onnx file is: {kind: known | draft | unsupported, model, assumptions, reason, alreadyInstalled}; installs nothing", always, inspect),
         cmd!(query "faces.models.install", "Install Face Model", [], None, "{path, acknowledged: true, activate?: true} → {installed, active: {embedder, enabled}} — copy a .onnx face recognition model into the models folder. `acknowledged` must be true: the user has been shown its licence (see inspect) and accepted it. Unless `activate` is false the model becomes the one in use and recognition is switched on; an earlier model stays installed", always, install),
         cmd!(query "faces.models.download", "Download Face Model", [], None, "{id, acknowledged: true} → {started, from} — fetch a recognition model LightCraft has a pinned address for (see `downloadHost` in the list), in the background over pure-Rust https (lightcraft-fetch). `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, then installed, chosen and switched on by itself; `faces.models.downloads` shows how far it is", always, download),
         cmd!(query "faces.models.downloads", "Face Model Downloads", [], None, "{} → {running, downloads: [{id, state: running | done | installed | failed | cancelled, bytes, total, error, from}]} — also installs any download that has arrived; `installed` stays listed until `faces.models.downloadCancel` clears it", always, downloads),
         cmd!(query "faces.models.downloadCancel", "Cancel Face Model Download", [], None, "{id} → {discarded} — stop a download, or delete a finished one that was not installed", always, download_cancel),
         cmd!(query "faces.models.test", "Test Face Model", [], None, "{id} → {ok, result: {loadMs, embedMs, dimension, checks}} — load an installed recognition model and check it gives sensible faces; needs the recognition runtime", always, test),
-        cmd!(query "faces.models.remove", "Remove Face Model", [], None, "{id} — delete an installed model", always, remove),
+        cmd!(query "faces.models.remove", "Remove Face Model", [], None, "{id, pendingOnly?: bool} — delete an installed model or finish an incomplete removal (`pendingOnly: true` cleans up only a leftover `.removing-<id>` folder without touching an installed model)", always, remove),
         cmd!(query "faces.models.select", "Choose Face Recognition Model", [], None, "{id: installed recogniser | null}", always, select),
         cmd!(query "faces.enable", "Face Recognition On/Off", [], None, "{enabled?: bool} (toggles when omitted)", always, enable),
         cmd!(query "faces.matching", "Face Matching", [], None, "{topFaces?: 1..8 | null, skipOdd?: bool} → {topFaces, topFacesDefault, topFacesMax, skipOdd} — how many of a person's best matching faces a suggestion's score is the mean of (Settings ▸ Faces; null goes back to the default). More faces make two odd photos of someone (blurred, in profile) less able to carry a stranger. Only the scores of people with more faces than the count before can fall: a person with fewer faces is scored on the ones they have. `skipOdd` leaves a person's odd faces (far from their average face: from behind, misnamed) out when their page looks for faces like theirs (off by default)", always, matching),

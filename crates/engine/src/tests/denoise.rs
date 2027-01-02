@@ -15,7 +15,7 @@ use web_time::Duration;
 use crate::Session;
 use crate::denoise::{Loader, Model, PhotoState, RunOn};
 use crate::export::{ExportOptions, export_photo};
-use crate::tests_xmp::{synthetic_dng_of, temp_dir};
+use crate::tests_xmp::{Held, NestedBlocker, synthetic_dng_of, temp_dir};
 
 /// A model that makes every output pixel half of its cell's colour: a picture that is plainly not the plain one.
 struct Dim {
@@ -242,6 +242,216 @@ fn download_activation_keeps_a_default_selected_during_installation() {
 #[test]
 fn download_activation_chooses_the_download_when_the_default_is_cleared_during_installation() {
     select_during_download_install("clear-during-download", Some("stand-in"), None, "downloaded");
+}
+
+#[test]
+fn a_model_removal_that_fails_can_be_tried_again() {
+    let mut x = setup("remove-again", true);
+    let models = x.dir.join("denoise-models");
+    let home = models.join("stand-in");
+    let remove = |s: &mut Session| s.execute("denoise.models.remove", &json!({"id": "stand-in"}));
+    // (asked of the session itself: listing the models chooses the one in use anew)
+    let active = |s: &Session| s.denoise.active.as_ref().map(|a| a.id.clone());
+    x.s.execute("denoise.models.list", &json!({})).unwrap();
+    assert_eq!(active(&x.s).as_deref(), Some("stand-in"));
+    // the settings can't be written: the model is still there, and still the one in use
+    let Some(held) = Held::new(&models.join("settings.json")) else {
+        drop(x.s);
+        let _ = std::fs::remove_dir_all(x.dir);
+        return;
+    };
+    assert!(remove(&mut x.s).is_err());
+    assert_eq!(active(&x.s).as_deref(), Some("stand-in"));
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("denoise-model.json").exists());
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "stand-in");
+    // its weights can't go: it is still installed, and no longer in use
+    let Some(held) = Held::new(&home.join("model.onnx")) else {
+        drop(x.s);
+        let _ = std::fs::remove_dir_all(x.dir);
+        return;
+    };
+    assert!(remove(&mut x.s).is_err());
+    assert_eq!(active(&x.s).as_deref(), Some("builtin"));
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("denoise-model.json").exists());
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], Value::Null);
+    // the record beside its weights can't go: the weights stay too, so the model is still listed
+    let Some(held) = Held::new(&home.join("installed.json")) else {
+        drop(x.s);
+        let _ = std::fs::remove_dir_all(x.dir);
+        return;
+    };
+    assert!(remove(&mut x.s).is_err());
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("denoise-model.json").exists());
+    remove(&mut x.s).unwrap();
+    assert!(!home.exists());
+    assert!(remove(&mut x.s).is_err(), "nothing is left to remove");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A removal that stopped before its last step leaves an empty folder. Finishing it takes only that one: another folder
+/// that has the model's name by now is not a model.
+#[test]
+fn finishing_a_removal_leaves_another_folder_of_that_name() {
+    let mut x = setup("remove-leftover", true);
+    let home = x.dir.join("denoise-models/stand-in");
+    let leaving = home.with_file_name(".removing-stand-in");
+    std::fs::create_dir(&leaving).unwrap();
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["pendingRemovals"][0]["id"], "stand-in");
+
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("keep.txt"), b"do not delete").unwrap();
+    x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).unwrap();
+    assert!(!leaving.exists());
+    assert_eq!(std::fs::read(home.join("keep.txt")).unwrap(), b"do not delete");
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err(), "nothing is left to remove");
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Another program can put a file into the empty folder after it was looked at.
+#[test]
+fn a_file_added_to_an_empty_removing_folder_stays() {
+    let x = setup("remove-race", true);
+    let leaving = x.dir.join("denoise-models/.removing-stand-in");
+    std::fs::create_dir(&leaving).unwrap();
+    std::fs::write(leaving.join("keep.txt"), b"do not delete").unwrap();
+    assert!(crate::cmd::remove_owned_leaving_folder(&leaving, "stand-in").is_err());
+    assert_eq!(std::fs::read_dir(&leaving).unwrap().count(), 1, "nor is it marked as LightCraft's");
+    assert_eq!(std::fs::read(leaving.join("keep.txt")).unwrap(), b"do not delete");
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn removing_a_model_refuses_an_unrecognized_removing_folder() {
+    let mut x = setup("remove-collision", true);
+    let models = x.dir.join("denoise-models");
+    let home = models.join("stand-in");
+    let collision = models.join(".removing-stand-in");
+    std::fs::create_dir(&collision).unwrap();
+    let sentinel = collision.join("keep.txt");
+    std::fs::write(&sentinel, b"do not delete").unwrap();
+
+    let listed = x.s.execute("denoise.models.list", &json!({})).unwrap();
+    assert_eq!(listed["pendingRemovals"], json!([]), "unrecognized folder must not be listed as pending cleanup");
+
+    let err = x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).unwrap_err().to_string();
+    assert!(err.contains("not created by LightCraft"), "{err}");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not delete");
+    assert!(home.join("model.onnx").exists() && home.join("denoise-model.json").exists());
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "stand-in");
+
+    // A marker naming a different model id is still unrecognized.
+    std::fs::write(collision.join(".lightcraft-removing-model-other-model"), b"").unwrap();
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not delete");
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));
+
+    // Once the foreign folder is gone, removing the installed model works; a foreign folder alone is also refused.
+    std::fs::remove_dir_all(&collision).unwrap();
+    x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).unwrap();
+    assert!(!home.exists());
+    std::fs::create_dir(&collision).unwrap();
+    std::fs::write(&sentinel, b"still mine").unwrap();
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"still mine");
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn a_failed_cleanup_after_rename_is_exposed_and_can_be_retried() {
+    let mut x = setup("remove-pending", true);
+    let models = x.dir.join("denoise-models");
+    let home = models.join("stand-in");
+    let leaving = models.join(".removing-stand-in");
+    let Some(blocker) = NestedBlocker::new(&home) else {
+        drop(x.s);
+        let _ = std::fs::remove_dir_all(x.dir);
+        return;
+    };
+
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
+    assert!(!home.exists(), "rename succeeded before cleanup failed");
+    assert!(leaving.is_dir() && !leaving.join("model.onnx").exists(), "weights were deleted before cleanup failed");
+    let marker = std::fs::metadata(leaving.join(".lightcraft-removing-model-stand-in")).unwrap();
+    assert_eq!(marker.len(), 0, "the marker needs no room on a full disk");
+
+    let listed = x.s.execute("denoise.models.list", &json!({})).unwrap();
+    assert!(listed["models"].as_array().unwrap().iter().all(|m| m["id"] != "stand-in"), "{listed}");
+    assert_eq!(listed["pendingRemovals"], json!([{"id": "stand-in", "name": "Stand-in"}]));
+
+    // Retrying while still blocked fails without losing the ownership marker.
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["pendingRemovals"], json!([{"id": "stand-in", "name": "Stand-in"}]));
+
+    blocker.release();
+    x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).unwrap();
+    assert!(!leaving.exists());
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn pending_only_retry_preserves_a_reinstalled_model() {
+    let mut x = setup("remove-pending-reinstall", true);
+    let models = x.dir.join("denoise-models");
+    let home = models.join("stand-in");
+    let leaving = models.join(".removing-stand-in");
+    let Some(blocker) = NestedBlocker::new(&home) else {
+        drop(x.s);
+        let _ = std::fs::remove_dir_all(x.dir);
+        return;
+    };
+
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
+    assert!(!home.exists() && leaving.is_dir());
+
+    // Reinstall the same model id while the earlier removal's leftover folder is still pending.
+    let onnx = model_files(&x.dir, "stand-in");
+    x.s.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap();
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "stand-in");
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["pendingRemovals"], json!([{"id": "stand-in", "name": "Stand-in"}]));
+
+    // Invalid pendingOnly values (including null) and the built-in denoiser are refused without touching the model.
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in", "pendingOnly": "yes"})).is_err());
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in", "pendingOnly": null})).is_err());
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "builtin"})).is_err());
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "builtin", "pendingOnly": true})).is_err());
+    assert!(home.join("model.onnx").is_file() && x.s.execute("denoise.models.list", &json!({})).unwrap()["model"] == "stand-in");
+
+    // A failed pending-only retry leaves the reinstalled model installed and selected.
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in", "pendingOnly": true})).is_err());
+    assert!(home.join("model.onnx").is_file() && home.join("denoise-model.json").is_file());
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "stand-in");
+
+    // Once unblocked, pending-only retry clears only `.removing-stand-in` and keeps the reinstalled model active.
+    blocker.release();
+    let reply = x.s.execute("denoise.models.remove", &json!({"id": "stand-in", "pendingOnly": true})).unwrap();
+    assert_eq!(reply["model"], "stand-in");
+    assert!(!leaving.exists());
+    assert!(home.join("model.onnx").is_file() && home.join("denoise-model.json").is_file());
+    let listed = x.s.execute("denoise.models.list", &json!({})).unwrap();
+    assert_eq!(listed["model"], "stand-in");
+    assert_eq!(listed["pendingRemovals"], json!([]));
+    assert!(listed["models"].as_array().unwrap().iter().any(|m| m["id"] == "stand-in" && m["installed"] == true));
+    // A second pending-only call fails without touching the installed model.
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in", "pendingOnly": true})).is_err());
+    assert!(home.join("model.onnx").is_file());
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
 }
 
 #[test]

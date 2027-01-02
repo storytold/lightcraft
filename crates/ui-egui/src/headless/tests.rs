@@ -207,6 +207,257 @@ fn denoise_manifest_help_copies_a_valid_example() {
     assert_eq!(manifest.id, "my-bayer-model");
 }
 
+struct NestedModelBlocker {
+    home_nested: std::path::PathBuf,
+    leaving_nested: std::path::PathBuf,
+    armed: bool,
+}
+
+/// Let (`allow`) or stop everyone deleting `folder/locked.txt`. Only its permissions do that: `remove_dir_all` takes
+/// read-only files too, and a file held open would stop the folder above it from being renamed.
+#[cfg(windows)]
+fn set_deletable(folder: &std::path::Path, allow: bool) -> bool {
+    let set = |path: &std::path::Path, right: &str| {
+        let rule = format!("*S-1-1-0:({right})");
+        let args = if allow { ["/remove:d", "*S-1-1-0"] } else { ["/deny", rule.as_str()] };
+        std::process::Command::new("icacls").arg(path).args(args).output().is_ok_and(|out| out.status.success())
+    };
+    let (file, children) = (set(&folder.join("locked.txt"), "DE"), set(folder, "DC"));
+    file && children
+}
+
+impl NestedModelBlocker {
+    fn new(home: &std::path::Path) -> Option<Self> {
+        let leaving = home.with_file_name(format!(".removing-{}", home.file_name().unwrap().to_string_lossy()));
+        let home_nested = home.join("nested");
+        let leaving_nested = leaving.join("nested");
+        std::fs::create_dir_all(&home_nested).unwrap();
+        let locked = home_nested.join("locked.txt");
+        std::fs::write(&locked, b"locked").unwrap();
+        #[cfg(windows)]
+        {
+            let blocker = Self { home_nested: home_nested.clone(), leaving_nested, armed: true };
+            assert!(set_deletable(&home_nested, false), "icacls sets the permissions");
+            if std::fs::remove_dir_all(&home_nested).is_ok() {
+                lightcraft_testkit::skip!(System, "this account may delete files whatever their permissions say");
+                return None;
+            }
+            Some(blocker)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home_nested, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let blocker = Self { home_nested: home_nested.clone(), leaving_nested, armed: true };
+            let probe = home_nested.join("probe");
+            if std::fs::File::create(&probe).is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                lightcraft_testkit::skip!(System, "running as root: a read-only folder can still be written");
+                return None;
+            }
+            Some(blocker)
+        }
+    }
+
+    fn release(mut self) {
+        self.unlock();
+        self.armed = false;
+    }
+
+    fn unlock(&self) {
+        for dir in [&self.home_nested, &self.leaving_nested] {
+            #[cfg(windows)]
+            if dir.exists() {
+                set_deletable(dir, true);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if dir.exists() {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for NestedModelBlocker {
+    fn drop(&mut self) {
+        if self.armed {
+            self.unlock();
+        }
+    }
+}
+
+#[test]
+fn denoise_settings_exposes_incomplete_removal_and_retries_cleanup() {
+    use crate::state::Dialog;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.view.ctx.enable_accesskit();
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("denoise-models");
+    let home = models.join("stand-in");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("model.onnx"), b"stand-in weights").unwrap();
+    std::fs::write(
+        home.join("denoise-model.json"),
+        json!({
+            "id": "stand-in", "name": "Stand-in", "version": "1",
+            "domain": "bayerToRgb", "tile": 64, "overlap": 16, "gain": {"kind": "none"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(home.join("installed.json"), b"{}").unwrap();
+    let leaving = models.join(".removing-stand-in");
+    let Some(blocker) = NestedModelBlocker::new(&home) else { return };
+
+    h.app.session.set_denoise_models_dir(Some(models));
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "denoise".into() });
+    h.settle(SETTLE);
+    h.request("ui.widgets", json!({}), t);
+    h.step();
+    let before = h.request("ui.widgets", json!({"filter": "denoise:"}), t).to_string();
+    assert!(before.contains("\"denoise:remove:stand-in\"") && !before.contains("\"denoise:retryRemove:stand-in\""), "{before}");
+
+    // Clicking Remove renames the folder and deletes model.onnx, then fails on the nested blocker.
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "denoise:remove:stand-in"}), t)["ok"], true);
+    h.settle(SETTLE);
+    h.step();
+    assert!(!home.exists() && leaving.is_dir() && !leaving.join("model.onnx").exists());
+    assert!(h.app.ui.toast.is_some(), "the failed cleanup is reported to the user");
+    let pending = h.request("ui.widgets", json!({"filter": "denoise:"}), t).to_string();
+    assert!(pending.contains("\"denoise:retryRemove:stand-in\"") && !pending.contains("\"denoise:remove:stand-in\""), "{pending}");
+    assert!(h.painted_text().iter().any(|s| s == "removal incomplete"), "{:?}", h.painted_text());
+    let has_retry_button = h
+        .view
+        .accesskit
+        .as_ref()
+        .is_some_and(|tree| tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Retry removal")));
+    assert!(has_retry_button, "Retry removal is exposed as an accessible Button");
+
+    // Clear the blocker and finish cleanup through the GUI Retry removal button.
+    blocker.release();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "denoise:retryRemove:stand-in"}), t)["ok"], true);
+    h.settle(SETTLE);
+    h.step();
+    assert!(!leaving.exists());
+    assert_eq!(h.app.session.execute("denoise.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));
+    let after = h.request("ui.widgets", json!({"filter": "denoise:"}), t).to_string();
+    assert!(!after.contains("\"denoise:retryRemove:stand-in\""), "{after}");
+}
+
+#[test]
+fn denoise_settings_retry_removal_preserves_reinstalled_model() {
+    use crate::state::Dialog;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("denoise-models");
+    let home = models.join("stand-in");
+    let manifest = json!({
+        "id": "stand-in", "name": "Stand-in", "version": "1",
+        "domain": "bayerToRgb", "tile": 64, "overlap": 16, "gain": {"kind": "none"},
+    })
+    .to_string();
+    let write_installed = || {
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("model.onnx"), b"stand-in weights").unwrap();
+        std::fs::write(home.join("denoise-model.json"), &manifest).unwrap();
+        std::fs::write(home.join("installed.json"), b"{}").unwrap();
+    };
+    write_installed();
+    let leaving = models.join(".removing-stand-in");
+    let Some(blocker) = NestedModelBlocker::new(&home) else { return };
+
+    h.app.session.set_denoise_models_dir(Some(models));
+    assert!(h.app.session.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
+    assert!(!home.exists() && leaving.is_dir());
+
+    // Reinstall and select the same model id while `.removing-stand-in` is still pending.
+    write_installed();
+    h.app.session.execute("denoise.models.select", &json!({"id": "stand-in"})).unwrap();
+
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "denoise".into() });
+    h.settle(SETTLE);
+    h.request("ui.widgets", json!({}), t);
+    h.step();
+    let both = h.request("ui.widgets", json!({"filter": "denoise:"}), t).to_string();
+    assert!(both.contains("\"denoise:retryRemove:stand-in\"") && both.contains("\"denoise:remove:stand-in\""), "{both}");
+
+    blocker.release();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "denoise:retryRemove:stand-in"}), t)["ok"], true);
+    h.settle(SETTLE);
+    h.step();
+    assert!(!leaving.exists(), "pending folder was cleaned up");
+    assert!(home.join("model.onnx").is_file() && home.join("denoise-model.json").is_file(), "reinstalled model stays intact");
+    let listed = h.app.session.execute("denoise.models.list", &json!({})).unwrap();
+    assert_eq!(listed["model"], "stand-in");
+    assert_eq!(listed["pendingRemovals"], json!([]));
+    let after = h.request("ui.widgets", json!({"filter": "denoise:"}), t).to_string();
+    assert!(!after.contains("\"denoise:retryRemove:stand-in\"") && after.contains("\"denoise:remove:stand-in\""), "{after}");
+}
+
+#[test]
+fn faces_settings_exposes_incomplete_removal_and_retries_cleanup() {
+    use crate::state::Dialog;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.view.ctx.enable_accesskit();
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    // Avoid starting an unrelated background GPU probe during the UI test.
+    std::fs::write(models.join("settings.json"), br#"{"cpuOnly":true}"#).unwrap();
+    h.app.session.face_models_dir = Some(models.clone());
+    let model = dir.path().join("Mine.onnx");
+    std::fs::write(&model, lightcraft_faces::synthetic::tiny_embedder_model(64)).unwrap();
+    let installed = h.app.run("faces.models.install", json!({"path": model.to_string_lossy(), "acknowledged": true, "activate": false})).unwrap();
+    let id = installed["installed"]["id"].as_str().unwrap().to_string();
+    let home = models.join(&id);
+    let leaving = models.join(format!(".removing-{id}"));
+    let Some(blocker) = NestedModelBlocker::new(&home) else { return };
+
+    assert!(h.app.session.execute("faces.models.remove", &json!({"id": id})).is_err());
+    assert!(!home.exists() && leaving.is_dir() && !leaving.join("model.onnx").exists());
+
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "faces".into() });
+    h.settle(SETTLE);
+    h.request("ui.widgets", json!({}), t);
+    h.step();
+    let retry_widget = format!("faces:retryRemove:{id}");
+    let pending = h.request("ui.widgets", json!({"filter": "faces:"}), t).to_string();
+    assert!(pending.contains(&format!("\"{retry_widget}\"")), "{pending}");
+    assert!(h.painted_text().iter().any(|s| s == "removal incomplete"), "{:?}", h.painted_text());
+    let has_retry_button = h
+        .view
+        .accesskit
+        .as_ref()
+        .is_some_and(|tree| tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Retry removal")));
+    assert!(has_retry_button, "Retry removal is exposed as an accessible Button");
+
+    // Retrying while still blocked reports the failure and keeps the retry action available.
+    h.app.ui.toast = None;
+    assert_eq!(h.request("ui.clickWidget", json!({"id": retry_widget}), t)["ok"], true);
+    h.settle(SETTLE);
+    h.step();
+    assert!(leaving.is_dir(), "folder remains while blocked");
+    assert!(h.app.ui.toast.is_some(), "the failed retry is reported to the user");
+    let still_pending = h.request("ui.widgets", json!({"filter": "faces:"}), t).to_string();
+    assert!(still_pending.contains(&format!("\"{retry_widget}\"")), "{still_pending}");
+
+    // Clear the blocker and finish cleanup through the GUI Retry removal button.
+    blocker.release();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": retry_widget}), t)["ok"], true);
+    h.settle(SETTLE);
+    h.step();
+    assert!(!leaving.exists());
+    assert_eq!(h.app.session.execute("faces.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));
+    let after = h.request("ui.widgets", json!({"filter": "faces:"}), t).to_string();
+    assert!(!after.contains(&format!("\"{retry_widget}\"")), "{after}");
+}
+
 /// The pretend host has a clipboard, as a desktop does: text the UI copies lands in it, and a
 /// cut, copy or paste request (from a context menu) comes back as that event on the next frame.
 #[test]

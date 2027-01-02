@@ -420,6 +420,216 @@ fn installing_runs_the_self_test_and_refuses_models_that_do_not_work() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn a_model_removal_that_fails_can_be_tried_again() {
+    use crate::tests_xmp::Held;
+    let d = temp("remove-again");
+    let mut s = session(&d);
+    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let (models, home) = (d.join("models"), d.join("models").join(&id));
+    let remove = |s: &mut Session| s.execute("faces.models.remove", &json!({"id": id}));
+    // the settings can't be written: the model is still there, and still the one in use
+    let Some(held) = Held::new(&models.join("settings.json")) else {
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    };
+    assert!(remove(&mut s).is_err());
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("face-model.json").exists());
+    assert_eq!(settings_of(&d), json!({"enabled": true, "embedder": id}));
+    // its weights can't go: it is still installed, and no longer in use
+    let Some(held) = Held::new(&home.join("model.onnx")) else {
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    };
+    assert!(remove(&mut s).is_err());
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("face-model.json").exists());
+    assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["embedder"], Value::Null);
+    // the record beside its weights can't go: the weights stay too, so the model is still listed
+    let Some(held) = Held::new(&home.join("installed.json")) else {
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    };
+    assert!(remove(&mut s).is_err());
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("face-model.json").exists());
+    remove(&mut s).unwrap();
+    assert!(!home.exists());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A removal that stopped before its last step leaves an empty folder. Finishing it takes only that one: another folder
+/// that has the model's name by now is not a model.
+#[test]
+fn finishing_a_face_model_removal_leaves_another_folder_of_that_name() {
+    let d = temp("remove-leftover");
+    let mut s = session(&d);
+    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let home = d.join("models").join(&id);
+    let leaving = home.with_file_name(format!(".removing-{id}"));
+    std::fs::create_dir(&leaving).unwrap();
+    assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["pendingRemovals"][0]["id"], id.as_str());
+
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("keep.txt"), b"do not delete").unwrap();
+    s.execute("faces.models.remove", &json!({"id": id})).unwrap();
+    assert!(!leaving.exists());
+    assert_eq!(std::fs::read(home.join("keep.txt")).unwrap(), b"do not delete");
+    assert!(s.execute("faces.models.remove", &json!({"id": id})).is_err(), "nothing is left to remove");
+
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn removing_a_face_model_refuses_an_unrecognized_removing_folder() {
+    let d = temp("remove-collision");
+    let mut s = session(&d);
+    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let (models, home) = (d.join("models"), d.join("models").join(&id));
+    let collision = models.join(format!(".removing-{id}"));
+    std::fs::create_dir(&collision).unwrap();
+    let sentinel = collision.join("keep.txt");
+    std::fs::write(&sentinel, b"do not delete").unwrap();
+
+    assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));
+    let err = s.execute("faces.models.remove", &json!({"id": id})).unwrap_err().to_string();
+    assert!(err.contains("not created by LightCraft"), "{err}");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not delete");
+    assert!(home.join("model.onnx").exists() && home.join("face-model.json").exists());
+    assert_eq!(settings_of(&d), json!({"enabled": true, "embedder": id}));
+
+    // A marker naming another model id is still unrecognized.
+    std::fs::write(collision.join(".lightcraft-removing-model-other-model"), b"").unwrap();
+    assert!(s.execute("faces.models.remove", &json!({"id": id})).is_err());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not delete");
+    assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));
+
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_failed_face_model_cleanup_after_rename_is_exposed_and_can_be_retried() {
+    use crate::tests_xmp::NestedBlocker;
+    let d = temp("remove-pending");
+    let mut s = session(&d);
+    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let name = r["installed"]["name"].as_str().unwrap().to_string();
+    let models = d.join("models");
+    let home = models.join(&id);
+    let leaving = models.join(format!(".removing-{id}"));
+    let Some(blocker) = NestedBlocker::new(&home) else {
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    };
+
+    assert!(s.execute("faces.models.remove", &json!({"id": id})).is_err());
+    assert!(!home.exists(), "rename succeeded before cleanup failed");
+    assert!(leaving.is_dir() && !leaving.join("model.onnx").exists(), "weights were deleted before cleanup failed");
+
+    let listed = s.execute("faces.models.list", &json!({})).unwrap();
+    assert!(find(&listed, &id).is_null(), "{listed}");
+    assert_eq!(listed["pendingRemovals"], json!([{"id": id, "name": name}]));
+
+    // Retrying while still blocked fails without losing the ownership marker.
+    assert!(s.execute("faces.models.remove", &json!({"id": id})).is_err());
+    assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["pendingRemovals"], json!([{"id": id, "name": name}]));
+
+    blocker.release();
+    s.execute("faces.models.remove", &json!({"id": id})).unwrap();
+    assert!(!leaving.exists());
+    assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));
+    assert!(s.execute("faces.models.remove", &json!({"id": id})).is_err());
+
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn pending_only_retry_preserves_a_reinstalled_face_model() {
+    use crate::tests_xmp::NestedBlocker;
+    let d = temp("remove-pending-reinstall");
+    let mut s = session(&d);
+    let path = model_file(&d, "Mine.onnx", 64);
+    let r = s.execute("faces.models.install", &json!({"path": path, "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let name = r["installed"]["name"].as_str().unwrap().to_string();
+    let models = d.join("models");
+    let home = models.join(&id);
+    let leaving = models.join(format!(".removing-{id}"));
+    let Some(blocker) = NestedBlocker::new(&home) else {
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    };
+
+    assert!(s.execute("faces.models.remove", &json!({"id": id})).is_err());
+    assert!(!home.exists() && leaving.is_dir());
+
+    // Reinstall the same model id while the earlier removal's leftover folder is still pending.
+    s.execute("faces.models.install", &json!({"path": path, "acknowledged": true})).unwrap();
+    assert_eq!(settings_of(&d), json!({"enabled": true, "embedder": id}));
+    assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["pendingRemovals"], json!([{"id": id, "name": name}]));
+
+    // Invalid pendingOnly values (including null) are refused without touching the reinstalled model.
+    assert!(s.execute("faces.models.remove", &json!({"id": id, "pendingOnly": "yes"})).is_err());
+    assert!(s.execute("faces.models.remove", &json!({"id": id, "pendingOnly": null})).is_err());
+    assert!(home.join("model.onnx").is_file() && settings_of(&d) == json!({"enabled": true, "embedder": id}));
+
+    // A failed pending-only retry leaves the reinstalled model installed and selected.
+    assert!(s.execute("faces.models.remove", &json!({"id": id, "pendingOnly": true})).is_err());
+    assert!(home.join("model.onnx").is_file() && home.join("face-model.json").is_file());
+    assert_eq!(settings_of(&d), json!({"enabled": true, "embedder": id}));
+
+    // Once unblocked, pending-only retry clears only `.removing-<id>` and keeps the reinstalled model active.
+    blocker.release();
+    let reply = s.execute("faces.models.remove", &json!({"id": id, "pendingOnly": true})).unwrap();
+    assert_eq!(reply["embedder"], id);
+    assert!(!leaving.exists());
+    assert!(home.join("model.onnx").is_file() && home.join("face-model.json").is_file());
+    assert_eq!(settings_of(&d), json!({"enabled": true, "embedder": id}));
+    let listed = s.execute("faces.models.list", &json!({})).unwrap();
+    assert_eq!(find(&listed, &id)["installed"], true);
+    assert_eq!(listed["pendingRemovals"], json!([]));
+    // A second pending-only call fails without touching the installed model.
+    assert!(s.execute("faces.models.remove", &json!({"id": id, "pendingOnly": true})).is_err());
+    assert!(home.join("model.onnx").is_file());
+
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn removing_a_linked_model_folder_leaves_what_it_points_to() {
+    let d = temp("linked");
+    let mut s = session(&d);
+    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let (home, shared) = (d.join("models").join(&id), d.join("shared"));
+    std::fs::rename(&home, &shared).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&shared, &home).unwrap();
+    // (a junction: a symbolic link needs a privilege)
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&home).arg(&shared).output().unwrap().status.success());
+    s.execute("faces.models.remove", &json!({"id": id})).unwrap();
+    assert!(std::fs::symlink_metadata(&home).is_err(), "the link is gone");
+    assert!(shared.join("model.onnx").exists() && shared.join("face-model.json").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn failed_replacement_keeps_the_installed_model_and_records() {
