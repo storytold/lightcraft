@@ -683,6 +683,11 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
 pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path, watch: &CopyWatch<'_>) -> std::io::Result<Copied> {
     // before anything is written: a link deep inside refuses the move at once, not after gigabytes
     let total = folder_bytes(a, watch)?;
+    let names = DriveNames::new(a, b, watch.expected);
+    let b = &b.with_file_name(names.kept(b.file_name().unwrap_or_default())?);
+    if b.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
+    }
     // a free name: one left by a move the share cut off (it couldn't be removed then) doesn't
     // block the next
     let mut partial = None;
@@ -699,7 +704,7 @@ pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path, watch: &CopyWatch<'
     }
     let partial = partial.ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", b.display())))?;
     let mut copied = Copied::default();
-    let placed = copy_tree(a, &partial, &mut copied, &Copying { watch, total, done: std::cell::Cell::new(0) }).and_then(|()| {
+    let placed = copy_tree(a, &partial, &mut copied, &Copying { names: &names, watch, total, done: std::cell::Cell::new(0) }).and_then(|()| {
         copied.dirs.push((Checked { path: a.to_path_buf(), stamp: None }, Checked { path: partial.clone(), stamp: None }));
         copied.still_whole(watch)?;
         keep_folder_attributes(a, &partial);
@@ -784,6 +789,9 @@ fn create_private_dir(p: &Path) -> std::io::Result<()> {
 /// Follows a copy to another drive: `progress` gets the bytes copied, the bytes in all and the name of the file being
 /// copied; `cancel` stops it.
 pub(crate) struct CopyWatch<'a> {
+    /// Files the library is about to look for in the copy: what has the same name there, but for how its accents are
+    /// stored, is spelled as here.
+    pub(crate) expected: &'a [String],
     pub(crate) cancel: &'a std::sync::atomic::AtomicBool,
     pub(crate) progress: &'a dyn Fn(u64, u64, &str),
 }
@@ -797,7 +805,132 @@ impl CopyWatch<'_> {
     }
 }
 
+/// The name of a path with every accent stored on its own: two spellings of a name are equal this way.
+fn decomposed(p: &Path) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    p.to_string_lossy().nfd().collect()
+}
+
+/// Names as the drive a folder is copied to spells them. `ä` can be stored as one character or as `a` and its accent.
+/// macOS lists the names on some shares in the second way and finds a file made under the first one for a few seconds
+/// only. Which characters a drive changes follows no rule to rely on, so the drive is asked: a folder of that name is
+/// made in an empty one, listed and removed again.
+struct DriveNames<'a> {
+    /// The folder being copied, and where the copy goes.
+    from: &'a Path,
+    to: &'a Path,
+    /// The names of [`CopyWatch::expected`], by the [`decomposed`] path inside the folder.
+    expected: HashMap<String, std::ffi::OsString>,
+    /// The empty folder; `None` on a drive that keeps names as they are.
+    asking: std::cell::OnceCell<Option<PathBuf>>,
+}
+
+impl<'a> DriveNames<'a> {
+    fn new(from: &'a Path, to: &'a Path, expected: &[String]) -> Self {
+        let inside = expected.iter().filter(|p| !p.is_ascii()).filter_map(|p| Path::new(p).strip_prefix(to).ok());
+        let names = inside.flat_map(Path::ancestors).filter_map(|p| Some((decomposed(p), p.file_name()?.to_os_string())));
+        DriveNames { from, to, expected: names.collect(), asking: std::cell::OnceCell::new() }
+    }
+
+    /// The name for the copy of `original`, an entry somewhere in the folder.
+    fn of(&self, original: &Path) -> std::io::Result<std::ffi::OsString> {
+        let name = original.file_name().unwrap_or_default();
+        if name.is_ascii() {
+            return Ok(name.to_os_string());
+        }
+        let inside = original.strip_prefix(self.from).ok().filter(|_| !self.expected.is_empty());
+        self.kept(inside.and_then(|p| self.expected.get(&decomposed(p))).map_or(name, |n| n))
+    }
+
+    /// `name` as the drive lists it.
+    fn kept(&self, name: &std::ffi::OsStr) -> std::io::Result<std::ffi::OsString> {
+        if name.is_ascii() {
+            return Ok(name.to_os_string());
+        }
+        let asking = match self.asking.get() {
+            Some(asking) => asking,
+            None => {
+                let asking = self.start_asking()?;
+                self.asking.get_or_init(|| asking)
+            }
+        };
+        asking.as_ref().map_or_else(|| Ok(name.to_os_string()), |dir| listed_as(dir, name))
+    }
+
+    fn start_asking(&self) -> std::io::Result<Option<PathBuf>> {
+        let beside = self.to.with_file_name("names");
+        let dir = (0..1000u32)
+            .map(|k| temporary_beside(&beside, "names", k))
+            .find(|p| !RealFs.exists(p))
+            .ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", self.to.display())))?;
+        create_private_dir(&dir)?;
+        let keeps = ["\u{e4}", "a\u{308}"].iter().try_fold(true, |keeps, n| Ok::<_, std::io::Error>(keeps && listed_as(&dir, n.as_ref())? == *n));
+        if matches!(keeps, Ok(false)) {
+            return Ok(Some(dir));
+        }
+        std::fs::remove_dir(&dir).and(keeps).map(|_| None)
+    }
+}
+
+impl Drop for DriveNames<'_> {
+    fn drop(&mut self) {
+        if let Some(Err(e)) = self.asking.get().and_then(Option::as_ref).map(std::fs::remove_dir) {
+            log::warn!("a temporary folder beside {} could not be removed: {e}", self.to.display());
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every drive lists names [`decomposed`], as some shares do on macOS.
+    pub(crate) static DECOMPOSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What a folder made as `name` in the empty folder `dir` is listed as.
+fn listed_as(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<std::ffi::OsString> {
+    let made = dir.join(name);
+    std::fs::create_dir(&made)?;
+    let listed = std::fs::read_dir(dir).and_then(|entries| entries.map(|e| Ok(e?.file_name())).collect::<std::io::Result<Vec<_>>>());
+    std::fs::remove_dir(&made)?;
+    #[cfg(test)]
+    if DECOMPOSES.get() {
+        return Ok(decomposed(Path::new(name)).into());
+    }
+    let listed = listed?;
+    let same = |n: &&std::ffi::OsString| decomposed(Path::new(n)) == decomposed(Path::new(name));
+    Ok(if listed.iter().any(|n| n == name) { None } else { listed.iter().find(same) }.map_or_else(|| name.to_os_string(), Clone::clone))
+}
+
+/// How the names in a copied folder are spelled there, for paths made from the names its originals have.
+#[derive(Default)]
+pub(crate) struct Spelling {
+    copies: HashSet<PathBuf>,
+    /// The copies with more than ASCII in their name, by [`decomposed`] path.
+    alike: HashMap<String, PathBuf>,
+}
+
+impl Spelling {
+    /// `path` as it is spelled on the drive; one that isn't in the copy as it is.
+    pub(crate) fn of(&self, path: &Path) -> PathBuf {
+        if self.alike.is_empty() {
+            return path.to_path_buf();
+        }
+        // (a drive can hold both spellings of a name as two files: each stands for itself)
+        let found = path.ancestors().find_map(|p| {
+            let copy = self.copies.get(p).or_else(|| self.alike.get(&decomposed(p)))?;
+            Some((copy, path.strip_prefix(p).ok()?))
+        });
+        match found {
+            // (joining an empty path would leave a slash at the end)
+            Some((copy, rest)) if rest.as_os_str().is_empty() => copy.clone(),
+            Some((copy, rest)) => copy.join(rest),
+            None => path.to_path_buf(),
+        }
+    }
+}
+
 struct Copying<'a> {
+    names: &'a DriveNames<'a>,
     watch: &'a CopyWatch<'a>,
     total: u64,
     done: std::cell::Cell<u64>,
@@ -1049,6 +1182,18 @@ pub(crate) struct Copied {
 }
 
 impl Copied {
+    /// Where the copy of the folder is, as its drive spells it.
+    pub(crate) fn place(&self) -> Option<&Path> {
+        self.dirs.last().map(|(_, copy)| copy.path.as_path())
+    }
+
+    pub(crate) fn spelling(&self) -> Spelling {
+        let copies = || self.files.iter().chain(&self.dirs).map(|(_, copy)| &copy.path);
+        let special = copies().filter(|p| p.file_name().is_some_and(|n| !n.is_ascii()));
+        let alike: HashMap<_, _> = special.map(|p| (decomposed(p), p.clone())).collect();
+        if alike.is_empty() { Spelling::default() } else { Spelling { copies: copies().cloned().collect(), alike } }
+    }
+
     /// Whether the folder still holds exactly the files that were copied, none changed, added or gone since, and every
     /// copy is there: the copy can take its place. Names the first difference.
     fn still_whole(&self, watch: &CopyWatch<'_>) -> std::io::Result<()> {
@@ -1179,7 +1324,8 @@ fn copy_tree(a: &Path, b: &Path, copied: &mut Copied, at: &Copying<'_>) -> std::
     entries.sort_by_key(hidden_half);
     for entry in entries {
         at.watch.check()?;
-        let (from, to) = (entry.path(), b.join(entry.file_name()));
+        let from = entry.path();
+        let to = b.join(at.names.of(&from)?);
         // the entry itself, not what a link points at
         let kind = entry.file_type()?;
         if kind.is_dir() {
@@ -1454,15 +1600,16 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
 
 #[cfg(test)]
 mod folder_move_tests {
-    use super::{COPY_STOPPED, Copied, CopyWatch, Copying, copy_tree, move_folder_across_volumes, temporary_beside};
+    use super::{COPY_STOPPED, Checked, Copied, CopyWatch, Copying, DriveNames, copy_tree, move_folder_across_volumes, temporary_beside};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn unwatched<R>(f: impl FnOnce(&CopyWatch<'_>) -> R) -> R {
-        f(&CopyWatch { cancel: &AtomicBool::new(false), progress: &|_, _, _| {} })
+        f(&CopyWatch { expected: &[], cancel: &AtomicBool::new(false), progress: &|_, _, _| {} })
     }
 
     fn copy_into(a: &std::path::Path, b: &std::path::Path, copied: &mut Copied) -> std::io::Result<()> {
-        unwatched(|watch| copy_tree(a, b, copied, &Copying { watch, total: 0, done: Default::default() }))
+        let names = DriveNames::new(a, b, &[]);
+        unwatched(|watch| copy_tree(a, b, copied, &Copying { names: &names, watch, total: 0, done: Default::default() }))
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
@@ -1478,6 +1625,18 @@ mod folder_move_tests {
             std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         v.sort();
         v
+    }
+
+    /// A drive can hold two files whose names differ only in how an accent is stored: a path that names one of them
+    /// isn't taken for the other.
+    #[test]
+    fn two_spellings_of_a_name_stay_two_files() {
+        let at = |p: &str| Checked { path: p.into(), stamp: None };
+        let (one, two) = ("/share/trip/\u{e4}.jpg", "/share/trip/a\u{308}.jpg");
+        let both = Copied { files: vec![(at("/a"), at(one)), (at("/b"), at(two))], ..Default::default() };
+        assert_eq!([one, two].map(|p| both.spelling().of(p.as_ref())), [one, two].map(std::path::PathBuf::from));
+        let only = Copied { files: vec![(at("/b"), at(two))], ..Default::default() };
+        assert_eq!(only.spelling().of(one.as_ref()), std::path::Path::new(two));
     }
 
     /// A hidden partial copy a cut-off move couldn't remove doesn't block moving the folder again.
@@ -1680,7 +1839,7 @@ mod folder_move_tests {
         let r = move_folder_across_volumes(
             &a,
             &b,
-            &CopyWatch { cancel: &cancel, progress: &|done, total, _| cancel.store(done > total / 2, Ordering::Relaxed) },
+            &CopyWatch { expected: &[], cancel: &cancel, progress: &|done, total, _| cancel.store(done > total / 2, Ordering::Relaxed) },
         );
         let (kept, left) = (names(&a), names(&dir.join("dest")));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1790,7 +1949,7 @@ mod folder_move_tests {
             }
             cancel.store(*first != name, Ordering::Relaxed);
         };
-        let stopped = move_folder_across_volumes(&a, &b, &CopyWatch { cancel: &cancel, progress: &stop }).is_err();
+        let stopped = move_folder_across_volumes(&a, &b, &CopyWatch { expected: &[], cancel: &cancel, progress: &stop }).is_err();
         let after_stop = names(&dir.join("dest"));
         let taken_back = unwatched(|w| move_folder_across_volumes(&a, &b, w)).and_then(|c| c.remove_copies());
         let after_back = names(&dir.join("dest"));

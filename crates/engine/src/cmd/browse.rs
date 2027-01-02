@@ -283,7 +283,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .ok_or_else(|| bad("folder.rename", "give a folder name (no slashes)"))?;
                 let to = Path::new(&from).with_file_name(name).to_string_lossy().to_string();
                 let n = move_folder(s, &from, &to).map_err(|e| bad("folder.rename", e))?;
-                Ok(n.answer(&to))
+                Ok(n.answer())
             }
         ),
         cmd!(
@@ -297,7 +297,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 s.refuse_while_trashing("folder.move")?;
                 let (from, to) = move_ends(s, p)?;
                 let n = move_folder(s, &from, &to).map_err(|e| bad(MOVE, e))?;
-                Ok(n.answer(&to))
+                Ok(n.answer())
             }
         ),
         cmd!(
@@ -344,13 +344,14 @@ pub fn specs() -> Vec<CommandSpec> {
 /// refused when `to` exists (a case-only rename on a case-insensitive file system goes through
 /// a temporary name). Missing parents of `to` are created. On another volume the folder is
 /// copied and checked ([`crate::rename::move_folder_across_volumes`]), and its originals stay
-/// until [`FolderChange::finish`]: the change says what to remove once the photos follow it.
-pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result<FolderChange, String> {
+/// until [`FolderChange::finish`]: the change says what to remove once the photos follow it, and where
+/// the folder is now, as its drive spells it. `expected`: see [`crate::rename::CopyWatch::expected`].
+pub(crate) fn rename_folder_on_disk(from: &str, to: &str, expected: &[String]) -> std::result::Result<FolderChange, String> {
     if rename_folder(from, to)? {
         return Ok(FolderChange { from: from.to_string(), to: to.to_string(), copied: None });
     }
     let never = std::sync::atomic::AtomicBool::new(false);
-    copy_folder(from, to, &crate::rename::CopyWatch { cancel: &never, progress: &|_, _, _| {} })
+    copy_folder(from, to, &crate::rename::CopyWatch { expected, cancel: &never, progress: &|_, _, _| {} })
 }
 
 /// What a folder's move needs of its two ends, whichever way it goes.
@@ -414,7 +415,8 @@ fn copy_folder(from: &str, to: &str, watch: &crate::rename::CopyWatch<'_>) -> st
             format!("{from} → {to}: {e}")
         }
     })?;
-    Ok(FolderChange { from: from.to_string(), to: to.to_string(), copied: Some(copied) })
+    let to = copied.place().map_or_else(|| to.to_string(), |p| p.to_string_lossy().to_string());
+    Ok(FolderChange { from: from.to_string(), to, copied: Some(copied) })
 }
 
 /// `folder.move` to another drive in steps, for an app that copies off its UI thread: [`Self::plan`], [`Self::run`] on
@@ -441,8 +443,9 @@ impl FolderCopy {
     /// Copy and check every file, and check at the end that the folder is still the one that was copied (an edit saved to
     /// a sidecar meanwhile refuses the move). `progress` gets the bytes done, the bytes in all and the file's name.
     /// Stopped through `cancel` it fails with `"cancelled"`. Failed, it leaves nothing behind.
-    pub fn run(self, cancel: &std::sync::atomic::AtomicBool, progress: &dyn Fn(u64, u64, &str)) -> std::result::Result<CopiedFolder, String> {
-        let change = copy_folder(&self.from, &self.to, &crate::rename::CopyWatch { cancel, progress })?;
+    pub fn run(mut self, cancel: &std::sync::atomic::AtomicBool, progress: &dyn Fn(u64, u64, &str)) -> std::result::Result<CopiedFolder, String> {
+        let change = copy_folder(&self.from, &self.to, &crate::rename::CopyWatch { expected: &[], cancel, progress })?;
+        self.to.clone_from(&change.to);
         Ok(CopiedFolder { plan: self, change: Some(change) })
     }
 }
@@ -468,7 +471,7 @@ impl CopiedFolder {
         }
         let change = self.change.take().ok_or_else(|| bad(MOVE, "the folder was moved already"))?;
         let (moved, change) = commit_folder_move(s, &from, &to, change).map_err(|e| bad(MOVE, e))?;
-        Ok((moved.answer(&to), Originals(change)))
+        Ok((moved.answer(), Originals(change)))
     }
 }
 
@@ -536,6 +539,11 @@ impl FolderChange {
         Some(e.to_string())
     }
 
+    /// How the names of a folder copied to another drive are spelled there.
+    pub(crate) fn spelling(&self) -> crate::rename::Spelling {
+        self.copied.as_ref().map(crate::rename::Copied::spelling).unwrap_or_default()
+    }
+
     /// A copy to another drive, whose originals are all still in place.
     pub(crate) fn is_copy(&self) -> bool {
         self.copied.is_some()
@@ -551,18 +559,19 @@ impl FolderChange {
     /// is removed (its originals are all still there).
     pub(crate) fn revert(self) -> std::result::Result<(), String> {
         match &self.copied {
-            None => folder_on_disk(&self.to, &self.from).map(|c| drop(c.finish())),
+            None => folder_on_disk(&self.to, &self.from, &[]).map(|c| drop(c.finish())),
             Some(c) => c.remove_copies().map_err(|e| format!("{}: {e}", self.to)),
         }
     }
 }
 
 /// Do an undo step's folder change on disk: rename `from` → `to`; with `to` empty, remove the
-/// empty folder `from`; with `from` empty, create the folder `to`. Never overwrites.
-pub(crate) fn folder_on_disk(from: &str, to: &str) -> std::result::Result<FolderChange, String> {
+/// empty folder `from`; with `from` empty, create the folder `to`. Never overwrites. `expected`: see
+/// [`crate::rename::CopyWatch::expected`].
+pub(crate) fn folder_on_disk(from: &str, to: &str, expected: &[String]) -> std::result::Result<FolderChange, String> {
     let done = FolderChange { from: from.to_string(), to: to.to_string(), copied: None };
     match (from.is_empty(), to.is_empty()) {
-        (false, false) => rename_folder_on_disk(from, to),
+        (false, false) => rename_folder_on_disk(from, to, expected),
         (false, true) => remove_empty_folder(from).map(|()| done),
         (true, false) => {
             if Path::new(to).exists() {
@@ -613,7 +622,7 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if Path::new(&path).exists() {
         return Err(bad(C, format!("{path} already exists: choose another name")));
     }
-    folder_on_disk("", &path).map_err(|e| bad(C, e))?.finish();
+    folder_on_disk("", &path, &[]).map_err(|e| bad(C, e))?.finish();
     let undo = crate::FolderMove { from: path.clone(), to: String::new(), on_disk: true };
     let record = s.catalog.folder_made_op(&path);
     if let Err(e) = s.commit_with_folder(&format!("Create Folder “{name}”"), record, undo) {
@@ -803,6 +812,16 @@ pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
     }
 }
 
+/// What [`follow_folder`] pointed into a folder on another drive, as that drive spells it.
+pub(crate) fn follow_spelling(s: &mut Session, spelling: &crate::rename::Spelling) {
+    let shelved = s.shelved_filter.as_mut().map(|f| [&mut f.library_folder, &mut f.folder]);
+    let chosen = [&mut s.library_folder, &mut s.filter.library_folder, &mut s.filter.folder];
+    let folders = chosen.into_iter().chain(shelved.into_iter().flatten()).flatten();
+    for folder in folders.chain(s.browse.as_mut().map(|b| &mut b.path)) {
+        *folder = spelling.of(Path::new(folder.as_str())).to_string_lossy().to_string();
+    }
+}
+
 /// A chosen library folder at or below `from` becomes the same place below `to`, or no choice
 /// when `to` is empty (the folder was removed, not moved). Compared the way the filter does, by
 /// folder identity, so a differently spelled choice is not widened to the folder itself.
@@ -821,6 +840,8 @@ fn follow_library_folder(chosen: &mut Option<String>, from: &str, to: &str, fold
 
 /// What [`move_folder`] moved.
 pub(crate) struct Moved {
+    /// Where the folder is now, as its drive spells it.
+    path: String,
     /// Every catalog photo whose file was in the folder, relinked (Local-only, deleted and virtual copies too).
     pub relinked: usize,
     /// Of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy not counted again when it shares its original's file.
@@ -830,8 +851,8 @@ pub(crate) struct Moved {
 }
 
 impl Moved {
-    fn answer(&self, to: &str) -> Value {
-        let mut answer = json!({"path": to, "relinked": self.relinked, "inLibrary": self.in_library});
+    fn answer(&self) -> Value {
+        let mut answer = json!({"path": self.path, "relinked": self.relinked, "inLibrary": self.in_library});
         if let Some(kept) = &self.kept {
             answer["originalKept"] = json!(kept);
         }
@@ -992,7 +1013,8 @@ fn foreign_link_in_library_prefix(src: &Path, lib: &Path) -> bool {
 /// paths, redo repeats the move — each refused (and reported) when the destination is taken.
 pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result::Result<Moved, String> {
     let (from, to) = check_folder_move(s, from, to)?;
-    let change = rename_folder_on_disk(&from, &to)?;
+    let change = rename_folder_on_disk(&from, &to, &[])?;
+    let to = change.to.clone();
     let (moved, change) = commit_folder_move(s, &from, &to, change)?;
     // the originals go only once the library on disk names the copy (a save that fails is the command's error, unless
     // the next try succeeds)
@@ -1062,6 +1084,7 @@ fn commit_folder_move(s: &mut Session, from: &str, to: &str, change: FolderChang
     // file is not another photo, so files are counted, not photos; a copy whose original is not a library photo, or
     // that was relinked to a file of its own, still counts
     let mut library_files = std::collections::HashSet::new();
+    let spelling = change.spelling();
     let mut ops: Vec<Op> = s
         .catalog
         .photos()
@@ -1070,7 +1093,12 @@ fn commit_folder_move(s: &mut Session, from: &str, to: &str, change: FolderChang
                 if p.in_library() {
                     library_files.insert(path.as_str());
                 }
-                (p.id, p.file_name.clone(), dst.join(rel))
+                let (new, place) = (dst.join(rel), Path::new(path));
+                let spelled = spelling.of(&new);
+                // (a name the drive spells its own way is the photo's name from now on)
+                let name = spelled.file_name().filter(|n| *n != new.file_name().unwrap_or_default());
+                let name = name.filter(|_| place.file_name().is_some_and(|n| n == p.file_name.as_str()));
+                (p.id, name.map_or_else(|| p.file_name.clone(), |n| n.to_string_lossy().to_string()), spelled)
             }),
             _ => None,
         })
@@ -1085,7 +1113,14 @@ fn commit_folder_move(s: &mut Session, from: &str, to: &str, change: FolderChang
     let n = ops.len();
     let in_library = library_files.len();
     // what the library knows about the folder (and those inside it) goes along, in the same step
-    ops.extend(s.catalog.folder_records_follow(from, to));
+    ops.extend(s.catalog.folder_records_follow(from, to).into_iter().map(|op| match op {
+        Op::SetFolderRecord { folder, record: Some(mut record) } => {
+            let spelled = |p: &str| spelling.of(Path::new(p)).to_string_lossy().to_string();
+            record.made = record.made.as_deref().map(spelled);
+            Op::SetFolderRecord { folder: spelled(&folder), record: Some(record) }
+        }
+        op => op,
+    }));
     let name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let renamed = src.parent() == dst.parent();
     let label = if renamed { format!("Rename Folder to “{name}”") } else { format!("Move Folder “{name}”") };
@@ -1101,7 +1136,8 @@ fn commit_folder_move(s: &mut Session, from: &str, to: &str, change: FolderChang
         return Err(format!("{e}{back}"));
     }
     follow_folder(s, from, to);
-    Ok((Moved { relinked: n, in_library, kept: None }, change))
+    follow_spelling(s, &spelling);
+    Ok((Moved { path: to.to_string(), relinked: n, in_library, kept: None }, change))
 }
 
 /// A folder change whose step the catalog took only in part, or could not save. A rename stays, for the step's undo to

@@ -532,6 +532,15 @@ impl Session {
     }
 }
 
+/// The files `op` points photos at without moving them: a folder's move relinks the photos in it.
+pub(crate) fn relinked_files(op: &Op) -> Vec<String> {
+    match op {
+        Op::Batch { ops } => ops.iter().flat_map(relinked_files).collect(),
+        Op::Relink { source: Source::File { path }, .. } => vec![path.clone()],
+        _ => Vec::new(),
+    }
+}
+
 /// The file path each photo ends at after `op` (nested batches included: the last `SetFile` of a
 /// photo), in the order photos first appear: what [`Session::file_moves`] moves them to, with the
 /// display name that `SetFile` gives.

@@ -37,7 +37,9 @@ mod plan;
 mod sidecar;
 mod tokens;
 
-pub(crate) use fs::{COPY_STOPPED, Copied, CopyWatch, KeptCopies, MoveFs, RealFs, move_folder_across_volumes};
+#[cfg(test)]
+pub(crate) use fs::DECOMPOSES;
+pub(crate) use fs::{COPY_STOPPED, Copied, CopyWatch, KeptCopies, MoveFs, RealFs, Spelling, move_folder_across_volumes};
 #[cfg(test)]
 use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
 pub(crate) use moves::{
@@ -47,7 +49,7 @@ pub(crate) use moves::{
 pub use moves::{MoveError, move_file};
 #[cfg(test)]
 pub(crate) use moves::{move_all, move_all_shared, move_file_shared, move_file_with, share_key};
-pub(crate) use plan::file_sources;
+pub(crate) use plan::{file_sources, relinked_files};
 pub use plan::{plan_rename_photos, rename_photos};
 #[cfg(test)]
 pub(crate) use sidecar::PacketVersion;

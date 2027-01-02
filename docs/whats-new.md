@@ -15,6 +15,8 @@
   keep them (on Windows, the files' dates but not the folders'). If a file changes after it was copied, or one is added,
   before the copy is complete, nothing is moved and a message says what changed. An original that changes later, or whose
   copy is missing, is not removed. Undo moves the folder back the same way, but holds the window until it is done.
+  A share can store `ä` or `é` in another way than your disk: the library then uses the share's spelling, so photos
+  with such names, or in such folders, are found there.
 
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them

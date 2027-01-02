@@ -13,6 +13,7 @@
 //!   removed; the copy goes to a hidden name and takes the photo's name only once complete.
 //! * A folder moved across devices (`folder.move`): the same, file by file, and Undo too; a link
 //!   inside it refuses the move and leaves nothing behind.
+//! * A share that spells accented names its own way: the library names the files as the share does.
 
 use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use serde_json::json;
@@ -302,6 +303,58 @@ fn the_copy_across_volumes_is_whole_or_absent_and_never_replaces() {
     assert_eq!(std::fs::read(&to).unwrap(), b"other");
 }
 
+/// Some shares list `ä` as `a` and its accent, and soon don't know a file by the other spelling any more. The library
+/// names a folder moved there as the share does, and after Undo as it did before.
+#[test]
+fn a_folder_moved_to_another_device_is_named_as_that_device_names_it() {
+    let dir = Scratch::new("folder-spelling");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-spelling-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let mut s = Session::new();
+    let trip = dir.0.join("local/B\u{e4}ume");
+    let day = trip.join("\u{dc}bung");
+    std::fs::create_dir_all(&day).unwrap();
+    let files = [trip.join("a.jpg"), day.join("b.jpg"), day.join("\u{e4}.jpg")].map(|p| p.to_string_lossy().to_string());
+    let ids = files.clone().map(|p| add_file(&mut s, &p, &p));
+    s.commit("Made", s.catalog.folder_made_op(&day.to_string_lossy())).unwrap();
+    s.execute("library.browse", &json!({"path": day.to_string_lossy()})).unwrap();
+    // (paths are compared with the listing: this disk may find a file by either spelling)
+    let listed = |root: &std::path::Path| tree(root).into_iter().map(|(p, _)| root.join(p).to_string_lossy().to_string()).collect::<Vec<_>>();
+    let linked = |s: &Session| {
+        let mut v = ids.map(|id| file_of(s, id)).to_vec();
+        v.sort();
+        v
+    };
+    let made = |s: &Session, p: &std::path::Path| s.catalog.folder_record(&p.to_string_lossy()).and_then(|r| r.made.clone());
+    let chosen = |s: &Session| [Some(s.browse.as_ref().unwrap().path.clone()), s.filter.folder.clone()];
+    let (before, made_before) = (linked(&s), made(&s, &day));
+
+    crate::rename::DECOMPOSES.set(true);
+    let moved = s.execute("folder.move", &json!({"path": trip.to_string_lossy(), "into": share.to_string_lossy()}));
+    crate::rename::DECOMPOSES.set(false);
+    let there = listed(&share);
+    let day_there = there.get(1).map(|p| std::path::Path::new(p).with_file_name("")).unwrap_or_default();
+    let on_share = (linked(&s), made(&s, &day_there), chosen(&s), names(&share).len(), trip.exists());
+    let undone = s.execute("edit.undo", &json!({}));
+    let back = (listed(&dir.0.join("local")), linked(&s), made(&s, &day), chosen(&s), names(&share).len());
+    let _ = std::fs::remove_dir_all(&share);
+
+    let (photos, made, chosen, entries, left) = on_share;
+    let moved = moved.unwrap();
+    assert!(!left && moved.get("originalKept").is_none(), "{moved}");
+    assert_eq!(photos, there);
+    assert!(!photos.iter().any(|p| p.contains('\u{e4}')), "the share has its own spelling: {photos:?}");
+    let day = there[1].rsplit_once('/').unwrap().0.to_string();
+    assert!(there[1].starts_with(moved["path"].as_str().unwrap()), "{moved}");
+    assert_eq!((made, chosen), (Some(day.clone()), [Some(day.clone()), Some(day)]));
+    assert_eq!(entries, 1, "nothing else is left on the share");
+    undone.unwrap();
+    let chosen_before = [made_before.clone(), made_before.clone()];
+    assert_eq!(back, (before.clone(), before, made_before, chosen_before, 0));
+}
+
 /// What `dir` holds, as (path relative to `dir`, contents) for its files, sorted; hidden names too.
 fn tree(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     fn walk(root: &std::path::Path, at: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
@@ -504,7 +557,7 @@ fn a_partly_applied_folder_move_across_devices_can_be_undone() {
     let (mut s, torn) = torn_folder_session(&dir);
     let (from, to) = (dir.path("local/trip"), share.join("trip").to_string_lossy().to_string());
     let before = (s.catalog.to_snapshot(), tree(&dir.0.join("local/trip")));
-    let change = crate::cmd::browse::rename_folder_on_disk(&from, &to).unwrap();
+    let change = crate::cmd::browse::rename_folder_on_disk(&from, &to, &[]).unwrap();
     let folder = crate::FolderMove { from: to.clone(), to: from.clone(), on_disk: true };
     let e = s.commit_with_folder("Move Folder", torn, folder).unwrap_err();
     crate::cmd::browse::keep_both(&mut s, change);

@@ -3106,7 +3106,13 @@ impl Session {
         let folder = entry.folder.as_ref();
         // (a move to another drive keeps its originals until the step is settled: dropped unsettled, both stay)
         let mut change = match on_disk {
-            Some(f) => Some(cmd::browse::folder_on_disk(&f.from, &f.to).map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?),
+            Some(f) => {
+                let expected = rename::relinked_files(op);
+                Some(
+                    cmd::browse::folder_on_disk(&f.from, &f.to, &expected)
+                        .map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?,
+                )
+            }
             None => None,
         };
         let mut undo_folder = || {
@@ -3152,12 +3158,17 @@ impl Session {
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op, true);
-                self.folder_step = (change.take(), own_copies);
+                let change = change.take();
+                let spelling = change.as_ref().map(cmd::browse::FolderChange::spelling).unwrap_or_default();
+                self.folder_step = (change, own_copies);
                 if !completed.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }
                 match folder {
-                    Some(f) if f.on_disk => cmd::browse::follow_folder(self, &f.from, &f.to),
+                    Some(f) if f.on_disk => {
+                        cmd::browse::follow_folder(self, &f.from, &f.to);
+                        cmd::browse::follow_spelling(self, &spelling);
+                    }
                     Some(f) => relocate::follow_located(self, &f.from, &f.to),
                     None => {}
                 }
