@@ -583,6 +583,11 @@
   backup tool had the old file open just then. LightCraft now tries again for a moment first (issue #6940). The app's
   own settings file (`ui.json`) waits the same way (issue #7092).
 
+### HDR for Each Bracket Set keeps a failed set's message
+- A bracket set whose merge failed while it ran was named only until the next set's message replaced it. The message
+  after the batch's last merge now still says which set was not merged and why, as it does for a set refused before
+  its merge started (issue #7089).
+
 ### A release over a floating panel no longer changes the map underneath
 - In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
   position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
