@@ -288,7 +288,7 @@ pub fn matching_effect(s: &Session, mask: &Mask) -> Option<String> {
     s.mask_effects
         .iter()
         .filter(|e| e.mixer.is_none_or(|mixer| mixer == mask.mixer) && e.matches(&mask.adjust))
-        .min_by_key(|e| (e.mixer.is_none(), !e.fields.is_empty()))
+        .min_by_key(|e| (!e.fields.is_empty(), e.mixer.is_none()))
         .map(|e| e.name.clone())
 }
 
