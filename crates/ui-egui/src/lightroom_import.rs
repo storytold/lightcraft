@@ -202,7 +202,7 @@ pub(crate) const UNSUPPORTED_IN_BROWSER: &str =
 
 #[cfg(target_arch = "wasm32")]
 fn unsupported_wasm() -> Result<Value, String> {
-    Err(UNSUPPORTED_IN_BROWSER.into())
+    Err(crate::i18n::tr(UNSUPPORTED_IN_BROWSER).into())
 }
 
 /// Tests: a catalog import that never ends while the returned value lives, so a drop meets it pending.
@@ -444,8 +444,11 @@ fn store_result(app: &mut LightcraftApp, task: &LightroomTask, value: Value) {
 
 /// Describe the outcome for the toast and result dialog.
 fn result_message(kind: Kind, value: &Value) -> String {
-    let mut message = if let Some(e) = value.get("error").and_then(Value::as_str) {
-        let warning = value.get("indexWarning").and_then(Value::as_str).map_or(String::new(), |w| format!("; index warning: {w}"));
+    let mut message = if let Some(e) = value.get("error").and_then(Value::as_str).map(crate::i18n::tr) {
+        let warning = value
+            .get("indexWarning")
+            .and_then(Value::as_str)
+            .map_or(String::new(), |w| crate::i18n::tr_format!("; index warning: {w}", w = crate::i18n::tr(w)));
         if matches!(kind, Kind::Inspect) {
             crate::i18n::tr_format!("Lightroom inspection failed: {e}{warning}", e = e, warning = warning)
         } else {
@@ -480,7 +483,7 @@ fn result_message(kind: Kind, value: &Value) -> String {
             crate::i18n::tr_format!(
                 "Lightroom import complete: {imported} photos added; index warning: {warning}",
                 imported = imported,
-                warning = warning
+                warning = crate::i18n::tr(warning)
             )
         } else if failed == 0 {
             crate::i18n::tr_format!("Lightroom import complete: {imported} photos added", imported = imported)
@@ -493,7 +496,7 @@ fn result_message(kind: Kind, value: &Value) -> String {
         && value.get("error").is_none()
         && let Some(warning) = value["indexWarning"].as_str()
     {
-        message = crate::i18n::tr_format!("{message} · Import index warning: {warning}", message = message, warning = warning);
+        message = crate::i18n::tr_format!("{message} · Import index warning: {warning}", message = message, warning = crate::i18n::tr(warning));
     }
     message
 }
@@ -624,7 +627,7 @@ fn new_library_next<'a>(task: &'a LightroomTask, value: &mut Value, message: &mu
     }
     let why = "no originals in the catalog match the selected file types";
     *value = json!({"error": why, "path": task.path});
-    *message = crate::i18n::tr_format!("Lightroom import failed: {e}{warning}", e = why, warning = "");
+    *message = crate::i18n::tr_format!("Lightroom import failed: {e}{warning}", e = crate::i18n::tr(why), warning = "");
     None
 }
 

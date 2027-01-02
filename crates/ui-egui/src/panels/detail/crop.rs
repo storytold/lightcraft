@@ -565,7 +565,7 @@ fn crop_keys(
     let r = d.crop.geometry.rect;
     let centre = if pts.len() == 4 { pts.iter().fold(Pos2::ZERO, |acc, q| acc + q.to_vec2() / 4.0) } else { return false };
     let pct = |v: f64| if v.is_finite() { (v * 100.0).round() as i64 } else { 0 };
-    let value = format!("left {}%, top {}%, right {}%, bottom {}%", pct(r.x0), pct(r.y0), pct(r.x1), pct(r.y1));
+    let value = crate::i18n::tr_format!("left {}%, top {}%, right {}%, bottom {}%", pct(r.x0), pct(r.y0), pct(r.x1), pct(r.y1));
     for (i, name) in CROP_HANDLE_NAMES.iter().enumerate() {
         let Some(at) = handles.get(i).copied().or_else(|| (i == 8).then_some(centre)) else { continue };
         let keys = crate::canvas_keys::handle(ui, &format!("crop:{i}"), crate::i18n::tr(name), value.clone(), at);

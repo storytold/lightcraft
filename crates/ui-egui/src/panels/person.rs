@@ -243,15 +243,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     // with a model installed the button switches recognition on; without one it opens Settings ▸ Faces
     let step = if recognising { super::faces::Setup::Running } else { super::faces::setup(app, ui.ctx()) };
     let note: Option<String> = if step == super::faces::Setup::TurnOn {
-        Some(format!("Face recognition is off. Turn it on to find more photos of {shown_name}."))
+        Some(crate::i18n::tr_format!("Face recognition is off. Turn it on to find more photos of {name}.", name = shown_name))
     } else if !recognising {
-        Some(format!("Face recognition needs a model, in Settings, to find more photos of {shown_name}."))
+        Some(crate::i18n::tr_format!("Face recognition needs a model, in Settings, to find more photos of {name}.", name = shown_name))
     } else if page.updating {
         Some(format!("{}  {} / {}", crate::i18n::tr("Finding faces"), page.matching.0, page.matching.1))
     } else if more.is_empty() && page.pending > 0 {
-        Some(format!("Looking through your photos… {} left", page.pending))
+        Some(crate::i18n::tr_format!("Looking through your photos… {n} left", n = page.pending))
     } else if more.is_empty() {
-        Some(format!("No other faces look like {shown_name} yet. Faces appear here as your photos are scanned."))
+        Some(crate::i18n::tr_format!("No other faces look like {name} yet. Faces appear here as your photos are scanned.", name = shown_name))
     } else {
         None
     };
@@ -287,10 +287,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         }
         // the "More" section
         let heading = pos2(area.left() + PAD, area.top() + more_top + 14.0);
-        let title = ui.painter().text(heading, Align2::LEFT_CENTER, "More", Tokens::role(ui, TypeRole::Heading), t.text);
+        let title = ui.painter().text(heading, Align2::LEFT_CENTER, crate::i18n::tr("More"), Tokens::role(ui, TypeRole::Heading), t.text);
         let sub = match &note {
             Some(n) => n.clone(),
-            None => format!("Faces that look like {shown_name}. Click to confirm one, ↑ for all above, or × to hide."),
+            None => crate::i18n::tr_format!("Faces that look like {name}. Click to confirm one, ↑ for all above, or × to hide.", name = shown_name),
         };
         ui.painter().text(
             pos2(area.left() + PAD, area.top() + more_top + 36.0),
@@ -303,7 +303,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             // beside the heading, above the line of text (which can be long)
             let r = Rect::from_min_size(pos2(title.right() + 14.0, heading.y - 12.0), vec2(120.0, 24.0));
             let label = if step == super::faces::Setup::TurnOn { "Turn on" } else { "Open Settings" };
-            let b = Button::new(label).id_salt("faces:setup").variant(craft::theme::Variant::GHOST).show_at(ui, r);
+            let b = Button::new(crate::i18n::tr(label)).id_salt("faces:setup").variant(craft::theme::Variant::GHOST).show_at(ui, r);
             if super::detail::host::live(ui) {
                 register_response("faces:setup", r, &b.response);
                 if b.clicked() {
@@ -378,9 +378,9 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     let salt = if more { "more-face" } else { "person-face" };
     let host = |label: String| super::detail::host::Target::new(label);
     let tip = if more {
-        format!("Looks like {name} (similarity {:.2}). Click to confirm.", f.score)
+        crate::i18n::tr_format!("Looks like {name} (similarity {score:.2}). Click to confirm.", name = name, score = f.score)
     } else {
-        format!("{name} — click to open this photo")
+        crate::i18n::tr_format!("{name} — click to open this photo", name = name)
     };
     let resp = super::detail::host::target(ui, (salt, f.photo, f.index), r, host(name.to_string()).tooltip(tip));
     let real = super::detail::host::live(ui);
@@ -393,8 +393,11 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         more.then(|| super::detail::host::target(ui, ("more-face-x", f.photo, f.index), x_rect, host(crate::i18n::tr("Hide this face").to_string())));
     let above_rect = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0), vec2(24.0, 20.0));
     let above_resp = more.then(|| {
-        let tip =
-            format!("All above: confirm {above_count} faces as {name} (this face and every shown face with equal or higher similarity). Press A.");
+        let tip = crate::i18n::tr_format!(
+            "All above: confirm {n} faces as {name} (this face and every shown face with equal or higher similarity). Press A.",
+            n = above_count,
+            name = name
+        );
         super::detail::host::target(
             ui,
             ("more-face-above", f.photo, f.index),
