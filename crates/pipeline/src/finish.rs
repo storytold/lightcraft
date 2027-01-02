@@ -10,6 +10,7 @@ use lightcraft_raster::Rgba8;
 use crate::colorops::{ColorOps, PointK};
 use crate::geometry::Frame;
 use crate::local::log_lum;
+use crate::mixer_stage::MaskMixer;
 use crate::output::{DeepImage, DeepSamples, OutputDepth, OutputSpace, OutputTrc};
 use crate::tone::ToneMap;
 use crate::{Prepared, SourceInfo, for_rows};
@@ -243,6 +244,18 @@ fn apply_local_curve(l: &LocalCurve, e: [f32; 3], a: f32, hdr: bool) -> [f32; 3]
         }
         None => e[k],
     })
+}
+
+/// Apply each HSL mixer to the current colour, scaled by its own alpha including Amount.
+#[inline]
+fn apply_mask_mixers(mut rgb: [f32; 3], masks: &[crate::masks::Evaluated], mixers: &[(usize, MaskMixer)], i: usize) -> [f32; 3] {
+    for (index, mixer) in mixers {
+        let alpha = masks[*index].alpha.data[i];
+        if alpha > 0.0 {
+            rgb = mixer.apply(rgb, alpha);
+        }
+    }
+    rgb
 }
 
 /// The masks' local Curves (`local`: each mask with its tables, in mask order) on encoded values `e` at pixel `i`,
@@ -733,6 +746,8 @@ pub struct FinishParams {
     pub sample_at_curve_stage: bool,
     /// Refine Saturation as 0..1 (1 = the curves' own saturation).
     pub refine_sat: f32,
+    /// Active local HSL mixers by index in the evaluated masks, in compositing order.
+    pub mask_mixers: Vec<(usize, MaskMixer)>,
     /// The visible masks' own Point Color samples that change something, by [`crate::masks::Evaluated::id`]; empty
     /// for a photo without any (and for a black & white one, which has no Point Color), which then renders exactly
     /// as before.
@@ -912,6 +927,15 @@ impl FinishParams {
             sample_at_curve_stage: false,
             curve_stage: curve_stage_for(s, proraw.is_some()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
+            mask_mixers: if crate::is_bw(s) {
+                Vec::new()
+            } else {
+                crate::masks::evaluated(&s.masks, frame, w, h)
+                    .enumerate()
+                    .filter(|(_, m)| m.adjust.amount > 0.0 && m.section_enabled("mixer"))
+                    .filter_map(|(index, m)| MaskMixer::new(&m.mixer, s.process.process()).map(|mixer| (index, mixer)))
+                    .collect()
+            },
             mask_points: if crate::is_bw(s) {
                 Vec::new()
             } else {
@@ -1568,6 +1592,8 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 let lab = lightcraft_color::perceptual::oklab_from_2020(d);
                 d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + tint[0], lab[2] + tint[1]]);
             }
+
+            d = apply_mask_mixers(d, &p.masks, &fp.mask_mixers, i);
 
             // the masks' own Point Color, in mask order, each weighted by its alpha
             d = apply_masks_points(d, &p.masks, &mask_points, i);

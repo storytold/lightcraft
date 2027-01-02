@@ -11,6 +11,7 @@ pub struct MoveError {
     /// back failed too. Its sidecars that did move stay with it.
     pub moved: bool,
     pub(crate) pending_sidecars: Vec<SidecarMove>,
+    sidecar_destinations: Vec<(PathBuf, PathBuf)>,
 }
 
 impl std::fmt::Display for MoveError {
@@ -116,6 +117,19 @@ pub(crate) fn overlay_shares(shares: &mut StemShares, decided: &StemShares) {
 /// Whether `from` has a stem-named sidecar on `fs`.
 pub(crate) fn has_stem_packet(fs: &dyn MoveFs, from: &str) -> bool {
     packet_path(fs, from, SidecarNaming::Stem).is_some()
+}
+
+/// The spelling a move will see for the sidecar that was read. Resolve aliases while the source
+/// is still on disk, without conflating separately listed entries (even hard links).
+pub(super) fn sidecar_move_source(fs: &dyn MoveFs, from: &str, beside: PathBuf) -> PathBuf {
+    if fs.listed(&beside) {
+        return beside;
+    }
+    sidecars(from)
+        .into_iter()
+        .map(|(sc, _, _)| sc)
+        .find(|sc| folded_path(&sc.to_string_lossy()) == folded_path(&beside.to_string_lossy()) && fs.listed(sc) && fs.same_file(sc, &beside))
+        .unwrap_or(beside)
 }
 
 /// The sidecar on disk, keeping its extension's spelling for recovery messages.
@@ -433,7 +447,7 @@ fn move_recorded(
     if Path::new(from) == Path::new(to) {
         return Ok(CompletedSidecars::default());
     }
-    let fail = |message: String| MoveError { message, moved: false, pending_sidecars: Vec::new() };
+    let fail = |message: String| MoveError { message, moved: false, pending_sidecars: Vec::new(), sidecar_destinations: Vec::new() };
     let (f, t) = (Path::new(from), Path::new(to));
     // `to` may be this very file spelled differently (case-insensitive volume); any other file
     // there — e.g. `img.jpg` next to `IMG.JPG` on a case-sensitive volume — is never replaced
@@ -484,7 +498,7 @@ fn move_recorded(
         // the library says it is this file's (issue #4713).
         let owned_stem = naming == SidecarNaming::Stem && matches!(share, StemShare::Owner | StemShare::Demoted);
         let copied = naming == SidecarNaming::Stem && !owned_stem && fs.stem_sibling(&sc).is_some();
-        SidecarMove { from: sc, to: dst, copied, owned_stem, companions: Vec::new() }
+        SidecarMove { from: sc, to: dst, copied, owned_stem, companions: Vec::new(), reads: Vec::new() }
     });
     // what went wrong, and the sidecar move that failed (none when removing a copy failed)
     let mut failure: Option<(String, Option<SidecarMove>)> = None;
@@ -554,10 +568,12 @@ fn move_recorded(
             }
         }
         note_companions(&mut pending_sidecars, packets);
-        return Err(MoveError { message, moved: true, pending_sidecars });
+        let removed = removed.into_iter().map(|(copy, stem)| (copy.clone(), stem.path.clone()));
+        let sidecar_destinations = done.into_iter().map(|m| (m.from, m.to)).chain(removed).collect();
+        return Err(MoveError { message, moved: true, pending_sidecars, sidecar_destinations });
     }
     let pending_sidecars = CompletedSidecars::new(done, packets, removed.into_iter().cloned().collect()).roll_back(fs, &mut message);
-    Err(MoveError { message, moved: false, pending_sidecars })
+    Err(MoveError { message, moved: false, pending_sidecars, sidecar_destinations: Vec::new() })
 }
 
 /// Sidecar operations that actually succeeded for one physical move.
@@ -618,10 +634,18 @@ impl CompletedSidecars {
                 if !packets.iter().any(|p| p.path == from) {
                     packets.push(stem);
                 }
-                PacketOp::RemoveCopy(SidecarMove { from, to, copied: true, owned_stem: false, companions: Vec::new() })
+                PacketOp::RemoveCopy(SidecarMove { from, to, copied: true, owned_stem: false, companions: Vec::new(), reads: Vec::new() })
             }))
             .collect();
         Self { done, packets }
+    }
+
+    /// Where these operations took each packet ([`SidecarDestinations`]).
+    fn destinations(&self) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
+        self.done.iter().map(|op| match op {
+            PacketOp::Transfer(m) => (m.from.clone(), m.to.clone()),
+            PacketOp::RemoveCopy(m) => (m.to.clone(), m.from.clone()),
+        })
     }
 
     fn roll_back(mut self, fs: &dyn MoveFs, message: &mut String) -> Vec<SidecarMove> {
@@ -639,6 +663,15 @@ impl CompletedSidecars {
     }
 }
 
+/// Where successful moves or copies took each packet. A removed copy points back to the packet
+/// it was copied from. A packet skipped because its destination was occupied has no entry.
+pub(crate) type SidecarDestinations = HashMap<PathBuf, PathBuf>;
+
+/// [`SidecarDestinations`] of a batch that succeeded.
+pub(crate) fn completed_destinations(completed: &[CompletedMove<'_>]) -> SidecarDestinations {
+    completed.iter().flat_map(|m| m.sidecars.destinations()).collect()
+}
+
 /// A completed photo move and the sidecar operations that went with it.
 #[derive(Debug)]
 pub(crate) struct CompletedMove<'a> {
@@ -650,7 +683,7 @@ pub(crate) struct CompletedMove<'a> {
 impl<'a> CompletedMove<'a> {
     fn reverse(self, fs: &dyn MoveFs) -> std::result::Result<Self, MoveError> {
         let Self { from, to, sidecars: CompletedSidecars { done, packets } } = self;
-        let fail = |message| MoveError { message, moved: false, pending_sidecars: Vec::new() };
+        let fail = |message| MoveError { message, moved: false, pending_sidecars: Vec::new(), sidecar_destinations: Vec::new() };
         move_photo_back(fs, from, to).map_err(fail)?;
         let mut reversed = CompletedSidecars { done: Vec::new(), packets };
         let mut remaining = done.into_iter().rev().map(PacketOp::reversed);
@@ -658,8 +691,8 @@ impl<'a> CompletedMove<'a> {
             if let Err(mut message) = op.apply(fs, &mut reversed.packets) {
                 // As for a forward move, put the photo back first. Its completed packet operations
                 // follow it only if it moved. Otherwise, retain the unfinished packet transfers.
-                let (moved, pending_sidecars) = match move_photo_back(fs, to, from) {
-                    Ok(()) => (false, reversed.roll_back(fs, &mut message)),
+                let (moved, pending_sidecars, sidecar_destinations) = match move_photo_back(fs, to, from) {
+                    Ok(()) => (false, reversed.roll_back(fs, &mut message), Vec::new()),
                     Err(e) => {
                         message.push_str(&format!("; {e}"));
                         let mut pending = Vec::new();
@@ -676,11 +709,12 @@ impl<'a> CompletedMove<'a> {
                                 }
                             }
                         }
+                        let destinations = reversed.destinations().collect();
                         note_companions(&mut pending, reversed.packets);
-                        (true, pending)
+                        (true, pending, destinations)
                     }
                 };
-                return Err(MoveError { message, moved, pending_sidecars });
+                return Err(MoveError { message, moved, pending_sidecars, sidecar_destinations });
             }
             reversed.done.push(op);
         }
@@ -706,6 +740,8 @@ pub(crate) struct BatchMoveError {
     pub pending_sidecars: Vec<SidecarMove>,
     /// Every file did go back: the failure is another one (the library could not follow them).
     pub files_back: bool,
+    /// Packet destinations for moves that stayed done.
+    pub sidecar_destinations: Vec<(PathBuf, PathBuf)>,
 }
 
 /// [`move_all_shared`] with every file [`StemShare::Alone`].
@@ -876,7 +912,7 @@ pub(crate) fn move_all_guarded<'a>(
                     left_behind_message(&m.1, &packet, &there, installed, guard.fixed_destination)
                 }
             };
-            Err(MoveError { message, moved: false, pending_sidecars: Vec::new() })
+            Err(MoveError { message, moved: false, pending_sidecars: Vec::new(), sidecar_destinations: Vec::new() })
         } else {
             move_recorded(fs, &m.0, &m.1, share(&m.0, &m.1), &delivered, guarded.then_some(&guard))
         };
@@ -903,6 +939,7 @@ pub(crate) fn move_all_guarded<'a>(
 fn roll_back_batch(fs: &dyn MoveFs, from: &str, to: &str, e: MoveError, done: Vec<CompletedMove<'_>>) -> BatchMoveError {
     let mut message = e.message;
     let mut pending_sidecars = e.pending_sidecars;
+    let mut sidecar_destinations = e.sidecar_destinations;
     let mut stuck = Vec::new();
     if e.moved {
         stuck.push((from.to_owned(), to.to_owned()));
@@ -912,11 +949,12 @@ fn roll_back_batch(fs: &dyn MoveFs, from: &str, to: &str, e: MoveError, done: Ve
             message.push_str(&format!("; {e}"));
             // Its packets stay with the photo at its destination.
             stuck.push((from.to_owned(), to.to_owned()));
+            sidecar_destinations.extend(sidecars.destinations());
         } else {
             pending_sidecars.extend(sidecars.roll_back(fs, &mut message));
         }
     }
-    BatchMoveError { message, stuck, pending_sidecars, files_back: false }
+    BatchMoveError { message, stuck, pending_sidecars, files_back: false, sidecar_destinations }
 }
 
 /// Reverse the recorded moves after a catalog rejection. A failed reverse move takes back

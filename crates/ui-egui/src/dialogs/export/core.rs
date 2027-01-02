@@ -781,7 +781,14 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
     });
     export_subfolder_warning_row(app, ui, t, opts);
     use lightcraft_engine::export::Conflict as K;
-    choices(ui, "If file exists", "exportConflict", &[(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip")], &mut opts.conflict);
+    let conflicts = [(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip"), (K::Update, "Update")];
+    choices(ui, "If file exists", "exportConflict", &conflicts, &mut opts.conflict);
+    if opts.conflict == K::Update {
+        let note = "Replaces only files this library exported that are out of date. A file changed by another program is kept.";
+        let shown = ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+        crate::widgets::announce_live(&shown);
+        register("note:exportConflict", &shown);
+    }
     export_apple_photos_rows(ui, t, opts);
 }
 
@@ -1159,6 +1166,10 @@ mod sdk_export_tests {
         let revision = h.app.session.catalog.revision;
         choose_format(&mut h, "png");
         edit(&mut h, "field:exportSubfolder", "Proofs");
+        let explained = |h: &Headless| h.app.widgets.iter().any(|(id, _)| id == "note:exportConflict");
+        assert!(!explained(&h));
+        click(&mut h, "button:exportConflict-3");
+        assert!(explained(&h), "Update says which files it replaces");
         click(&mut h, "button:dialogOk");
         assert!(h.app.ui.dialog.is_none(), "Start accepted the draft");
         assert!(h.app.export.is_some() || h.app.last_export_result.is_some());
@@ -1173,7 +1184,8 @@ mod sdk_export_tests {
         assert_eq!(h.app.session.undo.len(), undo);
         assert_eq!(h.app.session.catalog.revision, revision);
         assert_eq!(h.app.session.selected().iter().map(|id| id.0).collect::<Vec<_>>(), ids);
-        assert_eq!(h.app.session.last_export.as_ref().unwrap()["format"], "png");
+        let last = h.app.session.last_export.as_ref().unwrap();
+        assert_eq!((&last["format"], &last["conflict"]), (&json!("png"), &json!("update")));
         drop(written);
         h.settle(T);
     }

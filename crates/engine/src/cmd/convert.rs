@@ -430,7 +430,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 };
                 let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
-                relink_converted_source(group, &out, &file_name, &info, &mut ops);
+                relink_converted_source(s, group, &out, &file_name, &info, &mut ops);
                 // A physical Duplicate deliberately does not claim another import of the original.
                 if input_hash != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
                     ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
@@ -579,12 +579,14 @@ fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> imp
 }
 
 fn relink_converted_source<'a>(
+    s: &Session,
     group: impl Iterator<Item = &'a Photo> + Clone,
     path: &str,
     file_name: &str,
     info: &crate::media::ProbeInfo,
     ops: &mut Vec<Op>,
 ) {
+    let mut folders = crate::sidecar::SameFolders::default();
     for copy in group.clone() {
         ops.push(Op::Relink {
             id: copy.id,
@@ -593,6 +595,7 @@ fn relink_converted_source<'a>(
             format: Some(info.format.clone()),
             kind: Some(info.kind),
         });
+        ops.extend(s.sidecar_unread_at(copy, path, &mut folders));
         ops.extend(content_facts_op(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
         ops.extend(fuji_recipe_op(copy, &info.meta));
@@ -1501,6 +1504,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.content_hash = q.content_hash.map(|h| format!("{h}:dup{}", new.0));
         q.copy_of = None;
         q.copy_name = None;
+        // (no sidecar is copied: one that is beside the new file was never read)
+        q.sidecar_read_profile = Some(crate::sidecar::sidecar_read(&ph).map_or(crate::sidecar::NONE_READ, |(profile, _)| profile).to_string());
         // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
         q.deleted_at = q.deleted.then(|| (s.clock)());
         q.history.clear();

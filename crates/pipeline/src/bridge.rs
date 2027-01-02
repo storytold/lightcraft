@@ -167,6 +167,19 @@ fn to_craft_hsl(h: lc::Hsl) -> Hsl {
     Hsl { hue: h.hue, sat: h.sat, lum: h.lum }
 }
 
+pub(crate) fn to_craft_mixer(mixer: &lc::Mixer) -> Mixer {
+    Mixer {
+        red: to_craft_hsl(mixer.red),
+        orange: to_craft_hsl(mixer.orange),
+        yellow: to_craft_hsl(mixer.yellow),
+        green: to_craft_hsl(mixer.green),
+        aqua: to_craft_hsl(mixer.aqua),
+        blue: to_craft_hsl(mixer.blue),
+        purple: to_craft_hsl(mixer.purple),
+        magenta: to_craft_hsl(mixer.magenta),
+    }
+}
+
 fn from_craft_hsl(h: Hsl) -> lc::Hsl {
     lc::Hsl { hue: h.hue, sat: h.sat, lum: h.lum }
 }
@@ -240,16 +253,7 @@ pub fn to_craft_settings(s: &lc::DevelopSettings) -> DevelopSettings {
         },
         curve: to_craft_tone_curve(&s.curve),
         color: ColorAdj { vibrance: s.color.vibrance, saturation: s.color.saturation },
-        mixer: Mixer {
-            red: to_craft_hsl(s.mixer.red),
-            orange: to_craft_hsl(s.mixer.orange),
-            yellow: to_craft_hsl(s.mixer.yellow),
-            green: to_craft_hsl(s.mixer.green),
-            aqua: to_craft_hsl(s.mixer.aqua),
-            blue: to_craft_hsl(s.mixer.blue),
-            purple: to_craft_hsl(s.mixer.purple),
-            magenta: to_craft_hsl(s.mixer.magenta),
-        },
+        mixer: to_craft_mixer(&s.mixer),
         point_colors: s.point_colors.iter().map(to_craft_point_color).collect(),
         bw_mix: BwMix {
             red: s.bw_mix.red,
