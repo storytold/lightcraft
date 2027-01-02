@@ -996,6 +996,27 @@ fn compatible_mount_lenses_match_partial_names_without_mismatch_penalty() {
     assert!(db.find_lens(Some("Canon"), "85mm f/1.8", nikon_z).is_none());
 }
 
+/// The mount only settles equal name scores: the exact name on a compatible mount beats a partly matching name on the
+/// camera's own mount (#7747).
+#[test]
+fn an_exact_name_on_a_compatible_mount_beats_a_partial_name_on_the_cameras_mount() {
+    let db = LensDb::parse(
+        r#"<lensdatabase>
+      <mount><name>Nikon Z</name><compat>Nikon F AF</compat></mount>
+      <camera><maker>Nikon</maker><model>NIKON Z 6</model><mount>Nikon Z</mount><cropfactor>1</cropfactor></camera>
+      <lens><maker>Testlens</maker><model>Testlens 50mm f/1.4 VC Di</model><mount>Nikon Z</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens>
+      <lens><maker>Testlens</maker><model>Testlens 50mm f/1.4 VC</model><mount>Nikon F AF</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="50" k1="-0.02" /></calibration></lens>
+    </lensdatabase>"#,
+    )
+    .unwrap();
+    let nikon_z = db.find_camera("Nikon", "NIKON Z 6");
+    assert!(nikon_z.is_some());
+    // the camera's own mount scores 5 of 6 words, more than an exact name would with the 0.8 mismatch penalty
+    assert_eq!(db.find_lens(Some("Testlens"), "50mm f/1.4 VC", nikon_z).unwrap().mounts, ["Nikon F AF"]);
+}
+
 /// Original synthetic calibration with the steep wide-end curves seen on superzooms.
 #[test]
 fn wide_zoom_keeps_distortion_and_shading_at_both_apertures() {

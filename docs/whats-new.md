@@ -59,7 +59,7 @@
 ### Compatible-mount lenses match their profiles
 - Automatic lens profile matching now uses the compatible mounts listed in the lens database — such as Nikon F lenses
   on a Nikon Z body, or Canon EF lenses on an EF-S or RF body — instead of treating them as mismatched mounts (#7747).
-  When profiles exist for both, the camera's own mount is still preferred.
+  When profiles for both match the lens name equally well, the camera's own mount is still preferred.
 
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn

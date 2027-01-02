@@ -211,10 +211,19 @@ pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens_make: &str, len
 const LOOKUP_RULES: u32 = 7;
 
 /// Stamp for a file read against `db` that gave no profile or only a partial one
-/// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]) and
-/// [`LOOKUP_RULES`].
+/// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]),
+/// its mount records and [`LOOKUP_RULES`].
 pub fn stamp(db: &LensDb) -> String {
-    format!("{LOOKUP_RULES}:{:016x}", cache_key_for(Some(db)))
+    // Hashed here, not in `cache_key_for`: a new key there would rebuild every cached preview.
+    let mut h = lightcraft_preview::Hasher128::new();
+    h.u64(cache_key_for(Some(db))).u64(db.mounts.len() as u64);
+    for m in &db.mounts {
+        h.str(&m.name).u64(m.compat.len() as u64);
+        for mount in &m.compat {
+            h.str(mount);
+        }
+    }
+    format!("{LOOKUP_RULES}:{:016x}", h.finish().0 as u64)
 }
 
 /// Identity of exactly the database this process uses, not files that may have changed since it
