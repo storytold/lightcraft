@@ -16,19 +16,25 @@ use crate::text::{TEXT_FONT as WATERMARK_FONT, cell_glyphs as watermark_cell_gly
 
 mod batch;
 mod encoding;
+mod estimate;
 mod options;
 mod params;
 mod place;
 mod prepare;
+mod record;
 mod watermark;
 
 #[cfg(test)]
 use batch::run_batch_with;
-pub use batch::{PublishedBatch, run_batch_with_history};
-pub use batch::{all_failed, export_parallelism, run_batch};
+pub use batch::{BatchStep, PublishedBatch, run_batch_with_history, run_batch_with_history_cancellable};
+pub use batch::{all_failed, counts, export_parallelism, run_batch};
 pub use encoding::{
     encode_deep, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space, output_sharpen,
     output_sharpen_deep, removes_location, srgb8_in,
+};
+pub use estimate::{
+    MEMORY_RETRIES, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, SizeBasis, SizeEstimate, SizeJob, TOO_LARGE,
+    UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, sampled_photos, size_inputs,
 };
 pub use options::{
     Conflict, DestinationMode, ExportFormat, ExportPreset, HdrCurve, MAX_ENLARGED_PIXELS, MetadataPolicy, Resize, ResizeMode, RightsOverride,
@@ -42,6 +48,8 @@ pub use params::{
 use place::Placer;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use place::fold_key;
+#[cfg(test)]
+pub(crate) use place::lock_file;
 pub use place::{Disk, PublishNew, clean_album_name, clean_subfolder, expand_subfolder, write_file, write_file_durable, write_file_new};
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use prepare::can_carry_alpha;
@@ -53,6 +61,8 @@ pub use prepare::{
 };
 #[cfg(test)]
 use prepare::{render_weight, too_big_for_memory};
+pub(crate) use record::ExportRecord;
+pub use record::KnownExports;
 pub(crate) use watermark::watermark_logo;
 pub use watermark::{Anchor, Watermark, draw_watermark, draw_watermark_deep, draw_watermark_in, draw_watermark_preview, read_graphic};
 #[cfg(test)]

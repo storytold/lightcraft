@@ -361,7 +361,7 @@ pub(crate) fn for_frame(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, fr
     let frame = Frame { downscale: Filter::Bilinear, ..frame.clone() };
     let (w, h) = proxy_size(&frame);
     let wb = crate::local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits)));
-    let negative = crate::negative::enabled(s).then(|| format!("{:?}", s.negative));
+    let negative = crate::negative::cache_key(s);
     let ids = [crate::local_tone::id(info, s), crate::looks::deferred_id(info)];
     let key = (frame.clone(), w, h, s.process.process(), wb, ids, negative);
     CACHE.get(src, key, || {

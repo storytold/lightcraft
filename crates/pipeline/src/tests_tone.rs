@@ -127,6 +127,30 @@ fn shadows_keep_the_local_contrast_of_dark_areas() {
     assert!((bs - b0).abs() < 1.5, "bright half {bs} vs {b0}");
 }
 
+/// On a backlit raw, darken the sky and lift the ground together. Use the same
+/// contrast floor and ±1 EV references as the single-slider tests above.
+#[test]
+fn highlights_and_shadows_together_keep_fine_detail_on_raw() {
+    let src = scene();
+    let info = SourceInfo { raw: true, ..SourceInfo::default() };
+    let develop = |s: &DevelopSettings| render(&src, &info, s, &RenderRequest::fit(W, H)).image;
+    let plain = develop(&on(Process::LATEST));
+    let mut both = with_on(Process::LATEST, "light.highlights", -100.0);
+    controls::set(&mut both, "light.shadows", 100.0);
+    let recovered = develop(&both);
+    for (region, x0, x1, ev) in [("sky", 40, 540, -1.0), ("ground", 640, 1160, 1.0)] {
+        let reference = develop(&with_on(Process::LATEST, "light.exposure", ev));
+        let (before, _) = stats(&plain, x0, x1);
+        let (after, contrast) = stats(&recovered, x0, x1);
+        let (_, expected) = stats(&reference, x0, x1);
+        let lines = line_contrast(&recovered, x0, x1);
+        let target = line_contrast(&reference, x0, x1);
+        assert!(f64::from(after - before) * ev > 0.0, "{region}: mean {before} → {after}");
+        assert!(lines > 0.9 * target, "{region}: line contrast {lines} vs exposure {ev:+} EV {target}");
+        assert!(contrast > 0.9 * expected, "{region}: local contrast {contrast} vs exposure {ev:+} EV {expected}");
+    }
+}
+
 #[test]
 fn highlights_add_no_halo_at_a_strong_edge() {
     // a flat bright field against a flat dark one: the bright pixels next to the edge come down
@@ -144,17 +168,18 @@ fn highlights_add_no_halo_at_a_strong_edge() {
     }
 }
 
-/// What V58 changes, a photo saved with V49 keeps: global Shadows, and the darkest tones of a raw on the default base curve
+/// What V58 changes, a photo saved with V53 keeps: global Shadows, and the darkest tones of a raw on the default base curve
 /// without an edit (review on #6877). The 16-bit samples, from dark to bright, were captured on main at 029c53c9c, before
-/// V58, on V37: without Vibrance, mask colours and a Sony α7CR's offset V41, V48 and V49 render the same.
+/// V58, on V37. What V41 to V53 change is not in them: Vibrance, mask colours, a Sony α7CR's offset, Blacks, colours brighter
+/// than white and a converted negative.
 #[test]
-fn a_photo_on_v49_keeps_its_shadows_and_darkest_tones() {
+fn a_photo_on_v53_keeps_its_shadows_and_darkest_tones() {
     use crate::tests_blacks::{deep, default_curve, scene, settings};
     const AT: [(usize, usize); 6] = [(100, 20), (140, 20), (180, 100), (220, 180), (264, 260), (400, 60)];
     let (src, raw, jpeg) = (scene(1.0), default_curve(), SourceInfo::default());
     let mut got: Vec<[u16; 3]> = Vec::new();
     for (info, shadows) in [(&raw, 0.0), (&raw, 60.0), (&raw, -60.0), (&jpeg, 60.0), (&jpeg, -60.0)] {
-        let v = deep(&src, info, &settings(Process::V49, &[("light.shadows", shadows)]));
+        let v = deep(&src, info, &settings(Process::V53, &[("light.shadows", shadows)]));
         got.extend(AT.map(|(x, y)| [0, 1, 2].map(|k| v[(y * 480 + x) * 3 + k])));
     }
     let worst = got.iter().flatten().zip(BEFORE.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max();
@@ -185,7 +210,7 @@ fn highlights_down_and_shadows_up_never_swap_tones() {
 }
 
 /// Nor do global Shadows and those of a mask, both at +100: the mask's reads the tone that the global one left (review on
-/// #6917). Where they add up, as on V49, they do.
+/// #6917). Where they add up, as on V53, they do.
 #[test]
 fn global_shadows_and_those_of_a_mask_never_swap_tones() {
     use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
@@ -207,7 +232,7 @@ fn global_shadows_and_those_of_a_mask_never_swap_tones() {
     for photo in [(-6.0, 2.4), (-5.0, 1.0)] {
         assert!(!swaps(Process::V58, photo), "{photo:?}");
     }
-    assert!(swaps(Process::V49, (-5.0, 1.0)));
+    assert!(swaps(Process::V53, (-5.0, 1.0)));
 }
 
 /// The mean luma of the 80 columns from `x0` of a 64 px high render (8-bit output is dithered).

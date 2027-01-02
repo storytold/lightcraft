@@ -11,6 +11,8 @@ mod sdk_tests;
 mod tests;
 pub(crate) mod timeline;
 
+use std::collections::BTreeMap;
+
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::controls::disclosure::DisclosureGlyph;
@@ -145,6 +147,19 @@ pub(crate) fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &
 
 /// A dropdown showing `current`; `items` are (label, filter patch, selected).
 fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, current: &str, active: bool, items: Vec<(String, Value, bool)>) {
+    picker_named(app, ui, id, current, active, items, &BTreeMap::new());
+}
+
+/// [`picker`] with the captions of the rows whose label isn't what they show, by label.
+fn picker_named(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    id: &str,
+    current: &str,
+    active: bool,
+    items: Vec<(String, Value, bool)>,
+    captions: &BTreeMap<String, String>,
+) {
     let user_names = matches!(id, "camera" | "lens" | "keyword" | "filmStock" | "filmCamera" | "filmLens");
     let shown = if active && user_names {
         current.to_owned()
@@ -164,7 +179,7 @@ fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, current: &str, a
         for (label, patch, sel) in &items {
             // a camera, lens or keyword the library names is data; the "Any …" row is a built-in label
             let literal = user_names && patch.get(id).is_some_and(|value| !value.is_null());
-            let caption = if literal { label.clone() } else { crate::i18n::tr(label).to_owned() };
+            let caption = if literal { captions.get(label).unwrap_or(label).clone() } else { crate::i18n::tr(label).to_owned() };
             if value_row(ui, (id, label.as_str()), &caption, *sel) {
                 chosen = Some(patch.clone());
             }
@@ -489,6 +504,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
     // metadata pickers
     let ui: &mut egui::Ui = if two_rows { &mut row2 } else { &mut row1 };
+    let camera_names = &values.camera_names;
     for (id, key, all_label, current, values) in [
         ("camera", "camera", "Camera", f.camera.clone(), values.cameras.clone()),
         ("lens", "lens", "Lens", f.lens.clone(), values.lenses.clone()),
@@ -504,9 +520,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         let mut items = vec![(format!("Any {}", all_label.to_lowercase()), json!({key: Value::Null}), current.is_none())];
         items.extend(values.into_iter().map(|v| (v.clone(), json!({key: v.clone()}), current.as_deref() == Some(v.as_str()))));
-        let shown = current.clone().unwrap_or_else(|| all_label.to_string());
+        // the camera by the name the Info panel gives it; it is filtered by what the files say
+        let captions = if id == "camera" { camera_names } else { &BTreeMap::new() };
+        let shown = current.as_ref().map_or(all_label, |v| captions.get(v).unwrap_or(v).as_str()).to_string();
         let shown = if shown.chars().count() > 22 { format!("{}…", shown.chars().take(21).collect::<String>()) } else { shown };
-        picker(app, if film { &mut film_row } else { &mut *ui }, id, &shown, current.is_some(), items);
+        picker_named(app, if film { &mut film_row } else { &mut *ui }, id, &shown, current.is_some(), items, captions);
     }
 
     // Missing values are independent of exact camera, lens and keyword filters.

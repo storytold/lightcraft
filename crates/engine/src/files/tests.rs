@@ -1074,6 +1074,48 @@ fn cached_denoise_uses_the_same_white_balance_profile_and_orientation_as_plain_r
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An X-Trans product is demosaiced like the plain picture, so the mask of the clipped photosites describes it too:
+/// highlights are rebuilt as in the plain picture, also where a channel was only interpolated from a clipped sample and
+/// its value alone does not show it.
+#[test]
+fn unbinned_denoised_x_trans_twin_rebuilds_highlights_with_the_sensors_mask() {
+    use lightcraft_denoise::product;
+    use lightcraft_raw::{Cfa, Method, decode};
+    let (w, h) = (48usize, 48usize);
+    let cfa = Cfa::xtrans();
+    // a bright area whose greens are clipped, in mid tones
+    let bright = |x: usize, y: usize| (18..30).contains(&x) && (18..30).contains(&y);
+    let level = |i: usize| match (bright(i % w, i / w), cfa.color_at(i % w, i / w)) {
+        (true, 1) => 16000,
+        (true, _) => 11000,
+        (false, _) => 5000,
+    };
+    let bytes = crate::tests_xmp::synthetic_dng_of(w, h, "X-Trans", (0..w * h).map(level).collect(), None, Default::default());
+    let mut raw = decode(&bytes).unwrap();
+    let (_, tr, _) = crate::camera_preview::starting_colour(&mut raw, &bytes, None, None);
+    let (camera_rgb, mask) = raw.take_develop_balanced_masked(Method::Ahd, tr.wb, super::HIGHLIGHT_CLIP).unwrap();
+    let mask = mask.expect("the clipped photosites must produce a sensor mask");
+    let dir = crate::tests_xmp::temp_dir("denoise-xtrans-twin-mask");
+    let key = "xtrans-clipped";
+    let path = dir.join("twin.lcdn");
+    product::write(&path, &camera_rgb, key).unwrap();
+    let spec = DenoiseSpec { product: path, key: key.into(), make: None };
+    let (plain, twin, _) = load_vec_pair(bytes, 2048, &spec, Default::default()).unwrap();
+    let twin = twin.expect("denoised twin");
+    let apart = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    // where green reads as clipped, and where only the mask tells that it was interpolated from clipped samples (at
+    // a red or blue photosite: only greens are clipped)
+    let (mut inside, mut beside) = (0, 0);
+    for (i, (p, t)) in plain.data.iter().zip(&twin.data).enumerate() {
+        assert!(apart(p, t) < 0.01, "({}, {}): {p:?} in the plain picture, {t:?} in the denoised one", i % w, i / w);
+        let green = camera_rgb.data[i][1];
+        inside += usize::from(green >= super::HIGHLIGHT_CLIP);
+        beside += usize::from(cfa.color_at(i % w, i / w) != 1 && mask[i] != 0 && green < super::HIGHLIGHT_CLIP);
+    }
+    assert!(inside > 0 && beside > 0, "{inside} clipped, {beside} interpolated beside them");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Production highlight protection writes a uniform RGB cell (the same value at every photosite of
 /// a clipped Bayer cell). The ordinary demosaic's directional mask must not reach that twin: it
 /// would preserve different channels at different sensor positions and put a Bayer pattern into
@@ -1643,9 +1685,14 @@ fn dng_embedded_develop_edits_prevent_preview_fitting() {
     let ev = lightcraft_pipeline::default_tone::camera_ev("Panasonic", "DC-S9");
     assert_eq!(info.default_tone, Some(ev));
     let at = |process: Process| DevelopSettings { process: process.version(), ..Default::default() };
-    let v18 = lightcraft_pipeline::finish::base_tone(&at(Process::V18), &info, 1.0);
-    assert!((v18.apply(0.18) - lightcraft_pipeline::default_tone::curve(ev).unwrap().apply(0.18)).abs() < 0.01);
-    assert!(lightcraft_pipeline::default_tone::for_source(&at(Process::V17), &info).is_none());
+    // (from V18: 0.23.0 had the fit there, and without either the tone would be the generic roll-off)
+    for process in [Process::V18, Process::V19, Process::V22] {
+        let tone = lightcraft_pipeline::finish::base_tone(&at(process), &info, 1.0);
+        assert!((tone.apply(0.18) - lightcraft_pipeline::default_tone::curve(ev).unwrap().apply(0.18)).abs() < 0.01, "{process:?}");
+    }
+    let imported = super::load_bytes_with(&unedited, 96, Some(&dcp)).unwrap().1;
+    assert!(imported.default_tone.is_some());
+    assert!(lightcraft_pipeline::default_tone::for_source(&at(Process::V19), &imported).is_none(), "its own fit, as in 0.23.0");
 
     raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 1.0, 1.0]);
     let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()), CONVERTER);
@@ -2795,7 +2842,7 @@ fn arw_with_lens_data_imports_with_profile_corrections_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The Sony α7CR's exposure offset came after V18's curve, so it has a process of its own (V49): a photo saved on an
+/// The Sony α7CR's exposure offset came after V22's curve, so it has a process of its own (V49): a photo saved on an
 /// earlier one, edited or not, keeps its pixels when it is opened again, from the file or from the facts stored with a
 /// smart preview, and updating it applies the offset. A DNG states its own exposure and gets none.
 #[test]

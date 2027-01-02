@@ -239,14 +239,17 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
 /// correction, where the pick samples pixels).
 fn mixer_pick(app: &mut LightcraftApp, ui: &egui::Ui, n: Point) {
     // a spot the maths refuses (too dark, too saturated) says why; a mixer scaled down to
-    // fit the sliders left the photo darker, and says by how much (Exposure is the
-    // photographer's: the picker never changes it)
+    // fit the sliders lost gain, and says how much (Exposure is the photographer's: the
+    // picker never changes it)
     let mut pick_again = false;
     match app.run_typed("develop.mixerNeutralPick", json!({"x": n.x, "y": n.y})) {
         Ok(r) => {
             let darker = r["darker"].as_f64().unwrap_or(0.0);
             if darker >= 0.05 {
-                app.toast(ui.ctx(), crate::i18n::tr_format!("Darker by {ev:.1} EV to fit the mix in range: raise Exposure if needed", ev = darker));
+                app.toast(
+                    ui.ctx(),
+                    crate::i18n::tr_format!("Mixer gain reduced by {ev:.1} EV to fit the mix in range: adjust Exposure if needed", ev = darker),
+                );
             }
         }
         Err(e) => {

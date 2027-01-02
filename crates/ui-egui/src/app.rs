@@ -15,6 +15,7 @@ mod completion;
 mod control;
 mod cull_toast;
 mod frame;
+pub(super) use frame::RefusedTextSaves;
 mod input;
 mod paste;
 mod prefs;
@@ -196,7 +197,11 @@ impl LightcraftApp {
             quit_given_up: Default::default(),
             quit_tasks_confirmed: false,
             quit_waiting_for_trash: None,
+            quit_closing: false,
             quit_force_trash: false,
+            exit_file_work_wait: std::time::Duration::from_secs(60),
+            exit_file_work_started: false,
+            exit_file_work_unfinished: None,
             quit_warned_of_opens: false,
             egui_ctx: None,
             dock_revealed: None,
@@ -205,7 +210,7 @@ impl LightcraftApp {
             dock_flyout: None,
             dock_focus: None,
             scope_strip: None,
-            edit_saves_refused: (0, Vec::new()),
+            edit_saves_refused: None,
             text_save_escape: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -252,6 +257,7 @@ impl LightcraftApp {
             drop_pending: vec![],
             copied: None,
             clipboard_photo: None,
+            export_size: Default::default(),
             pending_picks: vec![],
             opening_library: None,
             missing: Default::default(),
@@ -452,6 +458,10 @@ impl LightcraftApp {
 
     /// A command that ends a drag must report a failed write to its caller.
     pub(crate) fn try_end_drag(&mut self) -> Result<(), String> {
+        // A panel or tool change interrupts the mixer. Its SDK release commits through its own serial.
+        if let Some(ctx) = self.egui_ctx.clone() {
+            panels::masking::mixer::cancel(self, &ctx);
+        }
         // (with none open the command would do nothing but add an entry to the command journal)
         if self.session.interaction.is_none() {
             return Ok(());
@@ -476,6 +486,7 @@ impl LightcraftApp {
         if brush_stroke_ends_before(id) {
             self.cancel_brush_gesture();
         }
+        panels::masking::mixer::before_command(self, id, &params);
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
@@ -485,6 +496,10 @@ impl LightcraftApp {
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
         let r = self.run_command(id, params);
+        // (any other command that went on to another photo: hiding or deleting the one being painted on)
+        if self.session.active() != photo {
+            self.cancel_brush_gesture();
+        }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();
@@ -509,16 +524,19 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.ui.note_grid();
+        let selected = crate::panels::compare::deselect_hidden(self);
         self.selection_changes();
         self.ui.cancel_stale_grading_pick(&self.session);
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
         self.end_stale_mask_curve_drag();
+        self.cancel_stale_spot_stroke();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
-        r
+        // (the command's own error first)
+        r.and_then(|v| selected.map(|()| v))
     }
 
     /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other
@@ -665,6 +683,7 @@ impl LightcraftApp {
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         self.check_interaction(id, &params)?;
+        panels::compare::check_selection(self, id, &params)?;
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale
@@ -796,9 +815,12 @@ impl LightcraftApp {
                 }
                 return;
             }
-            let r = result
-                .map_err(CommandError::from)
-                .and_then(|checked| checked.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from));
+            let finish = |verified: lightcraft_engine::CheckedDngRedo| {
+                // the interaction the call named may have ended while the DNG was read (issue #7634)
+                app.session.check_interaction_param("edit.redo", &params)?;
+                verified.finish(&mut app.session)
+            };
+            let r = result.map_err(CommandError::from).and_then(|checked| checked.and_then(finish).map_err(CommandError::from));
             app.after_command("edit.redo", &params, &r);
             match r {
                 Ok(v) => {
@@ -830,11 +852,39 @@ impl LightcraftApp {
         self.set_picked_aspect(builtin);
     }
 
+    fn invalidate_face_matching(&mut self, top_changed: bool) {
+        self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
+        self.caches.person_page = None;
+        if top_changed {
+            self.caches.unnamed = None;
+        }
+    }
+
+    /// The matching settings are shared between sessions. Recheck them before reusing cached suggestions.
+    pub(crate) fn check_face_matching(&mut self) {
+        let now = self.tick_now();
+        let previous = self.caches.face_matching_seen;
+        if previous.is_some_and(|(at, _)| (0.0..1.0).contains(&(now - at))) {
+            return;
+        }
+        let basis = self.session.face_matching_basis();
+        if let Some((_, old)) = previous
+            && old != basis
+        {
+            self.invalidate_face_matching(old.0 != basis.0);
+        }
+        self.caches.face_matching_seen = Some((now, basis));
+    }
+
     /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
     /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
     pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() {
             self.picked_aspect_after(id, params);
+            if id == "faces.matching" && (params.get("topFaces").is_some() || params.get("skipOdd").is_some()) {
+                self.invalidate_face_matching(true);
+                self.caches.face_matching_seen = None;
+            }
         }
         let applied = r.as_ref().map_or_else(|e| e.kind == ErrorKind::NotSaved, |_| true);
         crate::panels::masking::color_range_target_after(self, id, params, applied);
@@ -867,6 +917,16 @@ impl LightcraftApp {
                 self.ui.tool.clear();
             }
         }
+        let whole_photo = (id == "mask.add" || id == "mask.addComponent") && params.get("kind").and_then(Value::as_str) == Some("wholePhoto");
+        if applied
+            && whole_photo
+            && (matches!(self.ui.tool.as_str(), "colorRange" | "brush" | "object") || crate::panels::detail::gradient_tool(&self.ui.tool).is_some())
+        {
+            // nothing in it is drawn or picked: a tool that paints, picks or draws into a mask would act on the next
+            // press on the photo. A tool with nothing to do with masks (a picker, Straighten, Spot Removal, the Lens
+            // Blur brush) stays armed, as with any other component.
+            self.ui.tool.clear();
+        }
         self.legacy_mask_notice(id, r);
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
         // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)
@@ -890,6 +950,10 @@ impl LightcraftApp {
                         i18n::tr("DNG converted but Smart Preview could not be copied. Run Build Smart Previews before going offline."),
                         names.join(", ")
                     )
+                }),
+                "photo.hide" => r.as_ref().ok().and_then(|v| v["hidden"].as_u64()).map(|n| {
+                    // where they went and how to have them back: the next photo is in their place already
+                    i18n::tr_format!("Photos hidden: {n} (View → Show Hidden Photos)", n = n)
                 }),
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
@@ -1209,12 +1273,23 @@ impl LightcraftApp {
         }
     }
 
-    /// A host is already exiting and can no longer settle Trash work on later frames.
-    pub fn finish_background_file_work_at_exit(&mut self) {
-        trash_run::settle_at_exit(self);
+    /// Whether shutdown still needs to take ownership of a Trash move or history task.
+    pub fn trash_work_needs_exit(&self) -> bool {
+        !self.exit_file_work_started && trash_run::file_work_running(self)
+    }
+
+    /// A host is already exiting and can no longer settle Trash work on later frames: it is settled
+    /// here, by the rule of an ordinary close, before the library closes. `Some`: file work that
+    /// was still under way when the wait for it ended; what to tell the person.
+    pub fn finish_background_file_work_at_exit(&mut self) -> Option<String> {
+        if std::mem::replace(&mut self.exit_file_work_started, true) {
+            return self.exit_file_work_unfinished.clone();
+        }
+        self.exit_file_work_unfinished = trash_run::settle_at_exit(self);
         // a Photo Server import quit in the middle leaves its downloads in the temp folder otherwise
         #[cfg(not(target_arch = "wasm32"))]
         self.session.stop_immich_import_at_exit(std::time::Duration::from_secs(2));
+        self.exit_file_work_unfinished.clone()
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
@@ -1431,7 +1506,7 @@ impl LightcraftApp {
         let polled = self.session.segment_poll();
         self.apply_ai_mask_results(ctx, now, polled);
         let seg = &self.session.segmenter;
-        if seg.busy() || seg.pending_clicks().is_some() {
+        if seg.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let download = seg.download_status();
@@ -1579,6 +1654,13 @@ impl LightcraftApp {
             }
             self.expire_full_sources(ctx);
             panels::edit::wheel_pointer_frame_end(self, ctx);
+            // The loupe may have been hidden or skipped when the primary button was released.
+            self.cancel_stale_spot_stroke();
+            if matches!(self.gesture, Some(panels::detail::Gesture::Spot { .. }))
+                && ctx.input(|i| !i.pointer.primary_down() || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+            {
+                self.cancel_spot_stroke();
+            }
         }
         panels::right::forget_stale_enter_keywords(self, ctx);
         ctx.output(|o| {
@@ -1714,8 +1796,8 @@ impl LightcraftApp {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for LightcraftApp {
     fn drop(&mut self) {
-        if self.trash_run.is_some() {
-            self.finish_background_file_work_at_exit();
+        if self.trash_work_needs_exit() {
+            let _ = self.finish_background_file_work_at_exit();
             if let Err(e) = self.session.close_library() {
                 log::error!("saving the library failed: {e}");
             }
@@ -1815,11 +1897,13 @@ pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::Download
 }
 
 /// Commands that end a Brush stroke being painted before they run ([`LightcraftApp::run_typed`]): the ones that pick
-/// another mask or photo, and Undo / Redo, which change the strokes under it.
+/// another mask or photo or make a mask or a part of one, and Undo / Redo, which change the strokes under it.
 pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
     matches!(
         id,
         "mask.select"
+            | "mask.add"
+            | "mask.addComponent"
             | "library.select"
             | "library.next"
             | "library.previous"

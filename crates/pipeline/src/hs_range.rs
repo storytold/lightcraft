@@ -1,7 +1,7 @@
-//! Highlights (process V18) and global Shadows (process V58) relative to the photo's own tones
+//! Highlights (process V22) and global Shadows (process V58) relative to the photo's own tones
 //! (`docs/hs-range.md`).
 //!
-//! Up to V17 Highlights moves the base layer's log luminance by a fixed weight of its absolute level. From V18 it acts
+//! Up to V19 Highlights moves the base layer's log luminance by a fixed weight of its absolute level. From V22 it acts
 //! relative to the frame: on a photo with a wide tonal range it reaches further down and works harder. It takes the
 //! frame's range from the base layer's percentiles ([`FrameRange`]). From V58 global Shadows follows the frame too: it
 //! sets in just below the frame's mean light ([`FrameLight`]) and works hardest most of the way down to its dark end
@@ -77,10 +77,10 @@ pub fn wanted(s: &lightcraft_develop::DevelopSettings) -> bool {
     wanted_for_source(s, false)
 }
 
-/// Process V18 with Highlights, globally or in a visible mask, or process V58 with global Shadows ([`shadows_relative`]).
+/// Process V22 with Highlights, globally or in a visible mask, or process V58 with global Shadows ([`shadows_relative`]).
 /// The ProRAW chain (`lr_tone`) already handles both global sliders. Only masks still use the frame range there.
 pub(crate) fn wanted_for_source(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
-    s.process.process() >= Process::V18
+    s.process.process() >= Process::V22
         && ((!lr_tone && s.light.highlights != 0.0)
             || shadows_relative(s, lr_tone)
             || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0))
@@ -92,7 +92,7 @@ pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) 
     s.process.process() >= Process::V58 && s.light.shadows != 0.0 && !lr_tone
 }
 
-/// The filter that shrinks the photo to the render its range is measured on. Up to V49 it is the `output`'s own, a softer one
+/// The filter that shrinks the photo to the render its range is measured on. Up to V53 it is the `output`'s own, a softer one
 /// for previews than for exports. From process V58 on it is that of exports, on which Shadows was measured, whatever the output
 /// and the sliders: a preview renders like its export, and neither slider moves the other by leaving zero (reviews on #6877,
 /// #6879).
@@ -371,10 +371,11 @@ mod tests {
     }
 
     #[test]
-    fn only_v18_with_highlights_uses_the_range() {
-        assert!(wanted(&on(Process::V18, -40.0)));
-        assert!(!wanted(&on(Process::V18, 0.0)));
+    fn only_v22_with_highlights_uses_the_range() {
+        assert!(wanted(&on(Process::V22, -40.0)));
+        assert!(!wanted(&on(Process::V22, 0.0)));
         assert!(!wanted(&on(Process::V17, -40.0)));
+        assert!(!wanted(&on(Process::V19, -40.0)));
         assert!(!wanted(&on(Process::V7, -40.0)));
     }
 
@@ -386,7 +387,7 @@ mod tests {
             s
         };
         assert!(wanted(&shadows(Process::V58)));
-        assert!(!wanted(&shadows(Process::V49)));
+        assert!(!wanted(&shadows(Process::V53)));
     }
 
     #[test]

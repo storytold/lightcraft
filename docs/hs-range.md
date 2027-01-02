@@ -1,9 +1,12 @@
-# Highlights and Shadows relative to the photo's own tones (processes V18 and V58)
+# Highlights and Shadows relative to the photo's own tones (processes V22 and V58)
 
 > **Changes:** [revision history](#revision-history)
 
+> **Starts at process V22** (#7576). This was made as part of V18, but 0.23.0 had shipped V18 and V19 before it was
+> merged, so photos on those two keep the rendering of 0.23.0. "V18" below is the name it was measured and written under.
+
 From process V58 global Shadows depends on the photo too: see [Shadows (process V58)](#shadows-process-v58). The sections
-before that one are about V18.
+before that one are about Highlights.
 
 Process V18 makes Highlights act relative to the photo's own tonal range, as Lightroom's does. V1 to V17 are unchanged
 (`docs/process-versions.md`), and Shadows keeps V17's rule except for V13's easing, which V18 drops. The code is `crates/pipeline/src/hs_range.rs`, the range
@@ -30,7 +33,7 @@ Region size barely matters: the response follows the frame's range, not how much
    It comes from a render of the whole output frame at a fixed 384 px on the long edge, whatever the output's size,
    built like the proxy Dehaze uses for its airlight (`local::frame_range`, `Plan::hs_range`). So a zoomed window, a
    thumbnail, a preview and an export of one photo share it, as far as they are developed from the same pixels (and up to
-   V49 each shrinks them through a filter of its own, see [V58](#what-v58-does)). The proxy goes through the same stages
+   V53 each shrinks them through a filter of its own, see [V58](#what-v58-does)). The proxy goes through the same stages
    as the render before its base layer: the camera's local tone map (`ProfileGainTableMap`) when the Profile option turns
    it on, then the white balance.
 2. **Highlights** adds `amount × a × smooth(low, 2.8, base)` to the base layer's log luminance (`FrameRange::highlights`):
@@ -91,7 +94,7 @@ of negative Texture changes nothing on these photos and stays.
 
 ## Shadows (process V58)
 
-Up to V49 global Shadows moves the base layer by a fixed weight of its absolute level, up to 1.7 stops. Lightroom's
+Up to V53 global Shadows moves the base layer by a fixed weight of its absolute level, up to 1.7 stops. Lightroom's
 Shadows depends on the photo. The same tone moves further the deeper it lies below the photo's light, until the lift
 stops growing in the photo's darkest part: a cave wall beside a bright sky gets several times the lift it gets in an
 evenly lit photo.
@@ -110,10 +113,11 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
 2. **The photo's light and its ends** (`FrameLight::of`), measured on a render of the same size of the whole photo,
    without its crop, orientation and perspective: a crop keeps the Shadows curve of its photo, as in Lightroom, and what
    it removes still counts, such as the dark rim of a film scan. So does what a spot removes: retouching a place changes
-   nothing in the rest of the photo. `dark` and `top` lie around its 2nd and 99.5th
-   percentile. `light` is the mean of the linear light of all tones more than about 0.25 stops below the bright end. So a
-   blown sky or a white backdrop does not count, however large it is, as long as less than about 0.5 % of the photo is
-   brighter still. Nothing in this measure is about Shadows, so another slider can follow the same light.
+   nothing in the rest of the photo.
+   `dark` and `top` lie around the photo's 2nd and 99.5th percentile. `light` is the mean of the linear light of all tones
+   more than about 0.25 stops below the bright end. So a blown sky or a white backdrop does not count, however large it
+   is, as long as less than about 0.5 % of the photo is brighter still. Nothing in this measure is about Shadows, so
+   another slider can follow the same light.
 
    None of these limits is a line that a patch steps over. Each is averaged from half to one and a half times its value
    (`L_SOFT`): `dark` is the mean tone between the 1st and the 3rd percentile, `top` the one between the 99.25th and the
@@ -135,7 +139,7 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    is under 1/1024 there is no colour to recover, and the pixel does not count. From there on it counts little by little,
    while its colour goes over from the mean of its surroundings to its own, and in full from four times that alpha, just
    under the least an 8-bit file holds (`geometry::counted`). So a large faint background never comes in all at once.
-   Highlights still takes its range, and Dehaze its haze map, from the flattened pixels, as on V49. With one of the two
+   Highlights still takes its range, and Dehaze its haze map, from the flattened pixels, as on V53. With one of the two
    set, how transparent a part is can reach Shadows in the rest through them.
 
    A raw decoded for a [measured camera look](camera-preview-colour.md#measured-camera-looks-fujifilm-x-t4-film-simulations)
@@ -145,13 +149,13 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    This holds for any look and both sides of its Amount, so at 0 Shadows reads what it reads in a plain decode. On the
    look's side Dehaze and a mask's Exposure move the tone of a pixel by what they do to its channels' mean. The haze map,
    Highlights and the other sliders that read the tones around a pixel still take the pixels before they are completed, as
-   on V49. With Highlights or Dehaze set, that can reach Shadows through them.
+   on V53. With Highlights or Dehaze set, that can reach Shadows through them.
 
    From V58 on every output shrinks the photo to this size, for Highlights too, through one filter
    (`hs_range::proxy_filter`), the Lanczos-3 of the exports the rule was measured on, whichever sliders are moved. Up to
-   V49 each output uses its own, and that of previews is softer. On five raws it puts a preview up to 0.02 stops off its
+   V53 each output uses its own, and that of previews is softer. On five raws it puts a preview up to 0.02 stops off its
    export at Highlights −100, and it would do so by up to 0.05 at Shadows +100; with one filter less than 0.01 is left.
-   Highlights keeps V18's rule: exports render it as on V49, and previews now come closer to them.
+   Highlights keeps V18's rule: exports render it as on V53, and previews now come closer to them.
 
    The sources of a raw differ too. Thumbnails, previews and small exports are developed from blocks of its photosites,
    larger exports from each of them. Small clipped lights come out of that differently, and rows and columns at the bottom
@@ -163,7 +167,7 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    1/500 of the long edge, counts for the light of no output. Denoised photos are measured on the picture too, because
    noise averages out at this size. Highlights itself, Dehaze itself and the difference between the channels' mean and
    luminance still come from the output's own source, so in a raw full of small lights a preview's Highlights can still
-   differ from its export's, as on V49. Rendered photos have no such picture and are measured on their own source
+   differ from its export's, as on V53. Rendered photos have no such picture and are measured on their own source
    throughout.
 
    A smart preview, which stands in for a photo while its file is offline, holds 8-bit pixels flattened onto white: too
@@ -199,13 +203,13 @@ Positive and negative amounts mirror each other and act linearly.
 |---|---|---|---|
 | Raw on an imported camera profile without a tone curve of its own, such as Adobe Standard | V58's rule | V58's base curve | yes: raws of an ILCE-7CR and a DMC-G70, and charts |
 | DNG on the default base curve because of its embedded edits ([which ones](default-tone.md#what-v18-does)) | V58's rule | V58's base curve | no |
-| Any other raw, for example on the camera look, a measured camera look or an imported profile with a tone curve | V58's rule | as on V49 | no |
-| JPEG, PNG, TIFF, HEIC and other rendered photos | V58's rule | as on V49 | no |
-| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V49 | as on V49 | no |
+| Any other raw, for example on the camera look, a measured camera look or an imported profile with a tone curve | V58's rule | as on V53 | no |
+| JPEG, PNG, TIFF, HEIC and other rendered photos | V58's rule | as on V53 | no |
+| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V53 | as on V53 | no |
 | Apple ProRAW on an imported camera profile, which takes it out of that chain | V58's rule | V58's base curve if the profile has no tone curve | no |
 
 Shadows in a mask keeps the fixed weight of the luminance base layer on all of them. Where V58's rule moves global Shadows
-too, the mask's reads the tone that one left. On V49 the two add up, and with both at +100 some dark tones come out
+too, the mask's reads the tone that one left. On V53 the two add up, and with both at +100 some dark tones come out
 lighter than lighter ones. One after the other they keep the order of tones. (What masks add beyond +100, by an Amount
 above 100 or on top of each other, can still swap some, as it can alone.) This was not compared with Lightroom. HDR output
 follows the same table, but only SDR was compared with Lightroom. Offline smart previews and the web version leave
@@ -256,11 +260,12 @@ lightness RMS (OkLab × 100), lower is better.
 | 11 edges, checkerboards, dots and stripes, not in the fit | 1.7 → 1.7 | 3.3 → 1.1 |
 | Ramps in 8 colours, not in the fit | 1.6 → 0.7 | 3.8 → 1.4 |
 
-On the grey charts, the tones V30 renders black are left out of its numbers. V31, V37, V41 and V48, which came between
-the two, only change Blacks, a mask's Moiré and Noise, Vibrance on a raw, and the colours of overlapping masks. V49 adds
-the offset of the ILCE-7CR, and with it all photos of that camera here and below were rendered, those on V30 too. So V30's
-numbers hold for V49. The offset only shifts the base curve, which comes after Shadows, so what Shadows adds in stops does
-not depend on it.
+On the grey charts, the tones V30 renders black are left out of its numbers. Most of the processes that
+came between the two change nothing in these renders: V31 and V50 change Blacks, V37 a mask's Moiré and Noise, V41 Vibrance
+on a raw, V48 the colours of overlapping masks and V53 converted negatives. V52 changes saturated colours brighter than
+white, where Shadows does little. V49 adds the offset of the ILCE-7CR, and with it all photos of that camera here and below
+were rendered, those on V30 too. So V30's numbers hold for V53. The offset only shifts the base curve, which comes after
+Shadows, so what Shadows adds in stops does not depend on it.
 
 After the last fit the rule was measured, once, on 22 raws that took no part in it: 12 from the ILCE-7CR and 10 from the
 Panasonic DMC-G70. Eight of the 12 had never been looked at. The other 14 had served to compare earlier versions of the
@@ -328,4 +333,5 @@ rule of this kind.
 | 2026-12-03 | patch | The range is measured after the camera's local tone map; ProRAW's global Highlights stays in its chain (review on #4100 and #4103) |
 | 2026-12-04 | patch | Black below −14 stops stays out of the range, and the span is capped at 8 stops, just past the fit's widest photo: a black border no longer stretches Highlights to 8× (review on #4100) |
 | 2026-12-04 | minor | Global Shadows linear again under V18, without V13's easing: on the measured base curve it left Shadows too weak (series 2.739 → 2.369 in tone) |
-| 2026-12-27 | minor | Process V58: global Shadows between the frame's light and its dark end, on the mean of the three channels (#523) |
+| 2026-12-31 | patch | Starts at V22 instead of V18, which 0.23.0 had shipped without it (#7576) |
+| 2027-01-02 | minor | Process V58: global Shadows between the frame's light and its dark end, on the mean of the three channels (#523) |

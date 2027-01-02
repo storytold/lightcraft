@@ -1,12 +1,128 @@
 // The per-pixel stage: a straight port of `lightcraft_pipeline::finish` (keep in step with it).
 // Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's
 // interleaved haze coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
-// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | light operators |
-// profile tables | haze compensation | Shadows' small plane | grain tables), out
+// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | mask grade table |
+// mask local-Curve slots and tables | light operators | profile tables | haze compensation |
+// Shadows' small plane | grain tables), out
 // (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
 const PAINT_LEVEL: f32 = 0.08;
+
+// `finish::KEEP_SAT`, `KEEP_LUMA`, `TONE_LOSS` and `OUTPUT_LOSS` (process V52).
+const KEEP_SAT_FROM: f32 = 0.5;
+const KEEP_SAT_FULL: f32 = 0.9;
+const KEEP_LUMA_FROM: f32 = 0.7;
+const KEEP_LUMA_NONE: f32 = 1.0;
+// `finish::HUE_BLUE`
+const HUE_BLUE_FROM: f32 = 0.0;
+const HUE_BLUE_NONE: f32 = 0.3;
+// `finish::HUE_NEGATIVE`
+const HUE_NEGATIVE_FROM: f32 = 0.0;
+const HUE_NEGATIVE_NONE: f32 = 0.15;
+const TONE_LOSS: f32 = 0.3;
+const OUTPUT_LOSS: f32 = 0.3;
+
+// `finish::keep_sat`: how much of `c`'s saturation `fit_peak` and `fit_peak_hue` keep.
+fn keep_sat(c: vec3<f32>) -> f32 {
+    let mx = max(c.x, max(c.y, c.z));
+    return sstep(KEEP_SAT_FROM, KEEP_SAT_FULL, clamp((mx - min(c.x, min(c.y, c.z))) / max(mx, 1e-6), 0.0, 1.0));
+}
+
+// `finish::tone_keep_weight`: the share of `TONE_LOSS` the tone step may take.
+fn tone_keep_weight(o: f32, peak: f32) -> f32 {
+    return 1.0 - sstep(KEEP_LUMA_FROM, KEEP_LUMA_NONE, o / peak);
+}
+
+// `finish::kept_luminance`: at least `ys`, losing at most about the share `budget` of `y`.
+fn kept_luminance(y: f32, ys: f32, budget: f32) -> f32 {
+    let d = y - ys;
+    let b = budget * y;
+    if (b <= 1e-9 || d <= 1e-9) {
+        return y;
+    }
+    return y - d * b / sqrt(d * d + b * b);
+}
+
+// `finish::pale_at_peak`: V48's desaturation towards the luminance `y`.
+fn pale_at_peak(c: vec3<f32>, mx: f32, y: f32, peak: f32) -> vec3<f32> {
+    let t = clamp((mx - peak) / max(mx - y, 1e-6), 0.0, 1.0);
+    return c + (vec3<f32>(y) - c) * t;
+}
+
+// `finish::fit_peak` (the output map): `c` with its brightest channel brought to `peak`; `y0`: its luminance,
+// `luma`: the weights of its space.
+fn fit_peak(c: vec3<f32>, luma: vec3<f32>, y0: f32, peak: f32) -> vec3<f32> {
+    let mx = max(c.x, max(c.y, c.z));
+    if (!(mx > peak)) {
+        return c;
+    }
+    let y = clamp(y0, 0.0, peak);
+    let pale = pale_at_peak(c, mx, y, peak);
+    let scale = peak / mx;
+    let ys = dot(luma, c) * scale;
+    let w = straight_share(y, ys, kept_luminance(y, ys, OUTPUT_LOSS), peak) * keep_sat(c);
+    return pale + (c * scale - pale) * w;
+}
+
+// `finish::straight_share`: how far from V48's colour to the scaled one the luminance is `target_y`.
+fn straight_share(y: f32, ys: f32, target_y: f32, peak: f32) -> f32 {
+    if (y - ys > 1e-6 * peak) {
+        return (y - target_y) / (y - ys);
+    }
+    return 0.0;
+}
+
+// The point `u` of the way from the cube-rooted LMS `lms` to white, in linear Rec.2020.
+fn hue_path(lms: vec3<f32>, u: f32) -> vec3<f32> {
+    let q = lms + (vec3<f32>(1.0) - lms) * u;
+    return mul3(OK_FROM_LMS, q * q * q);
+}
+
+// `finish::hue_held`: `c`'s OkLab hue at a brightest channel of 1 and the luminance `target_y`.
+fn hue_held(c: vec3<f32>, target_y: f32) -> vec3<f32> {
+    let l = mul3(OK_TO_LMS, c);
+    let lms = vec3<f32>(cbrt(l.x), cbrt(l.y), cbrt(l.z));
+    var lo = 0.0;
+    var hi = 1.0;
+    for (var i = 0u; i < 14u; i++) {
+        let u = 0.5 * (lo + hi);
+        let p = hue_path(lms, u);
+        if (lum2020(p) < target_y * max(p.x, max(p.y, p.z))) {
+            lo = u;
+        } else {
+            hi = u;
+        }
+    }
+    let p = hue_path(lms, 0.5 * (lo + hi));
+    return p * (1.0 / max(p.x, max(p.y, p.z)));
+}
+
+// `finish::fit_peak_hue` (the tone step): the same on a constant-OkLab-hue path, blues on the straight one.
+fn fit_peak_hue(c: vec3<f32>, y0: f32, peak: f32, ks: f32) -> vec3<f32> {
+    let mx = max(c.x, max(c.y, c.z));
+    if (!(mx > peak)) {
+        return c;
+    }
+    let y = clamp(y0, 0.0, peak);
+    let pale = pale_at_peak(c, mx, y, peak);
+    if (ks <= 0.0) {
+        return pale;
+    }
+    let ys = lum2020(c) * (peak / mx);
+    // (V48's own luminance, never under `ys`)
+    let yp = lum2020(pale);
+    let target_y = kept_luminance(yp, ys, TONE_LOSS * tone_keep_weight(yp, peak));
+    var point = pale + (c * (peak / mx) - pale) * straight_share(yp, ys, target_y, peak);
+    // (0 when blue isn't the brightest channel)
+    var hw = 1.0 - sstep(HUE_BLUE_FROM, HUE_BLUE_NONE, max(c.z - max(c.x, c.y), 0.0) / mx);
+    hw *= 1.0 - sstep(HUE_NEGATIVE_FROM, HUE_NEGATIVE_NONE, max(-min(c.x, min(c.y, c.z)), 0.0) / mx);
+    if (hw > 0.0) {
+        let held = hue_held(c / mx, lum2020(point) / peak) * peak;
+        point = point + (held - point) * hw;
+    }
+    return pale + (point - pale) * ks;
+}
 
 // `proraw::tone_eval`: the tone table at `aux` offset `o` (linear below its first entry).
 fn tone_at(o: u32, y: f32) -> f32 {
@@ -26,6 +142,16 @@ fn tone_at(o: u32, y: f32) -> f32 {
 
 fn tone_apply(y: f32) -> f32 {
     return tone_at(0u, y);
+}
+
+// `finish::roll_off`: `d`, whose largest channel is `top`, brought under white from `knee` on with its channel ratios kept.
+fn roll_off(d: vec3<f32>, top: f32, knee: f32) -> vec3<f32> {
+    if (top <= knee) {
+        return d;
+    }
+    let over = top - knee;
+    let room = 1.0 - knee;
+    return d * ((knee + room * over / (over + room)) / top);
 }
 
 // The camera chroma curve follows the tone LUT in `aux` (`ToneMap::chroma_scale`).
@@ -76,11 +202,18 @@ fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
     let i = min(u32(min(x, n)), CHROMA_N - 2u);
     let f = min(x, n) - f32(i);
     var q = x * ((1.0 - f) * aux[TONE_N + i] + f * aux[TONE_N + i + 1u]);
-    if (rise < pf(F_CHROMA_NEED) || fall < pf(F_CHROMA_NEED + 1u)) {
+    let bounded = rise < pf(F_CHROMA_NEED) || fall < pf(F_CHROMA_NEED + 1u);
+    if (bounded) {
         q = chroma_envelope(q, x, peak * n, rise, fall);
     }
-    q = min(q, max(peak - o, 0.0) * n / max(max(ray.x, max(ray.y, ray.z)), 1e-9));
-    return vec3<f32>(o) + ray * (q / n);
+    if (pu(F_KEEP_SAT) == 0u) {
+        let top = max(ray.x, max(ray.y, ray.z));
+        q = min(q, max(peak - o, 0.0) * n / max(top, 1e-9));
+        return vec3<f32>(o) + ray * (q / n);
+    }
+    // (with no saturation kept, `fit_peak_hue` gives the colour of the q limit above)
+    let d = vec3<f32>(o) + ray * (q / n);
+    return fit_peak_hue(d, o, peak, keep_sat(vec3<f32>(1.0) + ray));
 }
 
 fn encode_srgb(v: f32) -> f32 {
@@ -161,7 +294,7 @@ fn light_channel(k: u32, x: f32) -> f32 {
     return light_eval(k, encode_srgb(x));
 }
 
-// `FrameRange::highlights` (process V18): Highlights scaled by the frame's tonal range HS_RANGE_LO..HS_RANGE_HI.
+// `FrameRange::highlights` (process V22): Highlights scaled by the frame's tonal range HS_RANGE_LO..HS_RANGE_HI.
 fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     if (hh == 0.0) {
         return 0.0;
@@ -208,7 +341,7 @@ fn shadow_mean(x: u32, y: u32) -> f32 {
 }
 
 // `default_tone::rgb_tone`: the base tone on the largest and smallest linear ProPhoto channel, the middle
-// channel keeping its place between them (process V18 with the fitted default curve).
+// channel keeping its place between them (process V22 with the fitted default curve).
 fn rgb_tone(c: vec3<f32>) -> vec3<f32> {
     let p = max(mul3(PRO_FROM_2020, c), vec3<f32>(0.0));
     let a = max(p.x, max(p.y, p.z));
@@ -283,6 +416,17 @@ fn light_ops(d: vec3<f32>) -> vec3<f32> {
             p = vec3<f32>(light_channel(k, p.x), light_channel(k, p.y), light_channel(k, p.z));
         } else if (mode == 1u) {
             p = light_lum(k, p);
+        } else if (mode == 3u) {
+            // hue preserving: F of the largest and smallest channel, the middle one keeps its place between them
+            let hi = max(p.x, max(p.y, p.z));
+            let lo = min(p.x, min(p.y, p.z));
+            let fa = light_channel(k, hi);
+            let fb = light_channel(k, lo);
+            var o = vec3<f32>(fa);
+            if (hi > lo) {
+                o = vec3<f32>(fb) + vec3<f32>(fa - fb) * (p - vec3<f32>(lo)) / (hi - lo);
+            }
+            p = o;
         } else {
             let a = vec3<f32>(light_channel(k, p.x), light_channel(k, p.y), light_channel(k, p.z));
             let b = light_lum(k, p);
@@ -344,13 +488,13 @@ fn mstage_look(keys: u32, l: f32, c: f32, h: f32) -> vec3<f32> {
 }
 
 // `MixerStage::apply`: the colour mixer, through OkLCh.
-fn mixer_stage(d: vec3<f32>) -> vec3<f32> {
+fn mixer_stage(d: vec3<f32>, offset: u32) -> vec3<f32> {
     let lab = oklab(d);
     let l = lab.x;
     let c = sqrt(lab.y * lab.y + lab.z * lab.z);
     // atan2(0, 0) is undefined in WGSL; the CPU's gives 0
     let h = select(atan2(lab.z, lab.y), 0.0, c == 0.0);
-    let r = mstage_look(pu(F_MSTAGE_OFF), l, c, h);
+    let r = mstage_look(offset, l, c, h);
     let h2 = h + r.x;
     let c2 = c * r.y;
     return oklab_inv(vec3<f32>(max(l + r.z, 0.0), c2 * cos(h2), c2 * sin(h2)));
@@ -661,6 +805,56 @@ fn mask_points(d_in: vec3<f32>, i: u32, n: u32, nm: u32) -> vec3<f32> {
     return d;
 }
 
+// The earlier mixer, with three rows of eight coefficients in hue, saturation, luminance order.
+fn legacy_mixer(lch: vec3<f32>, offset: u32, masked: bool, amount: f32) -> vec3<f32> {
+    let w = band_weights(lch.z);
+    var dh = 0.0;
+    var ds = 0.0;
+    var dl = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        if (masked) {
+            dh += w[i] * aux[offset + i];
+            ds += w[i] * aux[offset + 8u + i];
+            dl += w[i] * aux[offset + 16u + i];
+        } else {
+            dh += w[i] * pf(F_MIX_HUE + i);
+            ds += w[i] * pf(F_MIX_SAT + i);
+            dl += w[i] * pf(F_MIX_LUM + i);
+        }
+    }
+    let chroma_w = min(lch.y / 0.12, 1.0);
+    return vec3<f32>(
+        lch.x + amount * (dl * chroma_w * sqrt(max(lch.x, 0.05))),
+        lch.y * max(1.0 + amount * ds, 0.0),
+        lch.z + amount * (dh * chroma_w),
+    );
+}
+
+fn mask_mixers(d_in: vec3<f32>, i: u32, n: u32) -> vec3<f32> {
+    var d = d_in;
+    let head = pu(F_MASK_MIX_OFF);
+    for (var k = 0u; k < pu(F_MASK_MIX_COUNT); k++) {
+        let record = head + 3u * k;
+        let alpha = masks[u32(aux[record]) * n + i];
+        if (alpha <= 0.0) {
+            continue;
+        }
+        let off = u32(aux[record + 1u]);
+        let lab = oklab(d);
+        let c = sqrt(lab.y * lab.y + lab.z * lab.z);
+        let h = select(atan2(lab.z, lab.y), 0.0, c == 0.0);
+        var lch: vec3<f32>;
+        if (aux[record + 2u] != 0.0) {
+            let r = mstage_look(off, lab.x, c, h);
+            lch = vec3<f32>(max(lab.x + alpha * r.z, 0.0), c * max(1.0 + alpha * (r.y - 1.0), 0.0), h + alpha * r.x);
+        } else {
+            lch = legacy_mixer(vec3<f32>(lab.x, c, h), off, true, alpha);
+        }
+        d = oklab_inv(vec3<f32>(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z)));
+    }
+    return d;
+}
+
 // `ColorOps::apply`.
 fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
     if (pu(F_OPS_IDENTITY) != 0u && local_sat == 0.0 && local_hue == 0.0) {
@@ -673,19 +867,10 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
     // GPUs, which a later lightening such as the vignette then shows); the CPU's atan2 gives 0
     var h = select(atan2(lab0.z, lab0.y), 0.0, c == 0.0);
     if (pu(F_MIXER) != 0u) {
-        let w = band_weights(h);
-        var dh = 0.0;
-        var ds = 0.0;
-        var dl = 0.0;
-        for (var i = 0u; i < 8u; i++) {
-            dh += w[i] * pf(F_MIX_HUE + i);
-            ds += w[i] * pf(F_MIX_SAT + i);
-            dl += w[i] * pf(F_MIX_LUM + i);
-        }
-        let chroma_w = min(c / 0.12, 1.0);
-        h += dh * chroma_w;
-        c *= max(1.0 + ds, 0.0);
-        l += dl * chroma_w * sqrt(max(l, 0.05));
+        let lch = legacy_mixer(vec3<f32>(l, c, h), 0u, false, 1.0);
+        l = lch.x;
+        c = lch.y;
+        h = lch.z;
     }
     for (var k = 0u; k < pu(F_NPC); k++) {
         let r = point_color(k, vec3<f32>(l, c, h));
@@ -733,7 +918,7 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
         }
     }
     if (pu(F_MGRADE) != 0u) {
-        lab = measured_grade(lab);
+        lab = measured_grade(lab, pu(F_MGRADE_OFF), pu(F_MGRADE) - 1u);
     }
     return oklab_inv(lab);
 }
@@ -746,9 +931,7 @@ fn mgrade_grid(o: u32, l: f32) -> f32 {
 }
 
 // `GradingStage::apply`: each wheel's damped tint by its lightness profile, then the Luminance curve.
-fn measured_grade(lab: vec3<f32>) -> vec3<f32> {
-    let off = pu(F_MGRADE_OFF);
-    let n = pu(F_MGRADE) - 1u;
+fn measured_grade(lab: vec3<f32>, off: u32, n: u32) -> vec3<f32> {
     let c = sqrt(lab.y * lab.y + lab.z * lab.z);
     // atan2(0, 0) is undefined in WGSL; the CPU's gives 0
     let hue = select(atan2(lab.z, lab.y), 0.0, c == 0.0);
@@ -787,6 +970,22 @@ fn measured_grade(lab: vec3<f32>) -> vec3<f32> {
     }
     out.x = max(lab.x + mgrade_grid(off, lab.x), 0.0);
     return out;
+}
+
+fn mask_grades(d_in: vec3<f32>, i: u32, n: u32, nm: u32, head: u32) -> vec3<f32> {
+    var d = d_in;
+    for (var m = 0u; m < nm; m++) {
+        let off = u32(aux[head + m]);
+        if (off != 0u) {
+            let a = masks[m * n + i];
+            if (a > 0.0) {
+                let lab = oklab(d);
+                let to = measured_grade(lab, off + 1u, u32(aux[off]));
+                d = oklab_inv(lab + a * (to - lab));
+            }
+        }
+    }
+    return d;
 }
 
 // `colorops::calibrate`: primaries matrix, then the shadows tint (luminance kept).
@@ -1179,10 +1378,25 @@ fn gamut_scale(r: vec3<f32>, luma: vec3<f32>, top: f32) -> f32 {
     return tg;
 }
 
-// ... and `r` scaled by it.
+// ... and `r` scaled by it; process V52 (`finish::gamut_fit_to`) scales only the negative channels in that way and
+// takes the rest through `fit_peak`.
 fn gamut_apply(r: vec3<f32>, luma: vec3<f32>, tg: f32, top: f32) -> vec3<f32> {
     if (tg < 1.0) {
         let yy = clamp(dot(luma, r), 0.0, top);
+        if (pu(F_KEEP_SAT) != 0u) {
+            var low = 1.0;
+            for (var k = 0u; k < 3u; k++) {
+                if (r[k] < 0.0) {
+                    low = min(low, yy / max(yy - r[k], 1e-9));
+                }
+            }
+            var c = r;
+            if (low < 1.0) {
+                c = yy + (r - yy) * low;
+            }
+            // (no roll-off by luminance here: a bright yellow inside the gamut must not be whitened)
+            return fit_peak(c, luma, yy, top);
+        }
         return yy + (r - yy) * tg;
     }
     return r;
@@ -1573,9 +1787,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
             }
             let mx = max(d.x, max(d.y, d.z));
-            if (mx > peak) {
-                let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
-                d = d + (o - d) * t;
+            if (pf(F_ROLLOFF) > 0.0) {
+                d = roll_off(d, mx, pf(F_ROLLOFF));
+            } else if (mx > peak) {
+                if (pu(F_KEEP_SAT) != 0u) {
+                    d = fit_peak_hue(d, o, peak, keep_sat(d));
+                } else {
+                    let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
+                    d = d + (o - d) * t;
+                }
             }
         }
     }
@@ -1585,9 +1805,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = light_ops(d);
     }
 
-    // --- process V18: the colour mixer, then Whites and the tone curves
+    // --- from process V22 the colour mixer, then V18's Whites and tone curves
     if (pu(F_MSTAGE) != 0u) {
-        d = mixer_stage(d);
+        d = mixer_stage(d, pu(F_MSTAGE_OFF));
     }
     if (pu(F_STAGE) != 0u) {
         d = curve_stage(d);
@@ -1600,9 +1820,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = oklab_inv(vec3<f32>(lab.x, lab.y + tint.x, lab.z + tint.y));
     }
 
-    // --- the masks' own Point Color, in mask order, each weighted by its alpha
+    // --- the masks' own HSL mixers and Point Color, each weighted by its alpha
+    if (pu(F_MASK_MIX_COUNT) != 0u) {
+        d = mask_mixers(d, i, n);
+    }
     if (pu(F_HAS_MPC) != 0u) {
         d = mask_points(d, i, n, nm);
+    }
+    let mask_grade_off = pu(F_MASK_GRADE_OFF);
+    if (mask_grade_off != 0u) {
+        d = mask_grades(d, i, n, nm, mask_grade_off);
     }
 
     // --- vignette (display linear, post-crop)
