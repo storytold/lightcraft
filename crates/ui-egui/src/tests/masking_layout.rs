@@ -56,7 +56,9 @@ fn masking_tile_labels_fit_without_eliding_at_supported_panel_widths() {
         for width in [250.0, 270.0, 330.0, 520.0] {
             for scale in [1.0, 2.0] {
                 let (texts, widgets) = panel(width, scale, locale, false);
-                for (kind, label) in [("background", "Background"), ("luminanceRange", "Luminance"), ("prompt", "Describe")] {
+                for (kind, label) in
+                    [("background", "Background"), ("luminanceRange", "Luminance"), ("wholePhoto", "Whole Photo"), ("prompt", "Describe")]
+                {
                     if kind == "prompt" && !lightcraft_engine::segment::Segmenter::AVAILABLE {
                         assert!(!widgets.iter().any(|(id, _)| id == "maskNew:prompt"));
                         continue;

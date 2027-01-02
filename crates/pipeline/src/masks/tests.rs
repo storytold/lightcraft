@@ -15,6 +15,26 @@ fn linear_gradient_ramps() {
     assert!((a.get(50, 25) - 0.5).abs() < 0.05);
 }
 
+/// A component of the whole photo has all of the frame, and the others are taken from it or kept of it.
+#[test]
+fn a_whole_photo_component_combines_with_the_others() {
+    let radial = || MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 40.0, invert: false };
+    let part = |op, shape| MaskComponent { name: None, op, invert: false, shape };
+    let (w, h) = (60, 40);
+    let alpha = |components| {
+        let mask = Mask { id: 1, components, ..Default::default() };
+        evaluate_one_without_guide(&mask, &frame(w, h), w, h, 0.0, None).expect("needs no picture")
+    };
+    let all = part(MaskOp::Add, MaskShape::WholePhoto);
+    assert!(alpha(vec![all.clone()]).data.iter().all(|v| *v == 1.0));
+    let inside = alpha(vec![part(MaskOp::Add, radial())]);
+    let near = |a: &Plane, want: fn(f32) -> f32| a.data.iter().zip(&inside.data).all(|(a, r)| (a - want(*r)).abs() < 1e-6);
+    assert!(near(&alpha(vec![all.clone(), part(MaskOp::Subtract, radial())]), |r| 1.0 - r));
+    assert!(near(&alpha(vec![all, part(MaskOp::Intersect, radial())]), |r| r));
+    assert!(near(&alpha(vec![part(MaskOp::Add, radial()), part(MaskOp::Intersect, MaskShape::WholePhoto)]), |r| r));
+    assert!(near(&alpha(vec![part(MaskOp::Add, radial()), part(MaskOp::Subtract, MaskShape::WholePhoto)]), |_| 0.0));
+}
+
 #[test]
 fn stored_segmentations_render_at_any_size_and_follow_the_crop() {
     // the left half selected, on a 16² logit grid

@@ -186,6 +186,9 @@ impl DevelopSettings {
             }
         }
         self.negative = self.negative.sanitized();
+        for mask in &mut self.masks {
+            mask.mixer = mask.mixer.clamped();
+        }
         let c = &mut self.curve;
         let masks = self.masks.iter_mut().map(|m| &mut m.curve);
         let local = masks.flat_map(|c| [&mut c.master, &mut c.red, &mut c.green, &mut c.blue]);

@@ -793,6 +793,256 @@ fn an_oversized_camera_profile_is_refused_while_it_is_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Camera profiles imported from a folder are listed in a group named after it, as LUT profiles are; one imported on
+/// its own stays in Camera Profiles until it is imported again from a folder, and the group is kept with the library.
+#[test]
+fn camera_profiles_from_a_folder_are_grouped_by_its_name() {
+    let dir = temp_dir("folder-group");
+    let (lib, looks) = (dir.join("lib"), dir.join("Film Looks"));
+    std::fs::create_dir_all(&looks).unwrap();
+    std::fs::write(looks.join("Swap.dcp"), write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let group_of = |s: &Session, id: &str| -> Option<String> {
+        let menu = s.profile_menu();
+        menu["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["profiles"].as_array().unwrap().iter().any(|p| p["id"] == id))
+            .and_then(|g| g["name"].as_str().map(str::to_string))
+    };
+    let id;
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        let r = s.execute("profile.import", &json!({"paths": [looks.join("Swap.dcp").to_string_lossy()]})).unwrap();
+        id = r["imported"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(group_of(&s, &id).as_deref(), Some(crate::cmd::dcp_profiles::DCP_GROUP));
+        let r = s.execute("profile.import", &json!({"paths": [looks.to_string_lossy()]})).unwrap();
+        assert_eq!(r["imported"][0]["id"], id.as_str(), "the same profile, not a second copy: {r}");
+        assert_eq!(group_of(&s, &id).as_deref(), Some("Film Looks"));
+        assert_eq!(s.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
+        // a folder named only for what it holds adds no group of its own
+        let camera_raw = dir.join("CameraRaw");
+        for (folder, name) in [(dir.join("Lightroom Camera Profiles"), "Other"), (camera_raw.join("CameraProfiles"), "RawStd")] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(format!("{name}.dcp")), write_dcp(&swapping_profile(name)).unwrap()).unwrap();
+            let r = s.execute("profile.import", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+            let other_id = r["imported"][0]["id"].as_str().unwrap().to_string();
+            assert_eq!(group_of(&s, &other_id).as_deref(), Some(crate::cmd::dcp_profiles::DCP_GROUP), "{folder:?}: {r}");
+            if folder.starts_with(&camera_raw) {
+                let r = s.execute("profile.import", &json!({"paths": [camera_raw.to_string_lossy()]})).unwrap();
+                assert_eq!(r["imported"][0]["id"], other_id.as_str(), "the same profile from its parent folder: {r}");
+                assert_eq!(group_of(&s, &other_id).as_deref(), Some(crate::cmd::dcp_profiles::DCP_GROUP), "{camera_raw:?}: {r}");
+            }
+            s.execute("profile.deleteImported", &json!({"id": other_id})).unwrap();
+        }
+        // listing a file before its containing folder in one request still takes the folder's group
+        let extra = looks.join("Extra.dcp");
+        std::fs::write(&extra, write_dcp(&swapping_profile("Extra")).unwrap()).unwrap();
+        let r = s.execute("profile.import", &json!({"paths": [extra.to_string_lossy(), looks.to_string_lossy()]})).unwrap();
+        let extra_id = r["imported"].as_array().unwrap().iter().find(|p| p["name"] == "Extra").and_then(|p| p["id"].as_str()).unwrap().to_string();
+        assert_eq!(group_of(&s, &extra_id).as_deref(), Some("Film Looks"), "file before folder in one request: {r}");
+        s.execute("profile.deleteImported", &json!({"id": extra_id})).unwrap();
+        // a pack whose .dcp sits in a generic subfolder (`Acme Pack/DCP/Nested.dcp`) takes the pack's name
+        let pack = dir.join("Acme Pack");
+        let nested_dir = pack.join("DCP");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(nested_dir.join("Nested.dcp"), write_dcp(&swapping_profile("Nested")).unwrap()).unwrap();
+        let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy()]})).unwrap();
+        let nested_id = r["imported"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(group_of(&s, &nested_id).as_deref(), Some("Acme Pack"), "generic subfolder falls back to parent pack: {r}");
+        s.execute("profile.deleteImported", &json!({"id": nested_id})).unwrap();
+        s.close_library().unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(group_of(&s, &id).as_deref(), Some("Film Looks"), "kept with the library");
+    let menu = s.profile_menu();
+    let groups: Vec<&str> = menu["groups"].as_array().unwrap().iter().filter_map(|g| g["name"].as_str()).collect();
+    assert!(!groups.contains(&crate::cmd::dcp_profiles::DCP_GROUP), "no empty Camera Profiles group: {groups:?}");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn camera_profile_group_keeps_a_literal_backslash_in_the_folder_name() {
+    let dir = temp_dir("backslash-group");
+    let (pack_name, generic_name, bundle_name) = if std::path::is_separator('\\') {
+        ("Film Pack", "Lightroom Classic", "Look Pack.lmp")
+    } else {
+        (r"Film\Pack", r"Lightroom\Classic", r"Look\Pack.lmp")
+    };
+    let pack = dir.join(pack_name);
+    for (folder, name) in [(&pack, "Film"), (&pack.join(generic_name), "Classic"), (&pack.join(bundle_name), "Bundle")] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(format!("{name}.dcp")), write_dcp(&swapping_profile(name)).unwrap()).unwrap();
+    }
+
+    let mut s = Session::new().with_fs();
+    let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy()]})).unwrap();
+    let imported = r["imported"].as_array().unwrap();
+    assert_eq!(imported.len(), 3, "{r}");
+    for profile in imported {
+        assert_eq!(profile["group"], pack_name, "{profile}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Importing a parent folder that contains the open on-disk library skips the library's own `Profiles/` copies so
+/// reimporting never overwrites saved groups with the library's folder name.
+#[test]
+fn importing_a_folder_containing_the_open_library_keeps_saved_groups() {
+    let dir = temp_dir("library-inside-import");
+    let packs = dir.join("Packs");
+    let lib = packs.join("ZLibrary");
+    let looks = packs.join("Film Looks");
+    let outside = dir.join("Outside Pack");
+    std::fs::create_dir_all(&looks).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(looks.join("Swap.dcp"), write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    std::fs::write(outside.join("External.dcp"), write_dcp(&swapping_profile("External")).unwrap()).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let ext_r = s.execute("profile.import", &json!({"paths": [outside.to_string_lossy()]})).unwrap();
+    let ext_id = ext_r["imported"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.profile_info(&ext_id).map(|(_, g)| g), Some("Outside Pack"));
+    s.execute("profile.renameGroup", &json!({"group": "Outside Pack", "name": "My Camera Looks"})).unwrap();
+
+    let first = s.execute("profile.import", &json!({"paths": [packs.to_string_lossy()]})).unwrap();
+    let swap_id = first["imported"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.profile_info(&swap_id).map(|(_, g)| g), Some("Film Looks"));
+
+    let second = s.execute("profile.import", &json!({"paths": [packs.to_string_lossy()]})).unwrap();
+    assert_eq!(second["imported"].as_array().unwrap().len(), 1, "library copy skipped: {second}");
+    assert_eq!(second["imported"][0]["id"], swap_id.as_str(), "{second}");
+    assert_eq!(s.profile_info(&swap_id).map(|(_, g)| g), Some("Film Looks"), "source group preserved");
+    assert_eq!(s.profile_info(&ext_id).map(|(_, g)| g), Some("My Camera Looks"), "manually renamed group preserved");
+
+    s.close_library().unwrap();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.profile_info(&swap_id).map(|(_, g)| g), Some("Film Looks"), "source group persisted");
+    assert_eq!(s.profile_info(&ext_id).map(|(_, g)| g), Some("My Camera Looks"), "manually renamed group persisted");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Importing a folder through a path ending in `..` (or `.`) still resolves its folder name for grouping, and
+/// byte-identical copies in two different folders in one import report one row with the final group.
+#[test]
+fn dot_dot_folder_keeps_its_group_and_duplicate_copies_report_one_final_group() {
+    let dir = temp_dir("dotdot-and-dupes");
+    let film = dir.join("Film Looks");
+    let sub = film.join("Sub");
+    let pack_a = dir.join("Pack A");
+    let pack_b = dir.join("Pack B");
+    for d in [&sub, &pack_a, &pack_b] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let swap = write_dcp(&swapping_profile("Swap")).unwrap();
+    std::fs::write(film.join("Swap.dcp"), &swap).unwrap();
+    let twin = write_dcp(&swapping_profile("Twin")).unwrap();
+    std::fs::write(pack_a.join("Twin.dcp"), &twin).unwrap();
+    std::fs::write(pack_b.join("Twin.dcp"), &twin).unwrap();
+
+    let mut s = Session::new().with_fs();
+    // 1. Named path and `Sub/..` path both resolve to "Film Looks".
+    let r1 = s.execute("profile.import", &json!({"paths": [film.to_string_lossy()]})).unwrap();
+    let id = r1["imported"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
+    let via_parent = sub.join("..");
+    let r2 = s.execute("profile.import", &json!({"paths": [via_parent.to_string_lossy()]})).unwrap();
+    assert_eq!(r2["imported"][0]["id"], id.as_str(), "{r2}");
+    assert_eq!(r2["imported"][0]["group"], json!("Film Looks"), "path ending in .. keeps group: {r2}");
+    assert_eq!(s.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
+
+    // A selected generic folder must not inherit a group from above the selection.
+    let generic = film.join("DCP");
+    let child = generic.join("Child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(generic.join("Swap.dcp"), &swap).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [child.join("..").to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"][0]["id"], id.as_str(), "{r}");
+    assert_eq!(r["imported"][0]["group"], crate::cmd::dcp_profiles::DCP_GROUP, "{r}");
+
+    // 2. Identical copies in two folders in one batch produce one row with the final group and no `existing` flag.
+    let r3 = s.execute("profile.import", &json!({"paths": [pack_a.to_string_lossy(), pack_b.to_string_lossy()]})).unwrap();
+    let rows = r3["imported"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one row per profile id: {r3}");
+    assert_eq!(rows[0]["group"], json!("Pack B"), "{r3}");
+    assert!(rows[0].get("existing").is_none(), "newly imported in this batch: {r3}");
+    let twin_id = rows[0]["id"].as_str().unwrap();
+    assert_eq!(s.profile_info(twin_id).map(|(_, g)| g), Some("Pack B"));
+
+    let retry = s.execute("profile.import", &json!({"paths": [pack_b.to_string_lossy(), pack_a.to_string_lossy()]})).unwrap();
+    let rows = retry["imported"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one row per profile id on retry: {retry}");
+    assert_eq!(rows[0]["id"], twin_id, "{retry}");
+    assert_eq!(rows[0]["group"], "Pack A", "{retry}");
+    assert_eq!(rows[0]["existing"], true, "already imported before this batch: {retry}");
+    assert_eq!(s.profile_info(twin_id).map(|(_, g)| g), Some("Pack A"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Renaming and deleting an imported profile group also moves and deletes folder-grouped camera profiles (both
+/// DCP-only groups and mixed LUT + DCP groups), leaving ungrouped profiles in Camera Profiles alone.
+#[test]
+fn rename_and_delete_group_include_folder_grouped_camera_profiles() {
+    let dir = temp_dir("dcp-group-ops");
+    let (lib, looks) = (dir.join("lib"), dir.join("Film Looks"));
+    std::fs::create_dir_all(&looks).unwrap();
+    let ungrouped = dir.join("Solo.dcp");
+    std::fs::write(&ungrouped, write_dcp(&swapping_profile("Solo")).unwrap()).unwrap();
+    std::fs::write(looks.join("Swap.dcp"), write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    std::fs::write(looks.join("Warm.cube"), "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    // 1. DCP-only group: import only the .dcp from Film Looks by removing the LUT afterwards, or import separately.
+    let solo_r = s.execute("profile.import", &json!({"paths": [ungrouped.to_string_lossy()]})).unwrap();
+    let solo_id = solo_r["imported"][0]["id"].as_str().unwrap().to_string();
+    let dcp_only = dir.join("Camera Pack");
+    std::fs::create_dir_all(&dcp_only).unwrap();
+    std::fs::write(dcp_only.join("Pack.dcp"), write_dcp(&swapping_profile("Pack")).unwrap()).unwrap();
+    let pack_r = s.execute("profile.import", &json!({"paths": [dcp_only.to_string_lossy()]})).unwrap();
+    let pack_id = pack_r["imported"][0]["id"].as_str().unwrap().to_string();
+    let pack_copy = std::path::PathBuf::from(&s.dcp_profiles.iter().find(|p| p.id == pack_id).unwrap().file);
+    assert!(pack_copy.is_file());
+
+    let renamed = s.execute("profile.renameGroup", &json!({"group": "Camera Pack", "name": "Renamed Pack"})).unwrap();
+    assert_eq!(renamed["renamed"], json!(1), "{renamed}");
+    assert_eq!(s.profile_info(&pack_id).map(|(_, g)| g), Some("Renamed Pack"));
+    assert_eq!(s.profile_info(&solo_id).map(|(_, g)| g), Some(crate::cmd::dcp_profiles::DCP_GROUP));
+
+    let deleted = s.execute("profile.deleteGroup", &json!({"group": "Renamed Pack"})).unwrap();
+    assert_eq!(deleted["deleted"], json!([pack_id]), "{deleted}");
+    assert_eq!(deleted["failed"], json!([]), "{deleted}");
+    assert!(!pack_copy.exists(), "library copy removed");
+    assert!(s.profile_info(&solo_id).is_some(), "ungrouped camera profile untouched");
+
+    // 2. Mixed LUT + DCP group: rename moves both, delete removes both; a standalone DCP's empty group must not
+    // let renameGroup or moveImported accept an empty group name.
+    let mixed_r = s.execute("profile.import", &json!({"paths": [looks.to_string_lossy()]})).unwrap();
+    assert_eq!(mixed_r["imported"].as_array().unwrap().len(), 2, "{mixed_r}");
+    let lut_id = s.lut_profiles[0].id.clone();
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Film Looks", "name": ""})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": lut_id, "group": ""})).is_err());
+    let renamed = s.execute("profile.renameGroup", &json!({"group": "Film Looks", "name": "Cinema"})).unwrap();
+    assert_eq!(renamed["renamed"], json!(2), "{renamed}");
+    assert!(s.lut_profiles.iter().any(|p| p.group == "Cinema"));
+    assert!(s.dcp_profiles.iter().any(|p| p.group == "Cinema"));
+
+    let deleted = s.execute("profile.deleteGroup", &json!({"group": "Cinema"})).unwrap();
+    assert_eq!(deleted["deleted"].as_array().unwrap().len(), 2, "{deleted}");
+    assert_eq!(deleted["failed"], json!([]), "{deleted}");
+    assert!(s.lut_profiles.is_empty());
+    assert_eq!(s.dcp_profiles.len(), 1, "only the ungrouped Solo profile remains");
+
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `.dcp` whose camera model gives no slug (non-ASCII) and whose file is named for a Windows device (`NUL.dcp`):
 /// its id is `dcp:nul`, and its copy in Profiles/ is not named `nul.dcp` (on Windows that writes to the null device,
 /// and the profile is missing the next time the library opens). Every kind of profile names its copy through the one
@@ -1203,6 +1453,7 @@ fn deleting_a_camera_profile_keeps_a_copy_still_named_by_another_entry() {
         name: "Alias".into(),
         camera_model: first.camera_model,
         file: first.file,
+        group: first.group,
     });
     s.save_prefs().unwrap();
 

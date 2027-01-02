@@ -64,6 +64,7 @@ lightcraft-faces = { path = "crates/faces" }
 lightcraft-sysmem = { path = "crates/sysmem" }
 lightcraft-cameras = { path = "crates/cameras" }
 lightcraft-wincolor = { path = "crates/wincolor" }
+lightcraft-recycle = { path = "crates/recycle" }
 lightcraft-color = { path = "crates/color" }
 lightcraft-raster = { path = "crates/raster" }
 # TIFF/IFD: the shared reader and writer (moved from crates/tiff; craft-libs#783).
@@ -161,7 +162,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = ["std", 
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 # Linux: the desktop's dark/light setting from the XDG settings portal (Settings ▸ Interface ▸
 # Appearance Mode ▸ Auto). Pure Rust; the version accesskit already brings in, pinned to it.
-zbus = "=5.19.2"
+zbus = "=5.19.3"
 web-time = "1"
 
 # web (apps/lightcraft-web)
