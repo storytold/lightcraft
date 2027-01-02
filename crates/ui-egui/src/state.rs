@@ -1057,6 +1057,27 @@ pub struct UiState {
 /// How many panel toggles [`UiState::toggle_return`] remembers (pressing I and K in turn would grow it without end).
 pub const TOGGLE_HISTORY: usize = 16;
 
+/// The masking and Lens Blur brushes' smallest and largest radius, as fractions of the photo's long
+/// edge (the engine's, which effect presets share).
+pub const BRUSH_SIZE: (f32, f32) =
+    (lightcraft_engine::cmd::mask_effects::BRUSH_SIZE.0 as f32, lightcraft_engine::cmd::mask_effects::BRUSH_SIZE.1 as f32);
+
+/// The brush radius the Size slider's `position` (1 to 100) stands for: [`BRUSH_SIZE`]'s smallest at
+/// 1 and largest at 100, growing by the same factor at every step, so small brushes get as many
+/// steps as large ones.
+pub fn brush_size_at(position: f64) -> f32 {
+    let (lo, hi) = (f64::from(BRUSH_SIZE.0), f64::from(BRUSH_SIZE.1));
+    let t = ((position - 1.0) / 99.0).clamp(0.0, 1.0);
+    (lo * (hi / lo).powf(t)) as f32
+}
+
+/// The Size slider position (1 to 100) of a brush radius: the inverse of [`brush_size_at`].
+pub fn brush_size_position(size: f32) -> f64 {
+    let (lo, hi) = (f64::from(BRUSH_SIZE.0), f64::from(BRUSH_SIZE.1));
+    let s = f64::from(size).clamp(lo, hi);
+    1.0 + 99.0 * (s / lo).ln() / (hi / lo).ln()
+}
+
 impl UiState {
     /// The caption a Square Grid cell shows, as View ▸ Grid Info names it: `none` when captions are off,
     /// else `exposure` or `date`, and `filename` for that and any other value (as the grid paints it).
@@ -1682,7 +1703,7 @@ impl UiState {
         self.import_thumb_size = crate::import::thumb_size(self.import_thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
-        self.brush_size = self.brush_size.clamp(0.002, 0.5);
+        self.brush_size = self.brush_size.clamp(BRUSH_SIZE.0, BRUSH_SIZE.1);
         // (a settings file from before Density has none: the default fills it in)
         self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
         // (a hand-edited settings file may name a group the Masking panel doesn't have, or one twice)

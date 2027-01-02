@@ -171,6 +171,7 @@ pub fn run(io: &mut Io, args: BenchCullArgs) -> Result<(), CliError> {
     if !folder.is_dir() {
         return Err(format!("{}: not a folder", folder.display()).into());
     }
+    crate::start_pool()?;
     let work = work.unwrap_or_else(|| std::env::temp_dir().join(format!("lightcraft-bench-cull-{}", std::process::id())));
     check_outputs(&folder, json_out.as_deref(), &work)?;
     let work = run_dir(&work)?;

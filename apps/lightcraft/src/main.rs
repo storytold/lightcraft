@@ -92,8 +92,8 @@ use gpu_crash::{gpu_crash_check_at, gpu_crash_notice, restart_args, window_wgpu_
 #[cfg(test)]
 use launch::launch_imports_in;
 use launch::{
-    HELP, LaunchArgs, control_port_from, install_panic_hooks, launch_imports, launch_library_choice, log_dir, startup_failed, stopped_text,
-    stopped_while_running,
+    HELP, LaunchArgs, StartupFailure, control_port_from, dialog_before_event_loop, install_panic_hooks, launch_imports, launch_library_choice,
+    log_dir, startup_failed, stopped_text, stopped_while_running,
 };
 #[cfg(test)]
 use lightcraft_engine::catalog::safe_file::write_atomic;
@@ -678,11 +678,9 @@ fn initialize_nightly_process_identity() -> Result<(), process_identity::Identit
 }
 
 /// Whether a refusal may also open a native message box. Standard error always carries the reason;
-/// this only adds a box where one renders without the app's event loop. Never on macOS: rfd's alert
-/// there needs the AppKit run loop this start has not reached, so a refused nightly launch hung in
-/// an invisible modal instead of exiting (GridCraft Mac smoke, 2026-11-26).
+/// this only adds a box where one renders without the app's event loop ([`dialog_before_event_loop`]).
 fn refusal_dialog(flavor: build_flavor::BuildFlavor, desktop_session: bool, macos: bool) -> bool {
-    build_flavor::needs_native_error(flavor, desktop_session) && !macos
+    build_flavor::needs_native_error(flavor, desktop_session) && dialog_before_event_loop(macos)
 }
 
 /// A launcher script has no terminal: say why it refused, in a native dialog on a Windows or
@@ -897,6 +895,14 @@ fn main() -> eframe::Result {
     // an installed profile keeps on are told to the user once the window is up, in their language.
     #[cfg(target_os = "macos")]
     let appkit_rows_on = if in_memory { appkit_defaults::held_on_outside() } else { appkit_defaults::install() };
+    // After the arguments and before any rayon work, so the pool has `lc-rayon-N` names (#3071).
+    let pool = lightcraft_engine::threads::name_global_pool();
+    // A pool that can't start its threads leaves rayon unusable (every later use panics): stop
+    // here, with the start-up error message, before any rayon work runs.
+    if let Err(e) = pool {
+        startup_failed(StartupFailure::WorkerPool, &e.to_string(), log_file.as_deref());
+        std::process::exit(1);
+    }
     // what the arguments name, resolved now: an empty or relative argument never becomes a drive
     // root, and a whole drive or home folder is not walked (issue #374)
     let LaunchArgs { files, library: launch_library, notices: launch_notices } = launch_imports(&files);
@@ -909,16 +915,7 @@ fn main() -> eframe::Result {
     if let Ok(mut l) = RESTART_LIBRARY.lock() {
         *l = restart_library.clone();
     }
-    // "Auto" follows the system's preferred languages, as the web build follows the browser's:
-    // installed before the settings load, since a library without saved settings starts in it.
-    if let Some(language) = lightcraft_ui_egui::i18n::locale_from_tags(&sys_locale::get_locales().collect::<Vec<_>>()) {
-        lightcraft_ui_egui::i18n::set_default_language(language);
-    }
     let (prefs, prefs_warning, keep_prefs_file, migration) = load_prefs(in_memory);
-    // the saved language from the start, so a failed start is reported in it too
-    if let Some(ui) = &prefs {
-        lightcraft_ui_egui::i18n::set_language(ui.language);
-    }
     #[cfg(target_os = "macos")]
     let (mut retry_paths, launch_notices) = {
         let mut launch_notices = launch_notices;
@@ -1409,7 +1406,7 @@ fn main() -> eframe::Result {
             log::error!("LightCraft could not open its window with {}: {e}; trying the next renderer", window_renderer.name());
             return Ok(());
         }
-        startup_failed(&e.to_string(), log_file.as_deref());
+        startup_failed(StartupFailure::Window, &e.to_string(), log_file.as_deref());
     }
     nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     started
@@ -1501,6 +1498,7 @@ fn native_exit_drains_the_final_owned_output_before_shutdown() {
 mod refusal_dialog_tests {
     use super::refusal_dialog;
     use crate::build_flavor::BuildFlavor;
+    use crate::launch::{StartupFailure, startup_dialog};
 
     #[test]
     fn a_refusal_never_blocks_on_a_modal_before_the_event_loop_on_macos() {
@@ -1508,5 +1506,14 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, true, true), "macOS has no run loop yet: the modal would hang");
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
+    }
+
+    /// A start that fails before the event loop (rayon's threads can't start) follows the same rule.
+    #[test]
+    fn a_failed_start_never_blocks_on_a_modal_before_the_event_loop_on_macos() {
+        assert!(!startup_dialog(false, &StartupFailure::WorkerPool, true), "macOS: the log and standard error only");
+        assert!(startup_dialog(false, &StartupFailure::WorkerPool, false), "a Windows app has no console: the box says why it didn't start");
+        assert!(startup_dialog(false, &StartupFailure::Window, true), "a window that failed in the event loop still gets its box");
+        assert!(!startup_dialog(true, &StartupFailure::WorkerPool, false), "no box to click away in a script");
     }
 }

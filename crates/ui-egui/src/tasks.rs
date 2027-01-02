@@ -162,6 +162,22 @@ fn start<T: Send + 'static>(
     Ok(())
 }
 
+/// Start `job` on a worker thread called `name` (`lc-…`: a thread dump tells it from the others);
+/// in the browser build, which has no threads, run it at once. `Err` when the thread can't start
+/// (the system is out of threads or memory): `job` is dropped unrun.
+pub(crate) fn worker(name: &str, job: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::Builder::new().name(name.into()).spawn(job).map(drop).map_err(|e| format!("could not start: {e}"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = name;
+        job();
+        Ok(())
+    }
+}
+
 /// Block until the worker of task `label` has finished, leaving its result for the next [`poll`].
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn wait_until_ready(app: &mut LightcraftApp, label: &str) {

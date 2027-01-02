@@ -78,6 +78,14 @@ fn launch_profile_refusal(args: impl Iterator<Item = String>) -> Option<String> 
     None
 }
 
+/// Start rayon's global pool, so its threads show as `lc-rayon-N` in a thread dump (#3071). Each
+/// subcommand that works on photos calls this once its arguments are read and before anything uses
+/// rayon. Work a running app does (`--connect`), `commands` and `controls` need no pool here, so they
+/// go on where the pool's threads can't start.
+fn start_pool() -> Result<(), String> {
+    lightcraft_engine::threads::start_global_pool().map_err(|e| format!("could not start: {e}"))
+}
+
 /// The clap command, for the man page and shell completions.
 pub fn command() -> clap::Command {
     Cli::command()
@@ -237,6 +245,7 @@ fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) -> bool {
 
 fn calibrate(io: &mut Io, args: CalibrateArgs) -> Result<(), CliError> {
     let CalibrateArgs { max, out, inputs } = args;
+    start_pool()?;
     let mut files = Vec::new();
     for input in &inputs {
         if raw_files(Path::new(input), &mut files) {
@@ -351,13 +360,20 @@ fn mcp(io: &mut Io, args: McpArgs) -> Result<(), CliError> {
             }
         },
         (None, Some(dir)) => {
-            let mut config = live::LiveConfig::new(dir, Box::new(|| Ok(Headless::default())));
+            let mut config = live::LiveConfig::new(
+                dir,
+                Box::new(|| {
+                    start_pool()?;
+                    Ok(Headless::default())
+                }),
+            );
             config.when_closed = when_closed;
             config.launch = std::env::current_exe().ok().and_then(|exe| live::launcher(&exe));
             Box::new(live::Live::new(config))
         }
         (None, None) => {
             let (paths, warnings) = expand_startup_paths(&files).inspect_err(|message| Server::reject_stdio(message))?;
+            start_pool().inspect_err(|message| Server::reject_stdio(message))?;
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
@@ -433,6 +449,7 @@ fn merge(io: &mut Io, args: MergeArgs) -> Result<(), CliError> {
         p.insert("showOverlay".into(), json!(true));
     }
     let files = texts(&args.files)?;
+    start_pool()?;
     let mut s = file_session();
     let paths = expand_paths(&files);
     let r = s.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
@@ -463,6 +480,7 @@ fn merge(io: &mut Io, args: MergeArgs) -> Result<(), CliError> {
 fn synth_merge(io: &mut Io, args: SynthMergeArgs) -> Result<(), CliError> {
     let dir = args.output;
     let kind = args.kind;
+    start_pool()?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut written = Vec::new();
     match kind {
@@ -593,6 +611,7 @@ fn run_commands(io: &mut Io, args: RunArgs) -> Result<(), CliError> {
                 .map_err(|e| format!("LightCraft is not reachable at {addr} ({e}); start it with `lightcraft --control {}`", connect_port(&addr)))?,
         ),
         None => {
+            start_pool()?;
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
@@ -732,6 +751,7 @@ fn render(io: &mut Io, args: RenderArgs) -> Result<(), CliError> {
         }
         opts.insert(key, value);
     }
+    start_pool()?;
     let settings = settings.map(|p| read_settings(&text(&p)?).map_err(CliError::from)).transpose()?;
     let mut s = file_session();
     let abs = expand_paths(std::slice::from_ref(&input));
@@ -813,6 +833,7 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
         return Err(CliError::Usage("snapshot: give -o OUT.png and/or --script FILE".into()));
     }
     lightcraft_ui_egui::headless::viewport_pixels(size, scale).map_err(|e| CliError::Usage(format!("snapshot: bad --size/--scale: {e}")))?;
+    start_pool()?;
     let t0 = Instant::now();
     let mut session = if library.is_none() && files.is_empty() { Session::with_demo() } else { Session::new() }
         .with_fs()
@@ -1026,6 +1047,7 @@ fn denoise_serve(io: &mut Io, args: DenoiseServeArgs) -> Result<(), CliError> {
         RunOnArg::Cpu => RunOn::Cpu,
     };
     let token = std::env::var(&token_env).map_err(|_| format!("denoise-serve: set the shared token in ${token_env}"))?;
+    start_pool()?;
     let s = lightcraft_engine::denoise::serving(dir.as_deref().map(Path::new), model.as_deref(), run_on)?;
     let listener = std::net::TcpListener::bind(&listen).map_err(|e| format!("denoise-serve: {listen}: {e}"))?;
     errln!(io, "lightcraft-cli denoise-serve: {} {} ({}) on {listen} via {}", s.model.id, s.model.version, s.model.sha256, s.device);
