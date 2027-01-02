@@ -75,6 +75,7 @@ mod import_refused;
 mod import_review_frame;
 mod import_scan_note;
 mod import_thumbnails;
+mod import_thumbnails_ahead;
 mod import_tooltip;
 mod import_warnings;
 mod info_dialogs;

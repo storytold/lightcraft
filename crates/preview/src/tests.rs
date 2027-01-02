@@ -1376,3 +1376,29 @@ fn a_gate_that_closes_during_the_takeover_stops_it() {
     assert!(d.needs_tidying() && !dir.join("CACHEDIR.TAG").exists(), "not finished, so not marked as done");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Jobs submitted one by one while the pool is held start in the order they are put in before the release, on a free
+/// worker thread as well.
+#[test]
+fn jobs_submitted_while_held_start_in_the_arranged_order() {
+    for threads in [0, 1] {
+        let mut pool: JobPool<u32, u32> = JobPool::new(threads);
+        pool.hold();
+        for i in 0..5 {
+            pool.submit(i, 0, 1, Box::new(move || i));
+        }
+        assert_eq!(pool.run_inline(1), 0, "nothing starts while held");
+        pool.arrange((0..5).map(|i| (i, 1)));
+        pool.release();
+        if threads == 0 {
+            pool.run_inline(5);
+        }
+        let order: Vec<u32> = (0..5)
+            .map(|_| {
+                assert!(pool.wait(std::time::Duration::from_secs(60)), "the release wakes the worker");
+                pool.try_recv().unwrap().result
+            })
+            .collect();
+        assert_eq!(order, [0, 1, 2, 3, 4], "{threads} threads");
+    }
+}

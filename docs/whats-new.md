@@ -780,6 +780,13 @@
 - On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
   that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
 
+### Thumbnails load ahead while you review an import
+- The review before an import loads the thumbnails in view first, from the top, and then those of the next rows in the
+  direction you scroll, up to two screens of them, so they are mostly there when you get to them.
+- Changing the thumbnail size makes the thumbnails near the view from what was already read, instead of reading the files
+  from the card again. Only a raw whose camera preview is too small for larger thumbnails, and a photo that isn't a raw,
+  are read once more, when thumbnails first get larger (issue #3786).
+
 ### Hide photos until you restart
 - **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the
   filmstrip and the map while you cull, without rejecting, rating or removing them. A collapsed stack goes whole. A

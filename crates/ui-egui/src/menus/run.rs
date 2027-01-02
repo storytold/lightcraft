@@ -2756,8 +2756,11 @@ fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> R
 
 /// The `view.back` command.
 fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Value, String> {
-    if app.ui.dialog.is_some() {
-        app.ui.dialog = None;
+    if let Some(closed) = app.ui.dialog.take() {
+        if matches!(closed, crate::state::Dialog::Import { .. }) {
+            app.renderer.forget_imports();
+            app.review_listed = None;
+        }
     } else if app.ui.lights_out != crate::state::LightsOut::On {
         app.ui.lights_out = crate::state::LightsOut::On;
     } else if app.ui.keyword_painter.is_some() {

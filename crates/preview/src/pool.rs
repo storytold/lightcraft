@@ -46,11 +46,13 @@ struct Queue<S, R> {
     // Busy slots can have a pending replacement, but only runnable jobs are indexed here.
     ready: BTreeMap<(u32, u64), S>,
     busy: HashSet<S>,
+    /// No job starts for now ([`JobPool::hold`]).
+    held: bool,
 }
 
 impl<S, R> Default for Queue<S, R> {
     fn default() -> Self {
-        Self { pending: HashMap::new(), ready: BTreeMap::new(), busy: HashSet::new() }
+        Self { pending: HashMap::new(), ready: BTreeMap::new(), busy: HashSet::new(), held: false }
     }
 }
 
@@ -122,6 +124,11 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
             workers: Vec::new(),
             stopped: false,
         }
+    }
+
+    /// The workers it runs with.
+    pub fn threads(&self) -> usize {
+        self.threads
     }
 
     /// Workers for this machine: cores − 1, between 2 and 8.
@@ -258,7 +265,7 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
     pub fn reprioritize(&self, mut f: impl FnMut(&S, u32) -> Option<u32>) -> Vec<S> {
         let mut dropped = Vec::new();
         let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let Queue { pending, ready, busy } = &mut *queue;
+        let Queue { pending, ready, busy, .. } = &mut *queue;
         if pending.is_empty() {
             return dropped;
         }
@@ -284,6 +291,40 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
             true
         });
         dropped
+    }
+
+    /// Take the queued jobs of these slots in this order: each gets its priority here, and goes before the other
+    /// jobs of that priority queued so far. Slots without a queued job are passed over.
+    pub fn arrange(&mut self, order: impl DoubleEndedIterator<Item = (S, u32)>) {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let Queue { pending, ready, busy, .. } = &mut *queue;
+        if pending.is_empty() {
+            return;
+        }
+        // (the newest goes first among equals, so the first in order is made the newest)
+        for (slot, priority) in order.rev() {
+            let Some(entry) = pending.get_mut(&slot) else { continue };
+            let old_order = entry.order();
+            self.seq += 1;
+            (entry.priority, entry.seq) = (priority, self.seq);
+            if !busy.contains(&slot) {
+                ready.remove(&old_order);
+                ready.insert(entry.order(), slot);
+            }
+        }
+    }
+
+    /// Start no job until [`Self::release`]; those running go on. For jobs that are submitted one by one and only then
+    /// put in order ([`Self::arrange`]): a worker free in between would take the newest of them. Release it soon, on
+    /// the same thread: every other job waits too.
+    pub fn hold(&self) {
+        self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).held = true;
+    }
+
+    /// Let the jobs start again after [`Self::hold`].
+    pub fn release(&self) {
+        self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).held = false;
+        self.shared.cv.notify_all();
     }
 
     /// Queued (not started) jobs.
@@ -331,7 +372,8 @@ fn take<S: Copy + Eq + Hash, R>(shared: &Shared<S, R>, wait: bool) -> Option<Ent
         if shared.shutdown.load(Ordering::Relaxed) {
             return None;
         }
-        if let Some((_, slot)) = q.ready.pop_last()
+        if !q.held
+            && let Some((_, slot)) = q.ready.pop_last()
             && let Some(entry) = q.pending.remove(&slot)
         {
             q.busy.insert(slot);

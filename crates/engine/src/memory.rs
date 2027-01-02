@@ -8,8 +8,8 @@
 
 pub mod pressure;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use serde::Serialize;
 
@@ -280,6 +280,15 @@ impl WorkGate {
         Some(Permit { gate: self, bytes })
     }
 
+    /// Hold `bytes` for a decode on this thread: background work ([`in_background`]) waits as in [`Self::acquire`], but
+    /// only until it becomes urgent ([`in_background_until`]); any other work never waits.
+    pub fn acquire_for_decode(&self, bytes: usize) -> Permit<'_> {
+        BACKGROUND
+            .with_borrow(Option::clone)
+            .and_then(|urgent| self.acquire_until(bytes, || urgent.load(Ordering::Relaxed)))
+            .unwrap_or_else(|| self.acquire_urgent(bytes))
+    }
+
     /// Hold `bytes` without waiting (interactive work): counted, so background work waits for it.
     pub fn acquire_urgent(&self, bytes: usize) -> Permit<'_> {
         let mut g = self.lock();
@@ -298,21 +307,28 @@ impl Drop for Permit<'_> {
 }
 
 thread_local! {
-    static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while the thread runs background work: whether that became urgent since.
+    static BACKGROUND: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f` as background work (grid thumbnails, neighbour prefetch): its decodes wait at the
 /// [`work_gate`] while interactive work holds the memory.
 pub fn in_background<R>(f: impl FnOnce() -> R) -> R {
-    let was = BACKGROUND.with(|b| b.replace(true));
+    in_background_until(&Arc::default(), f)
+}
+
+/// [`in_background`] until another thread sets `urgent`, because the result is waited for by now: a decode that waits
+/// for memory then goes ahead.
+pub fn in_background_until<R>(urgent: &Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
+    let was = BACKGROUND.replace(Some(urgent.clone()));
     let r = f();
-    BACKGROUND.with(|b| b.set(was));
+    BACKGROUND.set(was);
     r
 }
 
-/// Is this thread running background work ([`in_background`])?
+/// Is this thread running background work ([`in_background`]) that is not urgent by now?
 pub fn is_background() -> bool {
-    BACKGROUND.with(|b| b.get())
+    BACKGROUND.with_borrow(|b| b.as_ref().is_some_and(|urgent| !urgent.load(Ordering::Relaxed)))
 }
 
 /// The process-wide gate for decodes and import probes (limit: a quarter of the budget).
