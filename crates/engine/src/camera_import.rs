@@ -583,7 +583,8 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
     go_on()?;
     let mut out = Fetched { folder: dir.to_string_lossy().to_string(), ..Default::default() };
     let record_lines = read_manifest(dir);
-    let (imported, others): (Vec<&StagedFile>, Vec<&StagedFile>) = record_lines.iter().partition(|e| known.imported(e));
+    let manifest: HashMap<&str, &StagedFile> = record_lines.iter().map(|e| (e.path.as_str(), e)).collect();
+    let imported: Vec<&StagedFile> = record_lines.iter().filter(|e| known.imported(e)).collect();
     let in_library: HashSet<CardFile> = imported.iter().filter(|e| e.camera == camera).flat_map(|e| e.card_files()).collect();
     let mut new = Vec::new();
     for f in files {
@@ -595,7 +596,6 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
             new.push(f);
         }
     }
-    let manifest: HashMap<&str, &StagedFile> = others.into_iter().map(|e| (e.path.as_str(), e)).collect();
     let used: Vec<&StagedFile> =
         manifest.values().copied().take_while(|_| go_on().is_ok()).filter(|e| known.in_use(&joined(dir, &e.path), &cancel)).collect();
     go_on()?;
@@ -640,8 +640,9 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
             .collect();
         go_on()?;
         // and, before those (another file may be staged at the same path by now), to what the library has
+        let on_disk: HashSet<&StagedFile> = staged.iter().chain(&others).copied().collect();
         let mut seen = HashSet::new();
-        let keep: Vec<&StagedFile> = imported.into_iter().filter(|e| seen.insert(*e)).chain(staged).chain(others).collect();
+        let keep: Vec<&StagedFile> = imported.into_iter().filter(|e| !on_disk.contains(e) && seen.insert(*e)).chain(staged).chain(others).collect();
         write_manifest(dir, &keep);
     }
     let to_fetch: Vec<&Wanted> = wanted.iter().zip(&reusable).filter(|(_, r)| !**r).map(|(w, _)| w).collect();
@@ -1454,6 +1455,52 @@ mod tests {
         assert_eq!(fetch(&cam, &Known::of(&s.catalog)), (2, 1, none), "the record is kept");
         // a deleted photo comes back by importing it again
         assert_eq!(fetch(&cam, &Known::default()), (0, 1, vec!["DSC_0001.NEF".into(), "DSC_0002.NEF".into()]));
+
+        // A newer shot staged at the same path and imported by Copy leaves its bytes on disk; deleting the older shot and
+        // inserting the older card must read the older shot from the camera, not reuse the newer shot's staged file.
+        let dir2 = temp("renamed-overwritten");
+        let (shot1, data1) = file("DCIM/100NIKON", "DSC_0001.NEF", 500, Some("2026-10-11T09:17:10"));
+        let mut shot2_pair = file("DCIM/100NIKON", "DSC_0001.NEF", 500, Some("2026-10-12T09:17:10"));
+        shot2_pair.1.reverse();
+        let (shot2, data2) = shot2_pair;
+        let card1 = fake(vec![(shot1.clone(), data1.clone())]);
+        let card2 = fake(vec![(shot2.clone(), data2.clone())]);
+
+        let mut s2 = crate::Session::new();
+        fetch(&card1, "cam-1", &Known::default(), &dir2, &Progress::default()).unwrap();
+        let mut p1 = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::File { path: "lib/shot-1.nef".into() },
+            "shot-1.nef",
+            "nef",
+            32,
+            24,
+            "2026-10-11T09:17:10",
+        );
+        p1.content_hash = Some(lightcraft_preview::hash_bytes(&data1).to_string());
+        s2.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p1) }).unwrap();
+        std::fs::remove_file(staged_path(&dir2, &shot1)).unwrap();
+
+        fetch(&card2, "cam-1", &Known::of(&s2.catalog), &dir2, &Progress::default()).unwrap();
+        let mut p2 = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(2),
+            lightcraft_catalog::Source::File { path: "lib/shot-2.nef".into() },
+            "shot-2.nef",
+            "nef",
+            32,
+            24,
+            "2026-10-12T09:17:10",
+        );
+        p2.content_hash = Some(lightcraft_preview::hash_bytes(&data2).to_string());
+        s2.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p2) }).unwrap();
+
+        // Remove shot 1 from the library while shot 2's staged file stays on disk at DCIM/100NIKON/DSC_0001.NEF.
+        s2.catalog.apply(lightcraft_catalog::Op::DeletePhoto { id: lightcraft_catalog::PhotoId(1) }).unwrap();
+        card1.reads.lock().unwrap().clear();
+        let r = fetch(&card1, "cam-1", &Known::of(&s2.catalog), &dir2, &Progress::default()).unwrap();
+        assert_eq!((r.known, r.reused, r.fetched), (0, 0, 1), "{r:?}");
+        assert_eq!(*card1.reads.lock().unwrap(), ["DSC_0001.NEF"]);
+        assert_eq!(std::fs::read(staged_path(&dir2, &shot1)).unwrap(), data1);
     }
 
     #[test]
