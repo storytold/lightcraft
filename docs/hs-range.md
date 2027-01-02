@@ -108,12 +108,13 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    green the lower and is lifted more (near the photo's dark end, where the lift falls again, it is the other way
    round). Highlights keeps its base layer of luminance, and Shadows adds the difference between the two to it. The
    difference comes from V18's 384 px render and is read bilinearly (`FrameLight::mean`), which spares a second base
-   layer at full size. The spots and red-eye corrections of the photo are applied to that render first, as they are to
-   the full one (`retouch`). Otherwise a blue light that a spot has cloned out would leave a darker mark at Shadows +100.
+   layer at full size. The spots, the red-eye corrections and the [Glow](glow.md) of the photo are applied to that render
+   first, as they are to the full one (`local::shown_mean`). Otherwise a blue light that a spot has cloned out would leave
+   a darker mark at Shadows +100, and the blue halo that Glow adds to a light would be lifted like grey.
 2. **The photo's light and its ends** (`FrameLight::of`), measured on a render of the same size of the whole photo,
    without its crop, orientation and perspective: a crop keeps the Shadows curve of its photo, as in Lightroom, and what
    it removes still counts, such as the dark rim of a film scan. So does what a spot removes: retouching a place changes
-   nothing in the rest of the photo.
+   nothing in the rest of the photo. The light that Glow adds does not count, nor does it for the range of Highlights.
    `dark` and `top` lie around the photo's 2nd and 99.5th percentile. `light` is the mean of the linear light of all tones
    more than about 0.25 stops below the bright end. So a blown sky or a white backdrop does not count, however large it
    is, as long as less than about 0.5 % of the photo is brighter still. Nothing in this measure is about Shadows, so

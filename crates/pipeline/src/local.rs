@@ -692,12 +692,12 @@ pub(crate) fn frame_airlight(
 /// white balance, the local tone map, what a decode for a look left out, Convert Negative and, where Shadows reads the light,
 /// the source's transparency and the stages that move the light), so the renders of one slider drag measure it once (review on
 /// #4100), but for a drag of Dehaze, or of Exposure on a rendered source, with Shadows set. What Shadows reads pixel by pixel is
-/// kept apart for a retouched photo, so none of these drags retouches again, and that of a spot does nothing else.
+/// kept apart for a photo with a retouch or Glow, so none of these drags does those again, and one of theirs does nothing else.
 pub(crate) fn frame_range(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of: Measured<'_>) -> Option<crate::hs_range::FrameRange> {
     type Light = ((f32, f32), Option<(u64, bool)>);
     type Key = (Frame, usize, usize, Process, usize, bool, Option<[[u32; 3]; 3]>, [Option<u64>; 2], Option<String>, Option<Light>);
     static CACHE: SourceCache<Key, Option<crate::hs_range::FrameRange>> = SourceCache::new(FRAME_RANGES_KEPT);
-    static RETOUCHED: SourceCache<(Key, Vec<Spot>, Vec<RedEye>), Arc<Plane>> = SourceCache::new(FRAME_PROXIES_KEPT);
+    static SHOWN: SourceCache<(Key, Vec<Spot>, Vec<RedEye>, String), Arc<Plane>> = SourceCache::new(FRAME_PROXIES_KEPT);
     let frame = &Frame { downscale: crate::hs_range::proxy_filter(s.process.process(), of.frame.downscale), ..of.frame.clone() };
     let of = Measured { frame, ..of };
     let ppl = frame.px_per_long(of.size.0);
@@ -717,14 +717,15 @@ pub(crate) fn frame_range(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, 
         )
     };
     let mut range = CACHE.get(src, key(stages), || frame_range_uncached(src, info, s, of, stages))?;
-    // A render retouches the photo before Shadows reads a tone in it, so a light that a spot cloned out must leave no mark here
-    // (review on #6917). The light itself stays that of the photo as it was taken: a retouch changes nothing in the rest of it.
+    // A render retouches the photo and adds Glow before Shadows reads a tone in it. So a light that a spot cloned out must leave no
+    // mark here (review on #6917), and a halo has its own colour. The light itself stays that of the photo as it was taken: a
+    // retouch changes nothing in the rest of it.
     if let Some(light) = &mut range.light
         && of.shown
-        && !(s.spots.is_empty() && s.red_eye.is_empty())
+        && !(s.spots.is_empty() && s.red_eye.is_empty() && !crate::glow::active(s))
     {
-        let key = (key((1.0, 0.0)), s.spots.clone(), s.red_eye.clone());
-        light.mean = RETOUCHED.get(src, key, || Arc::new(retouched_mean(src, info, s, of)));
+        let key = (key((1.0, 0.0)), s.spots.clone(), s.red_eye.clone(), crate::glow::key(s));
+        light.mean = SHOWN.get(src, key, || Arc::new(shown_mean(src, info, s, of)));
     }
     Some(range)
 }
@@ -769,8 +770,8 @@ fn range_base(l: &Plane, s: &DevelopSettings, ppl: f64) -> Plane {
     tone_base(l, (0.015 * ppl as f32).max(1.0), tone_base_detail(s, ppl), base_keeps_gaps(s))
 }
 
-/// [`crate::hs_range::FrameLight::mean`] of the picture that a render shows, with its spots and red eyes retouched.
-fn retouched_mean(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of: Measured<'_>) -> Plane {
+/// [`crate::hs_range::FrameLight::mean`] of the picture that a render shows, with its spots and red eyes retouched and its Glow.
+fn shown_mean(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of: Measured<'_>) -> Plane {
     let (frame, (w, h)) = (of.frame, of.size);
     let ppl = frame.px_per_long(w);
     // (without its transparency the output shows the source as it is, flattened onto white)
@@ -782,6 +783,9 @@ fn retouched_mean(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of: Meas
     let mut img = prepared(img, info, s, frame);
     let eyes = crate::redeye::resolve(src.image(), s, frame, w, h, ppl);
     crate::retouch(&mut img, alpha.as_mut(), info, s, (frame, ppl), &eyes, None);
+    if let Some(glow) = crate::glow::field_with_frame(&img, alpha.as_ref(), s, of.size, ppl, Some(frame)) {
+        glow.add_to(&mut img, (0, 0), of.size);
+    }
     if let Some(starting) = crate::looks::Starting::of(s, info) {
         img = img.map(|c| starting.apply(c));
     }

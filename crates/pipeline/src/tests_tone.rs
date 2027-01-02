@@ -387,6 +387,32 @@ fn what_a_retouch_removed_leaves_no_mark_in_shadows() {
     }
 }
 
+/// Nor does it take the halo that Glow puts around a blue light for grey: it lifts that as one in the photo itself.
+#[test]
+fn shadows_reads_the_colour_of_a_glow() {
+    // a blue light in dark grey, between a rim near black and a middle grey that gives the photo its light
+    let dark = Rgb32f::from_fn(384, 384, |x, y| match (x, y) {
+        (_, 368..) => [0.002; 3],
+        (224.., _) => [0.12; 3],
+        _ if (x as f32 - 111.5).hypot(y as f32 - 183.5) < 24.0 => [0.0, 0.0, 4.0],
+        _ => [0.01; 3],
+    });
+    let mut s = with_on(Process::V58, "light.shadows", 100.0);
+    let mut glow = s.clone();
+    (glow.effects.glow.amount, glow.effects.glow.spread) = (100.0, 100.0);
+    let mut lit = dark.clone();
+    crate::glow::apply(&mut lit, &glow, 384.0);
+    // (the mean of 16 × 16 pixels of the halo)
+    let halo = |src: &Rgb32f, s: &DevelopSettings| {
+        let img = render(src, &SourceInfo::default(), s, &RenderRequest::fit(384, 384)).image;
+        (0..256).map(|i| luma(img.data[(176 + i / 16) * 384 + 144 + i % 16])).sum::<f32>() / 256.0
+    };
+    let (added, recorded) = (halo(&dark, &glow), halo(&lit, &s));
+    assert!((added - recorded).abs() < 2.0, "{added} where Glow added it, {recorded} where the photo has it");
+    (s.light.shadows, glow.light.shadows) = (0.0, 0.0);
+    assert!((halo(&dark, &glow) - halo(&lit, &s)).abs() < 0.1);
+}
+
 #[test]
 fn shadows_lifts_blue_less_than_green_as_light() {
     // near black, a dark blue and a dark green of the same luminance, and two bright greys
