@@ -783,7 +783,9 @@ impl Session {
         if from == to || !from_path.is_file() {
             return Ok(None);
         }
-        let named = to_path.is_file() || Correction::copy_rekeyed(&from_path, &to_path, from, to)?;
+        // (a file under the new name that is no correction, cut short or empty, is replaced: `copy_rekeyed` writes a
+        // new file and gives it the name)
+        let named = Correction::read(&to_path, to).is_some() || Correction::copy_rekeyed(&from_path, &to_path, from, to)?;
         Ok(named.then_some(from_path))
     }
 

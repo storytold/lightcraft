@@ -221,3 +221,32 @@ fn the_prepared_marker_follows_the_correction_not_whether_it_is_in_memory() {
     install(&mut s, &"cd".repeat(32));
     assert_ne!(marker(&s), resident.0, "another model's correction");
 }
+
+/// Given a photo's correction and a file under the name its content's other name gives it that is no correction
+/// (empty: a write cut short), when the correction is given that name too, then a correction that reads is there
+/// before the old one is handed back to be removed.
+#[test]
+fn a_correction_is_not_given_up_for_a_broken_file_under_its_new_name() {
+    use lightcraft_catalog::{Photo, PhotoId, Source};
+    let dir = TempDir::new("adf-also-named");
+    let mut s = Session::new();
+    s.open_library(dir.0.join("library"), false).unwrap();
+    let sha = "ab".repeat(32);
+    s.aidefringe.installed = Some((Manifest::parse(&manifest_json(&sha)).unwrap(), PathBuf::from("model.onnx")));
+    s.aidefringe.seen = Some(web_time::Instant::now());
+    let mut old = Photo::new(PhotoId(1), Source::File { path: "/pics/a.jpg".into() }, "a.jpg", "JPEG", 10, 4, "2026-01-01");
+    old.content_hash = Some("11".into());
+    let mut new = old.clone();
+    (new.content_hash, new.sha256) = (None, Some("a".repeat(64)));
+    let folder = s.aidefringe_dir().unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = |p: &Photo| folder.join(format!("{:016x}.lcadf", key(p, &sha)));
+    let mut c = correction(10, 4, &[(3, [0.5, -0.25, 0.0])]);
+    c.key = key(&old, &sha);
+    c.write(&path(&old), &publish()).unwrap();
+    std::fs::write(path(&new), b"").unwrap();
+
+    assert_eq!(s.aidefringe_also_named(&old, &new).unwrap(), Some(path(&old)));
+    assert!(Correction::read(&path(&new), key(&new, &sha)).is_some());
+    s.close_library().unwrap();
+}
