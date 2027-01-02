@@ -19,6 +19,12 @@
 //! medium in it (an empty card reader) otherwise answers with a "No Disk" dialog the user must click.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod volume;
+#[cfg(target_os = "macos")]
+pub use volume::important_available_capacity;
+
 pub mod limits;
 
 pub use limits::{available, effective_total, job_limit};

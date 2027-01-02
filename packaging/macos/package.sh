@@ -141,6 +141,7 @@ cp "$WORK/bin/lightcraft" "$APP/Contents/MacOS/LightCraft"
 # there. The CLI zip below still ships it on its own.
 cp "$WORK/bin/lightcraft-cli" "$APP/Contents/MacOS/lightcraft-cli"
 cp "$ROOT/assets/app-icon/lightcraft.icns" "$APP/Contents/Resources/LightCraft.icns"
+cp "$HERE/PrivacyInfo.xcprivacy" "$APP/Contents/Resources/PrivacyInfo.xcprivacy"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
   -e "s/@BUILD_SHA@/${LIGHTCRAFT_BUILD_SHA:-unknown}/g" \
   "$HERE/Info.plist.in" >"$APP/Contents/Info.plist"
