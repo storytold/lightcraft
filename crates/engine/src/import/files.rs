@@ -20,6 +20,17 @@ pub const EXTENSIONS: &[&str] = &[
     "avif", "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef",
 ];
 
+/// Those of [`EXTENSIONS`] that say a camera raw, before its file is probed.
+const RAW_EXTENSIONS: &[&str] = &[
+    "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "orf", "ori", "rw2", "rwl", "raw", "pef", "srw", "iiq", "crw", "mrw", "x3f",
+    "kdc", "mos", "erf", "3fr", "fff", "mef",
+];
+
+/// Whether `ext` (any letter case) is a camera raw's.
+pub(crate) fn is_raw_extension(ext: &str) -> bool {
+    RAW_EXTENSIONS.iter().any(|raw| ext.eq_ignore_ascii_case(raw))
+}
+
 pub fn is_supported(path: &Path) -> bool {
     path.extension().is_some_and(|e| EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str()))
 }

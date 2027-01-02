@@ -73,6 +73,11 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
+### Exported originals of a RAW+JPEG shot stay together
+- Exporting the originals of a shot taken as raw and JPEG now keeps the name of both files. The raw has its edits in
+  DSC_0001.xmp and the JPEG in DSC_0001.JPG.xmp. Before, both wanted the same sidecar: the JPEG got a number, was
+  skipped, or with Overwrite replaced the edits of the raw exported before it (issue #7785).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in

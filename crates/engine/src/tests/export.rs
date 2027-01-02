@@ -1167,6 +1167,159 @@ fn export_sidecars_follow_the_conflict_policy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A library with the raw `IMG_1.dng` and the JPEG `IMG_1.jpg` of one shot, each with edits of its own: the raw, the JPEG.
+fn library_with_pair(tag: &str) -> (Session, [lightcraft_catalog::PhotoId; 2], std::path::PathBuf) {
+    let (mut s, jpeg, dir, _, _) = library_with_jpeg(tag);
+    let src = dir.join("IMG_1.dng");
+    std::fs::write(&src, synthetic_dng_with(None, Default::default())).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let raw = s.catalog.photos().find(|p| p.id != jpeg).unwrap().id;
+    s.execute("develop.set", &json!({"ids": [raw.0], "control": "light.exposure", "value": -1.0})).unwrap();
+    (s, [raw, jpeg], dir)
+}
+
+/// Export the originals of `ids` to `out`.
+fn export_originals(
+    s: &mut Session,
+    ids: &[lightcraft_catalog::PhotoId],
+    conflict: crate::export::Conflict,
+    out: &std::path::Path,
+) -> Vec<serde_json::Value> {
+    let o = ExportOptions { format: ExportFormat::Original, naming: "{name}".into(), conflict, ..Default::default() };
+    let to = crate::export::Destination { dir: out.to_string_lossy().into_owned(), exact: None };
+    crate::export::export_batch(s, ids, &o, &to, &mut crate::export::write_file, crate::export::Disk::native()).unwrap()
+}
+
+/// Whether `result` says that `image` was written with `sidecar`.
+fn wrote(result: &serde_json::Value, image: &std::path::Path, sidecar: &std::path::Path) -> bool {
+    let is = |value: &serde_json::Value, path| value.as_str().map(std::path::Path::new) == Some(path);
+    is(&result["path"], image) && is(&result["sidecars"][0], sidecar) && image.is_file() && sidecar.is_file()
+}
+
+/// Issue #7785: the raw and the JPEG of one shot both wanted `<stem>.xmp`. It is the raw's, whichever comes first.
+#[test]
+fn exported_originals_of_a_pair_keep_their_name_and_a_sidecar_each() {
+    use crate::export::Conflict;
+    let (mut s, [raw, jpeg], dir) = library_with_pair("export-pair");
+    for conflict in [Conflict::Unique, Conflict::Overwrite, Conflict::Skip, Conflict::Update] {
+        for ids in [[raw, jpeg], [jpeg, raw]] {
+            let out = dir.join(format!("{conflict:?}-{}", ids[0].0));
+            let files = export_originals(&mut s, &ids, conflict, &out);
+            let of = |id: lightcraft_catalog::PhotoId| &files[ids.iter().position(|i| *i == id).unwrap()];
+            assert!(wrote(of(raw), &out.join("IMG_1.dng"), &out.join("IMG_1.xmp")), "{conflict:?}: {files:?}");
+            assert!(wrote(of(jpeg), &out.join("IMG_1.jpg"), &out.join("IMG_1.jpg.xmp")), "{conflict:?}: {files:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #7785: Overwrite put the JPEG's sidecar over that of the raw exported before, Skip never exported the JPEG.
+#[test]
+fn a_jpeg_exported_after_its_raw_leaves_the_raws_sidecar() {
+    use crate::export::{Conflict, Destination};
+    let (mut s, [raw, jpeg], dir) = library_with_pair("export-pair-later");
+    for conflict in [Conflict::Unique, Conflict::Overwrite, Conflict::Skip, Conflict::Update] {
+        let out = dir.join(format!("{conflict:?}"));
+        export_originals(&mut s, &[raw], conflict, &out);
+        let raws = std::fs::read(out.join("IMG_1.xmp")).unwrap();
+        let files = export_originals(&mut s, &[jpeg], conflict, &out);
+        assert!(wrote(&files[0], &out.join("IMG_1.jpg"), &out.join("IMG_1.jpg.xmp")), "{conflict:?}: {files:?}");
+        assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), raws, "{conflict:?}");
+    }
+
+    // an explicit path too; one that names the raw's sidecar is still refused
+    let out = dir.join("exact");
+    export_originals(&mut s, &[raw], Conflict::Unique, &out);
+    let raws = std::fs::read(out.join("IMG_1.xmp")).unwrap();
+    let o = ExportOptions { format: ExportFormat::Original, conflict: Conflict::Overwrite, ..Default::default() };
+    let to = |name: &str| Destination { dir: String::new(), exact: Some(out.join(name).to_string_lossy().into_owned()) };
+    let files = disk_batch(&mut s, jpeg, &o, &to("IMG_1.jpg")).unwrap();
+    assert!(wrote(&files[0], &out.join("IMG_1.jpg"), &out.join("IMG_1.jpg.xmp")), "{files:?}");
+    assert!(disk_batch(&mut s, jpeg, &o, &to("IMG_1.xmp")).is_err());
+    assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), raws);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `<stem>.xmp` left in the folder without its image is no reason to give the JPEG the raw's sidecar.
+#[test]
+fn a_leftover_sidecar_is_replaced_by_the_raws() {
+    use crate::export::Conflict;
+    let (mut s, [raw, jpeg], dir) = library_with_pair("export-pair-leftover");
+    for ids in [[raw, jpeg], [jpeg, raw]] {
+        let out = dir.join(ids[0].0.to_string());
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("IMG_1.xmp"), "left over").unwrap();
+        let files = export_originals(&mut s, &ids, Conflict::Overwrite, &out);
+        let of = |id: lightcraft_catalog::PhotoId| &files[ids.iter().position(|i| *i == id).unwrap()];
+        assert!(wrote(of(raw), &out.join("IMG_1.dng"), &out.join("IMG_1.xmp")), "{files:?}");
+        assert!(wrote(of(jpeg), &out.join("IMG_1.jpg"), &out.join("IMG_1.jpg.xmp")), "{files:?}");
+
+        // Unique leaves it there, and the pair gets the next name together
+        let out = dir.join(format!("unique-{}", ids[0].0));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("IMG_1.xmp"), "left over").unwrap();
+        let files = export_originals(&mut s, &ids, Conflict::Unique, &out);
+        assert!(out.join("IMG_1-2.dng").is_file() && out.join("IMG_1-2.jpg").is_file(), "{files:?}");
+        assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"left over");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A JPEG exported alone has `<stem>.xmp`. Its raw, exported later, doesn't take that from it, with the JPEG in the batch
+/// or not.
+#[test]
+fn a_raw_exported_after_its_jpeg_leaves_the_jpegs_sidecar() {
+    use crate::export::Conflict;
+    let (mut s, [raw, jpeg], dir) = library_with_pair("export-pair-raw-later");
+    for conflict in [Conflict::Unique, Conflict::Overwrite, Conflict::Skip, Conflict::Update] {
+        let out = dir.join(format!("{conflict:?}"));
+        let files = export_originals(&mut s, &[jpeg], conflict, &out);
+        assert!(wrote(&files[0], &out.join("IMG_1.jpg"), &out.join("IMG_1.xmp")), "{conflict:?}: {files:?}");
+        let jpegs = std::fs::read(out.join("IMG_1.xmp")).unwrap();
+        for ids in [&[raw][..], &[raw, jpeg], &[jpeg, raw]] {
+            let files = export_originals(&mut s, ids, conflict, &out);
+            assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), jpegs, "{conflict:?}: {files:?}");
+            assert!(!out.join("IMG_1.dng").exists(), "a raw beside it would own that sidecar: {files:?}");
+        }
+        assert_eq!(out.join("IMG_1-2.dng").is_file(), conflict != Conflict::Skip, "{conflict:?}");
+    }
+
+    // an explicit path is not changed to a free one
+    let out = dir.join("exact");
+    export_originals(&mut s, &[jpeg], Conflict::Unique, &out);
+    let jpegs = std::fs::read(out.join("IMG_1.xmp")).unwrap();
+    let o = ExportOptions { format: ExportFormat::Original, conflict: Conflict::Overwrite, ..Default::default() };
+    let to = crate::export::Destination { dir: String::new(), exact: Some(out.join("IMG_1.dng").to_string_lossy().into_owned()) };
+    assert!(disk_batch(&mut s, raw, &o, &to).is_err());
+    assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), jpegs);
+    assert!(!out.join("IMG_1.dng").exists() && !out.join("IMG_1-2.dng").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The JPEG of an exported pair keeps its own sidecar when the raw is deleted from the folder, with or without the raw's.
+#[test]
+fn a_jpeg_keeps_its_sidecar_when_its_exported_raw_is_gone() {
+    use crate::export::Conflict;
+    let (mut s, [raw, jpeg], dir) = library_with_pair("export-pair-raw-gone");
+    for (i, (conflict, sidecar_too)) in
+        [(Conflict::Overwrite, false), (Conflict::Overwrite, true), (Conflict::Update, false), (Conflict::Update, true)].into_iter().enumerate()
+    {
+        let out = dir.join(format!("{conflict:?}-{sidecar_too}"));
+        export_originals(&mut s, &[raw, jpeg], conflict, &out);
+        std::fs::remove_file(out.join("IMG_1.dng")).unwrap();
+        if sidecar_too {
+            std::fs::remove_file(out.join("IMG_1.xmp")).unwrap();
+        }
+        let before = std::fs::read(out.join("IMG_1.jpg.xmp")).unwrap();
+        s.execute("develop.set", &json!({"ids": [jpeg.0], "control": "light.exposure", "value": 0.5 + i as f64 / 10.0})).unwrap();
+        let files = export_originals(&mut s, &[jpeg], conflict, &out);
+        assert!(wrote(&files[0], &out.join("IMG_1.jpg"), &out.join("IMG_1.jpg.xmp")), "{conflict:?}: {files:?}");
+        assert_ne!(std::fs::read(out.join("IMG_1.jpg.xmp")).unwrap(), before, "{conflict:?}: the new edits");
+        assert_eq!(out.join("IMG_1.xmp").exists(), !sidecar_too, "{conflict:?}: {files:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An Original export's sidecar carries the film fields under the export's metadata policy, as a rendered export does:
 /// All writes the three, All except camera the stock only, Copyright and None none.
 #[test]
