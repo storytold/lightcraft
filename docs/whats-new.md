@@ -56,9 +56,9 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
-### Cancelling "Reading camera" stops right away on Windows
-- Cancelling while LightCraft is reading a camera's folder on Windows now stops straight away instead of waiting for
-  the whole folder to finish listing (#7749).
+### Cancelling "Reading camera" no longer waits for the whole folder on Windows
+- ✕ while LightCraft lists a camera's folder on Windows now stops at the next file instead of after the whole folder.
+  A question the camera is still answering is finished first, so a slow camera can take a moment (#7749).
 
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
