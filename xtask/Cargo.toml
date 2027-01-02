@@ -18,3 +18,12 @@ sha2 = { workspace = true }
 flate2 = "1"
 brotli = { version = "9", default-features = false, features = ["std"] }
 craft-fonts-build = { workspace = true }
+
+# ending a timed-out test run (deadline/kill.rs): pidfds, so a pid that passed to another process
+# is never signalled; no unsafe here, pure Rust (already in the lock through tempfile and wayland)
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "process", "event"] }
+
+# tests that need pidfds record a skip where there are none
+[dev-dependencies]
+lightcraft-testkit = { workspace = true }

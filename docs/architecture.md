@@ -81,9 +81,44 @@ runs each test binary, or the `-p` packages' binaries, itself (`test::run_binary
 uses too); `--keep-going` runs every binary and names each that failed instead of stopping at the
 first.
 
+What these runs wait on after the build is bounded (`xtask/src/deadline.rs`, #3060). Stable libtest
+has no per-test timeout, so each test binary gets `LIGHTCRAFT_TEST_BINARY_TIMEOUT` minutes (default 90, or
+30 under a `ci --shard K/N` that splits the tests; `0` for none): timed from its start when xtask runs it (`test::run_binary`, each binary of the `gpu-software` step, and each binary of a `ci --shard`, built there or prebuilt, whose `--list` run before
+it gets the same limit but at most 5 minutes; `shard-map`'s runs have none), and from cargo's `Running` /
+`Doc-tests` line for it, and again from its own first `running N tests` line, when `cargo test` runs it (the
+full `ci`'s test and HEIF steps; the build before isn't bounded; cargo runs with
+`CARGO_TERM_QUIET=false` and `CARGO_TERM_VERBOSE=false`, without `-q` or `-v`, so it prints those lines and
+none for the compilers it runs). The output streams through and is
+read for libtest's lines, keeping a bounded amount. On timeout the binary and the processes it started
+that xtask can find are killed, and no process xtask didn't start. On Linux that is the binary, its process
+tree and every process whose `/proc/<pid>/environ` holds the run's exact marker entry
+(`LIGHTCRAFT_XTASK_RUN_<pid>_<nonce>_<n>=1`, inherited by all it starts; the nonce is random per xtask
+process), which finds those that outlived their parent (one that also cleared its environment isn't
+found and may keep running). Each is held by a pidfd and signalled only through it, so a pid reused
+meanwhile is never signalled. They are frozen with SIGSTOP, then killed; one whose SIGKILL fails twice
+is continued with SIGCONT rather than left stopped, and the report names it. The child stays in
+xtask's process group, so Ctrl-C still reaches it. Without pidfds (other Unix, Linux before 5.3 or
+with them blocked), or where `/proc` is another PID namespace's and so its pids name other processes, the run is started in a process group led by a guard, a small `/bin/sh` that xtask
+talks to over a socket (`xtask/src/deadline/guard.rs`). On timeout, and when xtask itself dies (Ctrl-C
+included), the guard kills its own group, so no pid or group id is named that may be another's by
+then. A process that moves to another group isn't killed with it, Ctrl-C ends the tests with SIGKILL
+there, Ctrl-Z stops xtask but not the tests, and one that reads the terminal is stopped until its time
+is up. If the guard can't start or has died, only xtask's
+own child is killed (the test binary, or under the full `ci` cargo), or nothing when its pid may no
+longer be its own, and the report says so. Windows
+uses `taskkill /T`. The run reports `timed out after N min: <binary>`, what
+the kill found, the tests still running (libtest's "has been running for over 60 seconds" warnings,
+or the test a single-threaded run started) and those that never reported a result (`--list`, itself
+bounded in time and size; under `cargo test` only of a binary that is a test cargo built for this run, as a test can print a `Running` line too). Under nextest, xtask sets `NEXTEST_PROFILE=xtask` (unless the caller set
+one), and that profile's `slow-timeout` in `.config/nextest.toml` kills a test after 30 minutes
+instead, whatever `LIGHTCRAFT_TEST_BINARY_TIMEOUT` says (xtask notes that when it is set); a plain
+`cargo nextest run` uses the default profile and keeps nextest's own defaults. The wait for the CI slot gives up after `LIGHTCRAFT_CI_LOCK_WAIT` minutes
+(default 240: room for three full runs queued ahead at the 80 minutes GitHub's gate allowed one when it was chosen, #3794; the gate has since been split into shards; `0` for no limit) with an error naming the run that holds it.
+
 `ci` also probes the machine: OS, CPUs, RAM, the GPU adapters of each backend (from the ignored
-`gpu_probe` test of `lightcraft-gpu`, run after the workspace tests so it reuses their build; xtask
-has no wgpu), the corpus and `CRAFT_FONTS_DIR`. Tests
+`gpu_probe` test of `lightcraft-gpu`, run after the workspace tests so it reuses their build, each
+test binary it starts bounded by 5 minutes, and skipped once xtask ended a test
+binary that ran too long; xtask has no wgpu), the corpus and `CRAFT_FONTS_DIR`. Tests
 that need what is missing call `lightcraft_testkit::skip!(need, reason)`, which appends a JSON line to
 the file `LIGHTCRAFT_SKIP_LOG` names. The run ends with the machine and the skips by need and reason,
 and writes `target/ci/report.json` (commit, dirty flag, machine, capabilities, each step's result and
@@ -111,8 +146,16 @@ run with `LIGHTCRAFT_SKIP_LOG_REQUIRED=1`, so a skip that can't be logged fails 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2027-01-02 | minor | Quality gates: the test binaries of the `gpu-software` step have the time limit too |
+| 2026-12-29 | minor | Quality gates: without pidfds a timed-out test run is killed with its whole process group, by a guard process that also ends it when xtask dies |
+| 2026-12-28 | minor | Quality gates: a `ci --shard`'s run of each test binary's `--list` has a time limit too |
 | 2026-12-28 | minor | Quality gates: the `gpu-software` step runs `lightcraft-gpu`'s tests on a software adapter when there is no other |
 | 2026-12-26 | minor | Quality gates: a `ci --hardware` run whose tests skipped on the GPU is `skipped`, not `ok` (report schema 2) |
+| 2026-11-20 | minor | Quality gates: nextest's 30-minute limit per test is in an `xtask` profile that `ci` and `xtask test` pick, so a plain `cargo nextest run` keeps nextest's defaults |
+| 2026-11-20 | minor | Quality gates: the wait for the CI slot (`LIGHTCRAFT_CI_LOCK_WAIT`) defaults to 240 minutes, room for two or three full runs queued on a shared machine |
+| 2026-11-03 | minor | Quality gates: a test run's output is forwarded outside the lock its clock is checked under, and not (but for a write under way) after the run ends; only a binary's first `running N tests` line restarts its clock; the slot wait never sleeps past its limit |
+| 2026-11-03 | minor | Quality gates: a timed-out test run's processes are signalled through pidfds on Linux (never a reused pid; without pidfds only xtask's own child is killed), and one that can't be killed is continued rather than left stopped |
+| 2026-10-26 | minor | Quality gates: each test binary's run (`LIGHTCRAFT_TEST_BINARY_TIMEOUT`) and the wait for the CI slot (`LIGHTCRAFT_CI_LOCK_WAIT`) have a time limit |
 | 2026-10-26 | minor | Quality gates: `cargo xtask test` runs the tests with `ci`'s caps and slot, and can keep going past a failing binary |
 | 2026-10-23 | minor | Quality gates: one integration-test binary per crate, doctests apart, nextest on request, one WASM check |
 | 2026-10-11 | minor | Quality gates: the CI machine probe, visible skips (`testkit`) and `target/ci/report.json` |

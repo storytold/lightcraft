@@ -1,6 +1,6 @@
 //! Workspace tooling: `cargo xtask <command>`.
 //!
-//! Pure Rust (std + serde_json; flate2/brotli for the web bundle). External tools (`cargo`, `curl`, `tar`) are
+//! Pure Rust (std + serde_json; flate2/brotli for the web bundle; rustix on Linux to end a timed-out test run). External tools (`cargo`, `curl`, `tar`) are
 //! invoked through `std::process::Command`.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -12,6 +12,7 @@ mod ci_lock;
 mod ci_prebuilt;
 mod ci_quick;
 mod ci_report;
+mod deadline;
 mod ico;
 mod layers;
 mod parity;
@@ -72,7 +73,12 @@ commands:
                   break: clippy, the changed packages' tests, and heif / parity / wasm / gpu-software
                   when they apply.
                   One ci runs at a time per machine; others wait (LIGHTCRAFT_CI_SLOTS=N for N at once,
-                  LIGHTCRAFT_CI_LOCK=off to skip the lock)
+                  LIGHTCRAFT_CI_LOCK=off to skip the lock) for up to LIGHTCRAFT_CI_LOCK_WAIT minutes
+                  (default 240; 0: no limit). Each test binary (a --shard's too) may run
+                  LIGHTCRAFT_TEST_BINARY_TIMEOUT minutes (default 90, or 30 under --shard K/N with N over 1;
+                  0: no limit); one that runs longer is killed with the processes it started (macOS and
+                  the BSDs: its process group, or where that fails only the process xtask
+                  started, cargo in a full ci) and reported with the tests still running
   ci --lint       the gate's lint leg: skips the workspace tests, doctests and gpu-software but keeps the
                   feature-enabled HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, wasm)
   ci --shard K/N [-p PKG]...
@@ -108,7 +114,8 @@ commands:
                   --exact, --skip, --nocapture); stops at the first failing binary unless --keep-going
                   (alias --no-fail-fast), which runs them all and names each that failed; --doc runs the
                   doctests after them. LIGHTCRAFT_NEXTEST=1 runs the tests under cargo nextest
-                  (--test-threads N and --nocapture become its options; ARGS are its filters)
+                  (--test-threads N and --nocapture become its options; ARGS are its filters).
+                  Same slot wait and per-binary time limit as ci
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite and CC0 raw samples (raw.pixls.us) into corpus/ and checks their sha256
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
@@ -239,6 +246,13 @@ fn apply_ci_caps(c: &mut Command) {
     if CI_CAPS.load(std::sync::atomic::Ordering::Relaxed) {
         c.envs(caps_to_set(ci_caps(), |key| std::env::var_os(key).is_some()));
     }
+}
+
+/// [`run`] for a command that runs test binaries (`cargo test`, `cargo nextest run`): each test
+/// binary it starts may run for `limit` ([`deadline::run_cargo_tests`]; `None`: no limit).
+pub fn run_tests(cmd: Command, what: &str, limit: Option<std::time::Duration>) -> Result<(), String> {
+    eprintln!("$ {what}");
+    deadline::run_cargo_tests(cmd, limit).map_err(|e| format!("{what}: {e}"))
 }
 
 pub fn run(mut cmd: Command, what: &str) -> Result<(), String> {

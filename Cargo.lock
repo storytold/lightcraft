@@ -11280,6 +11280,8 @@ dependencies = [
  "craft-fonts-build",
  "flate2",
  "lightcraft-sysmem",
+ "lightcraft-testkit",
+ "rustix 1.1.7",
  "serde_json",
  "sha2 0.11.3",
 ]

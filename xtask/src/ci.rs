@@ -2,8 +2,8 @@ use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
 use super::{
-    Command, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test,
-    use_ci_caps,
+    Command, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, deadline, metadata, parity, root, roots, run, run_tests,
+    shard, test, use_ci_caps,
 };
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
@@ -92,9 +92,29 @@ pub(crate) fn nextest() -> bool {
             .is_ok_and(|s| s.success());
         if !found {
             eprintln!("note: LIGHTCRAFT_NEXTEST=1 but cargo-nextest is not installed, so the tests run under cargo test (cargo install cargo-nextest --locked)");
+        } else if let Some(note) = deadline::nextest_note(std::env::var_os(deadline::TEST_BINARY_TIMEOUT_ENV).as_deref()) {
+            eprintln!("{note}");
         }
         found
     })
+}
+
+/// The nextest profile xtask's nextest runs use: `.config/nextest.toml`'s `[profile.xtask]` holds
+/// the per-test time limit, so a plain `cargo nextest run` (the default profile) keeps nextest's own
+/// defaults (#3058, #3060).
+pub(crate) const NEXTEST_PROFILE: &str = "xtask";
+
+/// The `NEXTEST_PROFILE` a nextest run of xtask sets, given the caller's (`caller`): xtask's profile,
+/// unless the caller chose one.
+fn nextest_profile_to_set(caller: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    if caller.is_some_and(|v| !v.is_empty()) { None } else { Some(NEXTEST_PROFILE) }
+}
+
+/// Run `c`, a `cargo nextest run`, with xtask's nextest profile unless the caller chose one.
+pub(crate) fn use_nextest_profile(c: &mut Command) {
+    if let Some(profile) = nextest_profile_to_set(std::env::var_os("NEXTEST_PROFILE").as_deref()) {
+        c.env("NEXTEST_PROFILE", profile);
+    }
 }
 
 /// A test run of `args` (packages, features, targets, filters): `cargo nextest run`, or `cargo
@@ -102,7 +122,11 @@ pub(crate) fn nextest() -> bool {
 /// the others, so one CI run shows every failure, not just the first crate's.
 fn tests(args: &[&str]) -> (Command, String) {
     let mut c = cargo();
-    let tool = if nextest() { "nextest run" } else { "test" };
+    let nextest = nextest();
+    let tool = if nextest { "nextest run" } else { "test" };
+    if nextest {
+        use_nextest_profile(&mut c);
+    }
     c.args(tool.split(' ')).arg("--no-fail-fast").args(args);
     (c, format!("cargo {tool} --no-fail-fast {}", args.join(" ")))
 }
@@ -120,7 +144,11 @@ const TRANSLATION_GAPS_TEST: &str = "i18n::tests::translation_gaps_report";
 /// Print the translation gaps report into the log: [`TRANSLATION_GAPS_TEST`] of lightcraft-ui-egui,
 /// run from the test binary the test step built (found with `--no-run` and the step's own
 /// arguments, so nothing rebuilds). A report that can't run is a note, never a failed step.
-fn translation_gaps(root: &std::path::Path) {
+fn translation_gaps(root: &std::path::Path, limit: Option<std::time::Duration>) {
+    if deadline::any_timed_out() {
+        eprintln!("\nnote: the translation gaps report is skipped: a test binary timed out in this run");
+        return;
+    }
     eprintln!("\n=== ci: translation gaps ===");
     let mut c = cargo();
     c.args(["test", "--no-run", "--message-format=json"]).args(with_test_targets(&["--workspace"]));
@@ -144,7 +172,7 @@ fn translation_gaps(root: &std::path::Path) {
             })
             .ok_or_else(|| format!("no lightcraft-ui-egui test binary in the build (cargo exited with {})", out.status))
     });
-    let ran = binary.and_then(|binary| test::run_binary(root, &binary, &["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"], None));
+    let ran = binary.and_then(|binary| test::run_binary(root, &binary, &["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"], None, limit));
     if let Err(e) = ran {
         eprintln!("note: the translation gaps report did not run: {e}");
     }
@@ -264,6 +292,8 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
             "note: --shard runs the tests under cargo test (a shard owns module paths, not nextest partitions): LIGHTCRAFT_NEXTEST=1 is ignored"
         );
     }
+    // each test binary's time limit (deadline.rs); a bad value fails before the run waits for its slot
+    let limit = deadline::test_binary_timeout(shard.is_some_and(|s| s.n > 1))?;
     let root = root();
     let (_slot, command) = acquire_ci_slot(&root, args)?;
     // `--affected`: the packages to test (`None`: the full shard); empty: nothing to run
@@ -291,7 +321,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     // target/ci/skips-<step>.jsonl: a file, so it works the same under nextest and cargo test
     let test = |(mut c, what): (Command, String), log: &std::path::Path| {
         c.env(ci_report::SKIP_LOG_ENV, log);
-        run(c, &what)
+        run_tests(c, &what, limit)
     };
     let gpu = std::cell::RefCell::new(serde_json::Value::Null);
     let hardware_runs = std::cell::RefCell::new(Vec::new());
@@ -300,10 +330,14 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     // What this machine offers the GPU tests, once, after the workspace tests (whose build the
     // probe reuses). Never fails the run: the report says what went wrong.
     let probe = || {
+        if gpu.borrow().is_null() && deadline::any_timed_out() {
+            eprintln!("\nnote: the GPU probe is skipped: a test binary timed out, and what hung it would hang the probe too");
+            *gpu.borrow_mut() = serde_json::json!({"error": "not probed: a test binary timed out in this run"});
+        }
         if gpu.borrow().is_null() {
             eprintln!("\n=== ci: GPU probe ===");
             let t = std::time::Instant::now();
-            let mut found = ci_report::gpu(probe_gpu, hardware);
+            let mut found = ci_report::gpu(|backend| probe_gpu(backend, limit), hardware);
             found["seconds"] = serde_json::json!(t.elapsed().as_secs_f64());
             *gpu.borrow_mut() = found;
         }
@@ -352,9 +386,10 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                     tests(&with_test_targets(&["-p", "lightcraft-codecs", "--features", "lightcraft-codecs/heif"])),
                     &ci_report::skip_log(&root, "heif"),
                 )?;
-                // the engine's HEIC import test, with the decoder (the workspace run checks the error)
+                // the engine's HEIC import test, with the decoder (the workspace run checks the error);
+                // the filter after `--`, so a timeout's `--list` keeps to the tests it selects
                 test(
-                    tests(&["-p", "lightcraft-engine", "--lib", "--features", "lightcraft-codecs/heif", "heic"]),
+                    tests(&["-p", "lightcraft-engine", "--lib", "--features", "lightcraft-codecs/heif", "--", "heic"]),
                     &ci_report::skip_log(&root, "heif"),
                 )
             }),
@@ -367,8 +402,8 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                 // tests use the shared log and there is no count
                 let own = ci_report::run_skip_log(&root, "test").inspect_err(|e| eprintln!("ci: {e}"));
                 let log = own.clone().unwrap_or_else(|_| ci_report::skip_log(&root, "test"));
-                let run_tests = || match &plan {
-                    Some(p) if !p.workspace_wide => test::selected(&root, &p.packages, &log),
+                let run_step = || match &plan {
+                    Some(p) if !p.workspace_wide => test::selected(&root, &p.packages, &log, limit),
                     // shard 1 also runs the doctests, as the probe and the translation gaps below; -p
                     // limits the shard to the named packages, so the workspace-wide extras don't run
                     _ => match shard {
@@ -377,14 +412,14 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                             Ok(())
                         }
                         Some(s) => {
-                            let count = shard::run_shard(&root, s, &packages, scope.as_ref(), prebuilt.as_deref(), &log)?;
+                            let count = shard::run_shard(&root, s, &packages, scope.as_ref(), prebuilt.as_deref(), &log, limit)?;
                             listed_tests.set(Some(count));
                             if workspace_extras { test(doctests(), &log) } else { Ok(()) }
                         }
                         None => test(tests(&with_test_targets(&["--workspace"])), &log).and_then(|()| test(doctests(), &log)),
                     },
                 };
-                let result = run_tests();
+                let result = run_step();
                 if let Ok(own) = own {
                     match ci_report::finish_run_skip_log(&root, "test", &own) {
                         Ok(text) => *first_pass_gpu_skips.borrow_mut() = Some(ci_report::first_pass_gpu_skips(&text)),
@@ -397,7 +432,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     ];
     steps.retain(|(name, _)| wants(name));
     if runs_gpu_software(lint, shard.is_some(), workspace_extras, scope.as_ref(), wants("gpu-software")) {
-        steps.push(("gpu-software", Box::new(|| gpu_software(&root, &probe, &gpu, &software_run))));
+        steps.push(("gpu-software", Box::new(|| gpu_software(&root, &probe, &gpu, &software_run, limit))));
     }
     if hardware {
         steps.push((
@@ -421,7 +456,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                         Err(_) => c.env_remove(ci_report::SKIP_LOG_ENV),
                     };
                     let t = std::time::Instant::now();
-                    let ok = run(c, &format!("LIGHTCRAFT_GPU_BACKEND={backend} {what}")).is_ok();
+                    let ok = run_tests(c, &format!("LIGHTCRAFT_GPU_BACKEND={backend} {what}"), limit).is_ok();
                     // tests that didn't get the device skip and pass: the run's own skips decide `ok` (#4451)
                     let skips = log.and_then(|log| ci_report::finish_run_skip_log(&root, &step, &log));
                     let entry =
@@ -470,7 +505,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         if *name == "test" && workspace_extras {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
-            translation_gaps(&root);
+            translation_gaps(&root, limit);
         }
         if let Err(e) = r {
             failure = Some((*name, e));
@@ -548,15 +583,18 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
 /// seen). The skip log is this run's own ([`ci_report::run_skip_log`]), so another CI run can't
 /// empty it, and must still be there afterwards. The tests run with
 /// [`ci_report::SKIP_LOG_REQUIRED_ENV`], so a skip that can't be logged fails its test, and a line
-/// of the log that isn't a skip record fails the step. Nothing to run (a hardware adapter, none, a
-/// failed probe, even of one backend) is not a failure, but the report and summary say why, and on
-/// GitHub Actions it is a warning unless the pipeline had a GPU, on which the test step ran the GPU
-/// tests: otherwise they may have run nowhere (a failed probe leaves that unknown).
+/// of the log that isn't a skip record fails the step. Each test binary may run for `limit`
+/// ([`deadline::run_test_binary`]): a hung driver would otherwise hold the run. Nothing to run (a
+/// hardware adapter, none, a failed probe, even of one backend) is not a failure, but the report and
+/// summary say why, and on GitHub Actions it is a warning unless the pipeline had a GPU, on which the
+/// test step ran the GPU tests: otherwise they may have run nowhere (a failed probe leaves that
+/// unknown).
 fn gpu_software(
     root: &std::path::Path,
     probe: &dyn Fn(),
     gpu: &std::cell::RefCell<serde_json::Value>,
     run_record: &std::cell::RefCell<serde_json::Value>,
+    limit: Option<std::time::Duration>,
 ) -> Result<(), String> {
     if gpu_switched_off() {
         let why = "the GPU is switched off (LIGHTCRAFT_GPU=0 or LIGHTCRAFT_GPU_BACKEND=off)";
@@ -599,8 +637,7 @@ fn gpu_software(
         // a skip that can't be logged fails its test: the check below needs all of them
         c.env(ci_report::SKIP_LOG_REQUIRED_ENV, "1");
         eprintln!("$ {}", binary.label());
-        let status = c.status().map_err(|e| format!("failed to start: {e}"))?;
-        if status.success() { Ok(()) } else { Err(test::describe(status)) }
+        deadline::run_test_binary(c, &binary.label(), limit)
     });
     let seconds = t.elapsed().as_secs_f64();
     let ran = if outcome.failed.is_empty() {
@@ -652,22 +689,60 @@ fn gpu_switched_off() -> bool {
 /// backend's adapters. `--workspace`, like the test step, so its build is reused (every crate's `it`
 /// binary starts; only lightcraft-gpu's has the test). Its stdout, or why
 /// it failed (a driver that crashes while it is enumerated, issue #136, ends up here, not in xtask).
-fn probe_gpu(backend: Option<&str>) -> Result<String, String> {
+/// Each test binary it starts may run for [`deadline::probe_limit`] of the test binaries' `limit`:
+/// the probe initialises the GPU, which is what hangs when a display server stops answering. Not
+/// run once a test binary has timed out in this xtask run.
+fn probe_gpu(backend: Option<&str>, limit: Option<std::time::Duration>) -> Result<String, String> {
+    let name = format!("gpu_probe {}", backend.map(|b| format!("{b} ")).unwrap_or_default());
+    if deadline::any_timed_out() {
+        return Err(format!("{name}not run: a test binary timed out earlier in this run"));
+    }
     let mut c = cargo();
     c.args(["test", "-q", "--workspace", "--test", "it", "--", "--ignored", "--exact", "gpu_probe::gpu_probe", "--nocapture"]);
     c.env("LIGHTCRAFT_GPU_PROBE", backend.unwrap_or(""));
-    let out = c.output().map_err(|e| format!("gpu_probe: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = err.lines().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
-        return Err(format!(
-            "gpu_probe {}exited with {}: {}",
-            backend.map(|b| format!("{b} ")).unwrap_or_default(),
-            out.status,
-            tail.into_iter().rev().collect::<Vec<_>>().join(" / ")
-        ));
+    let out = deadline::capture_cargo(&c, deadline::probe_limit(limit)).map_err(|e| format!("gpu_probe: {e}"))?;
+    match out.status {
+        Ok(status) if status.success() => Ok(out.stdout),
+        Ok(status) => {
+            let tail: Vec<&str> = out.stderr_tail.iter().map(String::as_str).filter(|l| !l.trim().is_empty()).rev().take(3).collect();
+            Err(format!("{name}exited with {status}: {}", tail.into_iter().rev().collect::<Vec<_>>().join(" / ")))
+        }
+        Err(timed_out) => Err(format!("{name}{timed_out}")),
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod nextest_profile_tests {
+    use super::{NEXTEST_PROFILE, nextest_profile_to_set};
+
+    #[test]
+    fn xtask_picks_its_nextest_profile_unless_the_caller_chose_one() {
+        assert_eq!(nextest_profile_to_set(None), Some(NEXTEST_PROFILE));
+        assert_eq!(nextest_profile_to_set(Some(std::ffi::OsStr::new(""))), Some(NEXTEST_PROFILE), "empty is unset");
+        assert_eq!(nextest_profile_to_set(Some(std::ffi::OsStr::new("default"))), None, "the caller's profile wins");
+    }
+
+    /// The per-test time limit lives in xtask's profile, not the default one, so a plain
+    /// `cargo nextest run` keeps nextest's defaults (FredApps on #3058).
+    #[test]
+    fn only_xtasks_nextest_profile_has_the_time_limit() {
+        let config = std::fs::read_to_string(super::root().join(".config/nextest.toml")).unwrap();
+        let mut table = "";
+        let mut limits = Vec::new();
+        for line in config.lines().map(|l| l.split('#').next().unwrap_or(l).trim()) {
+            if line.starts_with('[') {
+                table = line;
+            } else if line.starts_with("slow-timeout") || line.starts_with("test-threads") {
+                limits.push((table, line));
+            }
+        }
+        let xtask = format!("[profile.{NEXTEST_PROFILE}]");
+        assert!(!limits.is_empty(), "the time limit is in .config/nextest.toml");
+        for (table, line) in &limits {
+            assert_eq!(*table, xtask, "only xtask's profile sets `{line}`");
+        }
+        assert!(limits.iter().any(|(_, l)| l.contains("terminate-after = 30")), "{limits:?}");
+    }
 }
 
 #[cfg(test)]
