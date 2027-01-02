@@ -69,7 +69,7 @@ pub use files::{
     EXTENSIONS, Expansion, LAUNCH_PROBE_LIMIT, LaunchPath, accept_list, expand, expand_report, expand_within, is_supported, launch_deadline,
     launch_path, launch_path_until,
 };
-pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
+pub(crate) use files::{expand_noting, is_raw_extension, probe_all, probe_paths, probe_with};
 pub use filter::ReviewFilter;
 pub(crate) use filter::is_locked;
 #[cfg(test)]

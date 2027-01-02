@@ -1,7 +1,9 @@
 use super::ExportOptions;
 use super::options::{Conflict, DestinationMode};
-use super::prepare::{Destination, Exported, PreparedExport};
+use super::prepare::{Destination, Exported, PreparedExport, XMP};
 use super::record::{KnownExports, MadeFrom, Written};
+use crate::import::{EXTENSIONS, is_raw_extension};
+use crate::sidecar::SidecarNaming;
 use crate::sync::FileStamp;
 use lightcraft_catalog::PhotoId;
 
@@ -147,8 +149,23 @@ fn sidecar_path(main: &str, ext: &str, is_separator: fn(char) -> bool) -> String
 }
 
 /// The image `main` and its sidecars.
-fn group<'e>(main: &str, sidecars: impl IntoIterator<Item = &'e str>, is_separator: fn(char) -> bool) -> Vec<String> {
-    std::iter::once(main.to_owned()).chain(sidecars.into_iter().map(|ext| sidecar_path(main, ext, is_separator))).collect()
+fn group(main: &str, sidecars: &[&str], naming: SidecarNaming, is_separator: fn(char) -> bool) -> Vec<String> {
+    let sidecars = sidecars.iter().map(|ext| match naming {
+        SidecarNaming::Stem => sidecar_path(main, ext, is_separator),
+        SidecarNaming::Full => format!("{main}.{ext}"),
+    });
+    std::iter::once(main.to_owned()).chain(sidecars).collect()
+}
+
+/// Whether the file at `path` is a camera raw, by its extension.
+fn is_raw(path: &str, is_separator: fn(char) -> bool) -> bool {
+    split_file_name(path, is_separator).2.is_some_and(is_raw_extension)
+}
+
+/// `path` without its extension, as [`fold_key`] spells it.
+fn stem_key(path: &str, is_separator: fn(char) -> bool) -> String {
+    let (folder, stem, _) = split_file_name(path, is_separator);
+    fold_key(&format!("{folder}{stem}"))
 }
 
 /// Keep the folder spelling and treat a leading dot as part of the stem.
@@ -444,6 +461,8 @@ pub(super) struct Placer<'a> {
     o: &'a ExportOptions,
     pub(super) to: &'a Destination,
     taken: Names,
+    /// [`stem_key`] of the names that the batch's raws with a sidecar ask for, also of those still to come.
+    raws: std::collections::HashSet<String>,
     /// The library's exports: those [`Conflict::Update`] may replace.
     pub(super) known: KnownExports,
     /// How many exports went into the library's record.
@@ -586,8 +605,8 @@ impl<'a> Placer<'a> {
         disk: Disk<'a>,
         stop_on_error: bool,
     ) -> Placer<'a> {
-        let (taken, known) = Default::default();
-        Placer { o, to, taken, known, recorded: 0, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
+        let (taken, raws, known) = Default::default();
+        Placer { o, to, taken, raws, known, recorded: 0, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
     }
 
     /// Whether photo `left` stays unmade when its turn comes: [`LeftAlone::holds`], and under Skip the file in its place
@@ -596,10 +615,79 @@ impl<'a> Placer<'a> {
         left.holds(self.disk) && (left.why != Left::Exists || !left.requested.iter().any(|f| self.taken.has(self.disk, f)))
     }
 
-    /// Under [`Conflict::Update`] and [`Conflict::Skip`], look what is in each photo's place before any is made: one whose
-    /// file is up to date needn't be, nor one whose file stays anyway. [`Placer::place`] decides again on what it finds then.
+    /// The files of an export to `file`, a name for the one that asked for `requested`: the image and its `sidecars`.
+    fn files(&self, requested: &str, file: &str, sidecars: &[&str]) -> Vec<String> {
+        let naming = if sidecars.is_empty() { SidecarNaming::Stem } else { self.naming(requested, file) };
+        group(file, sidecars, naming, path_separator(self.disk))
+    }
+
+    /// How the sidecar of an export to `file` is named. `<stem>.xmp` is the raw's when one has that stem in the folder or
+    /// gets it in this batch, and another image takes `<file>.xmp` (issue #7785). One that was exported there alone,
+    /// before the raw, keeps the `<stem>.xmp` it has.
+    fn naming(&self, requested: &str, file: &str) -> SidecarNaming {
+        let is_separator = path_separator(self.disk);
+        let exists = self.disk.exists;
+        // (an image named `.xmp` has to meet the name of its sidecar, which is refused)
+        if split_file_name(file, is_separator).2.is_some_and(|ext| is_raw_extension(ext) || ext.eq_ignore_ascii_case(XMP)) {
+            return SidecarNaming::Stem;
+        }
+        // (it keeps the one it has, also once the raw is gone)
+        if exists(&format!("{file}.{XMP}")) {
+            return SidecarNaming::Full;
+        }
+        // (looking for a raw takes many lookups, so only where a sidecar may be one's)
+        if !exists(&sidecar_path(file, XMP, is_separator)) {
+            return if self.raws.contains(&stem_key(requested, is_separator)) { SidecarNaming::Full } else { SidecarNaming::Stem };
+        }
+        // Unique and Skip leave a taken name alone whatever its sidecar is called: no need to look for a raw.
+        if matches!(self.o.conflict, Conflict::Unique | Conflict::Skip) && exists(file) {
+            return SidecarNaming::Stem;
+        }
+        // (Overwrite gives a sidecar left there without its image to the raw that is still to come)
+        let to_come = self.o.conflict == Conflict::Overwrite && self.raws.contains(&stem_key(requested, is_separator)) && !exists(file);
+        if to_come || self.beside(file, true).next().is_some() { SidecarNaming::Full } else { SidecarNaming::Stem }
+    }
+
+    /// The raws, or the other images, that are on the disk with the folder and stem of `file`.
+    fn beside(&self, file: &str, raw: bool) -> impl Iterator<Item = String> {
+        let (folder, stem, _) = split_file_name(file, path_separator(self.disk));
+        let exists = self.disk.exists;
+        EXTENSIONS
+            .iter()
+            .filter(move |ext| is_raw_extension(ext) == raw)
+            .flat_map(move |ext| [format!("{folder}{stem}.{ext}"), format!("{folder}{stem}.{}", ext.to_uppercase())])
+            .filter(move |path| exists(path))
+    }
+
+    /// Whether the raw and sidecar `files` would replace the `<stem>.xmp` of another image, exported there without the raw.
+    fn takes_sidecar(&self, files: &[String]) -> bool {
+        let [image, sidecar, ..] = files else { return false };
+        is_raw(image, path_separator(self.disk))
+            && (self.disk.exists)(sidecar)
+            && self.beside(image, true).next().is_none()
+            && self.beside(image, false).any(|other| !(self.disk.exists)(&format!("{other}.{XMP}")))
+    }
+
+    /// Where `item` asks to go, before the conflict policy.
+    fn requested(&self, item: &PreparedExport) -> Result<String, String> {
+        if let Some(path) = &self.to.exact {
+            return Ok(path.clone());
+        }
+        let dir = self.folder_for(&item.file_name, item.source_dir.as_deref(), Some(&item.subfolder))?;
+        Ok(join_path(&dir, &item.file_name))
+    }
+
+    /// Note the names of the batch's raws for [`Self::naming`]. Under [`Conflict::Update`] and [`Conflict::Skip`], look what
+    /// is in each photo's place before any is made: one whose file is up to date needn't be, nor one whose file stays
+    /// anyway. [`Placer::place`] decides again on what it finds then.
     pub(super) fn look(&mut self, items: &mut [PreparedExport], cancelled: &mut dyn FnMut() -> bool) -> bool {
         self.known = items.first().map(|item| item.known.clone()).unwrap_or_default();
+        let is_separator = path_separator(self.disk);
+        for item in items.iter().filter(|item| !item.sidecars().is_empty() && is_raw(&item.file_name, is_separator)) {
+            if let Ok(requested) = self.requested(item) {
+                self.raws.insert(stem_key(&requested, is_separator));
+            }
+        }
         let skip = self.o.conflict == Conflict::Skip;
         if !skip && self.o.conflict != Conflict::Update {
             return true;
@@ -610,7 +698,6 @@ impl<'a> Placer<'a> {
         if !skip {
             self.known.refresh();
         }
-        let is_separator = path_separator(self.disk);
         let mut taken = Names::default();
         for item in items {
             if cancelled() {
@@ -619,16 +706,10 @@ impl<'a> Placer<'a> {
             if item.is_missing() {
                 continue;
             }
-            let requested = match &self.to.exact {
-                Some(path) => path.clone(),
-                None => match self.folder_for(&item.file_name, item.source_dir.as_deref(), Some(&item.subfolder)) {
-                    Ok(dir) => join_path(&dir, &item.file_name),
-                    Err(_) => continue,
-                },
-            };
+            let Ok(requested) = self.requested(item) else { continue };
             if skip {
                 // (a photo whose name another of the batch takes is numbered when that one is written, if it is)
-                let files = group(&requested, item.sidecars().iter().copied(), is_separator);
+                let files = self.files(&requested, &requested, item.sidecars());
                 // (an image that would be its own sidecar is refused, whether it is there or not)
                 if files[1..].iter().any(|f| f.eq_ignore_ascii_case(&requested)) || files.iter().any(|f| taken.has(self.disk, f)) {
                     continue;
@@ -647,7 +728,7 @@ impl<'a> Placer<'a> {
                 if taken.reserved_image(&requested, suffix, &file) {
                     continue;
                 }
-                let files = group(&file, item.sidecars().iter().copied(), is_separator);
+                let files = self.files(&requested, &file, item.sidecars());
                 if files.iter().any(|f| taken.has(self.disk, f)) {
                     continue;
                 }
@@ -743,7 +824,7 @@ impl<'a> Placer<'a> {
             }
         };
         let dir = dir.as_str();
-        let group = |main: &str| group(main, e.sidecars.iter().map(|(ext, _)| *ext), is_separator);
+        let sidecars: Vec<_> = e.sidecars.iter().map(|(ext, _)| *ext).collect();
         let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_owned);
         let mut file = requested.clone();
         let mut skipped_files = Vec::new();
@@ -756,7 +837,7 @@ impl<'a> Placer<'a> {
                     continue;
                 }
                 file = name;
-                let files = group(&file);
+                let files = self.files(&requested, &file, &sidecars);
                 if files[1..].iter().any(|p| p.eq_ignore_ascii_case(&file)) {
                     return Err(format!("{file}: the image and its sidecar need different file names"));
                 }
@@ -797,6 +878,12 @@ impl<'a> Placer<'a> {
                     // Recheck the whole group after probing and waiting for other writers.
                     for f in &files {
                         guard.check(Path::new(f))?;
+                    }
+                    if conflict == Conflict::Overwrite && self.takes_sidecar(&files) {
+                        if exact.is_some() {
+                            return Err(format!("{}: is the sidecar of another photo; choose another name", files[1]));
+                        }
+                        continue;
                     }
                     let new = contents(&files, &e);
                     if let Some(written) = known {
@@ -857,7 +944,7 @@ impl<'a> Placer<'a> {
                 let mut entry = json!({"skipped": file});
                 if conflict == Conflict::Update {
                     if skipped_files.is_empty() {
-                        skipped_files = group(&file);
+                        skipped_files = self.files(&requested, &file, &sidecars);
                     }
                     self.taken.add_left(&skipped_files, why);
                     entry["reason"] = json!(why.reason());

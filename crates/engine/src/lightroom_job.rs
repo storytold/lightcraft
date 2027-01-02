@@ -784,11 +784,7 @@ fn is_master(photo: &CatalogPhoto) -> bool {
 /// raws from other media, including raws whose file probe can read only the embedded preview.
 fn predicted_kind(photo: &CatalogPhoto) -> MediaKind {
     let ext = Path::new(&photo.path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    let raw = [
-        "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "orf", "ori", "rw2", "rwl", "raw", "pef", "srw", "iiq", "crw", "mrw", "x3f",
-        "kdc", "mos", "erf", "3fr", "fff", "mef",
-    ];
-    if raw.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)) { MediaKind::Raw } else { MediaKind::Image }
+    if crate::import::is_raw_extension(ext) { MediaKind::Raw } else { MediaKind::Image }
 }
 
 fn options() -> ImportOptions {

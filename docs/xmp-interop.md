@@ -191,6 +191,10 @@ library share a stem, the stem sidecar belongs to one of them — a raw first, o
 the others write and read `<file>.xmp` (`IMG_0001.JPG.xmp`), falling back to the stem sidecar for reading when they
 have none. So saving one photo never overwrites the other's metadata (`Session::sidecar_naming`).
 
+An Original export names its sidecars the same way when a raw with the same stem is in the export or already in the
+folder with its sidecar: the raw gets `<stem>.xmp`, a JPEG beside it `<file>.xmp`. A JPEG exported there before its raw keeps
+`<stem>.xmp`; the raw then gets a number (also with Overwrite; an explicit path is refused), or is skipped with Skip.
+
 With stem naming, Rename Photos and Move to Folder refuse a destination where the arriving photo would take
 another catalogued photo's existing stem sidecar. For example, if `b.jpg` already owns `b.xmp`, choose a different
 name for an incoming RAW instead of renaming it to `b.dng`. Undo and redo check again because a sidecar may

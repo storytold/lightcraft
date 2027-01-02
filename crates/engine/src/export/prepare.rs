@@ -13,8 +13,8 @@ pub struct Exported {
     pub bytes: Vec<u8>,
     pub width: usize,
     pub height: usize,
-    /// Files written next to it, named like it with another extension: `(extension, bytes)` (the
-    /// XMP sidecar of an `Original` export).
+    /// Files written next to it, named like it with another extension, or beside a raw of the same stem
+    /// with this one after its own: `(extension, bytes)` (the XMP sidecar of an `Original` export).
     pub sidecars: Vec<(&'static str, Vec<u8>)>,
     /// Set when the render was tried on the GPU and fell back to the CPU: why (see
     /// `docs/gpu-pipeline.md`). The file holds the CPU render either way.
