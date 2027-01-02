@@ -499,6 +499,12 @@
   Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
   before.
 
+### Auto Import can look in subfolders
+- Settings ▸ Import ▸ Auto Import has an Include subfolders box, off to start with. With it on, photos that arrive in
+  folders inside the watched folder are added too, up to 16 levels deep (#1109). Hidden folders, links to folders and
+  the library's own folders are left out. If a folder can't be read, or there is more than Auto Import looks through,
+  LightCraft says so once and keeps the note under the box.
+
 ### Mask section eyes
 - The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like
   the Edit panel's (`mask.sectionEnabled` for agents and scripts). It switches that group's adjustments off without

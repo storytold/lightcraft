@@ -32,6 +32,9 @@ pub const MAX_DEPTH: usize = 32;
 /// than a whole system drive.
 pub const MAX_ENTRIES: usize = 1_000_000;
 
+/// Folders a walk names in [`Walked::refused`], at most.
+const REFUSED_NAMED: usize = 20;
+
 /// What a walk found.
 #[derive(Debug, Default, PartialEq)]
 pub struct Walked {
@@ -45,6 +48,10 @@ pub struct Walked {
     /// offline): the walk skipped them and carried on. Only a refused listing counts, not an
     /// entry inside a listed folder that couldn't be examined ([`Walked::unexamined`]).
     pub unreadable: usize,
+    /// The first [`REFUSED_NAMED`] of those folders and why, without the ones that vanished meanwhile.
+    pub refused: Vec<(PathBuf, String)>,
+    /// How many more were refused after those.
+    pub refused_unnamed: usize,
     /// Entries of listed folders that were left out because they couldn't be examined: the listing broke off
     /// or skipped one, or its kind or a link's folder couldn't be read. Not one that was deleted meanwhile.
     pub unexamined: usize,
@@ -54,6 +61,25 @@ pub struct Walked {
     /// Files the walk reached that `keep` refused. Hidden entries and the skipped folder are left
     /// out silently and not counted.
     pub skipped: usize,
+}
+
+impl Walked {
+    /// The listing of `folder`; one that is refused is counted.
+    fn open(&mut self, folder: &Path) -> Option<std::fs::ReadDir> {
+        std::fs::read_dir(folder)
+            .inspect_err(|e| {
+                self.unreadable = self.unreadable.saturating_add(1);
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return;
+                }
+                if self.refused.len() < REFUSED_NAMED {
+                    self.refused.push((folder.to_path_buf(), e.to_string()));
+                } else {
+                    self.refused_unnamed = self.refused_unnamed.saturating_add(1);
+                }
+            })
+            .ok()
+    }
 }
 
 /// Whether the entry has a dot-prefixed name or a Windows or macOS hidden attribute (a link's
@@ -434,10 +460,7 @@ fn walk(
             continue;
         }
         let modified = if note.as_ref().is_some_and(|n| n.1) { settled_time(&path) } else { None };
-        let Ok(rd) = std::fs::read_dir(&path) else {
-            out.unreadable = out.unreadable.saturating_add(1);
-            continue;
-        };
+        let Some(rd) = out.open(&path) else { continue };
         let mut children: Vec<(PathBuf, bool)> = Vec::new();
         // (the folder's listing, for who asked for it; all of it unless something below says otherwise)
         let mut listed = note.is_some().then(Vec::new);

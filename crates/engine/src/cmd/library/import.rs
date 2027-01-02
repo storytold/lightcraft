@@ -1,8 +1,130 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 use super::selection::strs;
 use super::{AlbumId, PhotoId, Result, Selection, Session, Value, bad, bool_or, json, str_param};
+use crate::walk::Limits;
 
-/// The auto-import folder's visible files with their sizes (the file-system half of
-/// `library.autoImportScan`; the app lists on a worker thread and passes `listing`).
+/// How the watched folder is listed (the file-system half of `library.autoImportScan`): taken from the session
+/// ([`AutoImportWalk::of`]), then listed, in the app on a worker thread ([`AutoImportWalk::list`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoImportWalk {
+    pub folder: String,
+    /// Also list the photos in subfolders. Hidden folders, links to folders and the library's own folders
+    /// ([`crate::walk::keeps_out`]) are never entered.
+    pub subfolders: bool,
+    /// The open library's folder.
+    pub library: Option<PathBuf>,
+    /// How far a listing with subfolders goes.
+    pub limits: Limits,
+}
+
+/// What [`AutoImportWalk::list`] found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutoImportListing {
+    /// (path, size) of each file.
+    pub files: Vec<(String, u64)>,
+    pub warnings: Vec<AutoImportWarning>,
+}
+
+/// What a listing with subfolders left out. Its text is English; the app translates it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AutoImportWarning {
+    /// This folder, or files in it, couldn't be read, and why.
+    Unreadable { folder: String, error: String },
+    /// Folders that couldn't be read, in all, when they are too many to name each.
+    ManyUnreadable { count: usize },
+    /// Entries whose kind couldn't be read.
+    Unexamined { count: usize },
+    /// Photos whose path isn't valid Unicode.
+    NotUnicode { count: usize },
+    /// The listing stopped at its limits.
+    Stopped { levels: usize, entries: usize },
+}
+
+impl std::fmt::Display for AutoImportWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable { folder, error } => write!(f, "Auto Import can't read everything in {folder}: {error}"),
+            Self::ManyUnreadable { count } => write!(f, "Auto Import can't read {count} folders"),
+            Self::Unexamined { count } => write!(f, "Auto Import skipped {count} files or folders it couldn't examine"),
+            Self::NotUnicode { count } => write!(f, "Auto Import skipped {count} photos whose names aren't valid Unicode"),
+            Self::Stopped { levels, entries } => write!(
+                f,
+                "Auto Import didn't look through every subfolder: it goes {levels} levels deep and through {entries} files and folders at most"
+            ),
+        }
+    }
+}
+
+impl AutoImportWalk {
+    /// The session's auto-import listing, if a watched folder is set.
+    pub fn of(s: &Session) -> Option<Self> {
+        let library = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
+        Some(Self::new(s.import_defaults.auto_folder.as_deref()?, s.import_defaults.auto_subfolders, library))
+    }
+
+    /// A listing of `folder`, at most 16 levels and 200,000 entries: it runs every few seconds.
+    pub fn new(folder: &str, subfolders: bool, library: Option<PathBuf>) -> Self {
+        AutoImportWalk { folder: folder.to_string(), subfolders, library, limits: Limits { max_depth: 16, max_entries: 200_000 } }
+    }
+
+    /// List the watched folder. An error only when it can't be listed itself.
+    pub fn list(&self) -> std::result::Result<AutoImportListing, String> {
+        if !self.subfolders {
+            return Ok(AutoImportListing { files: list_auto_import_folder(&self.folder)?, warnings: Vec::new() });
+        }
+        let folder = &self.folder;
+        let root = Path::new(folder);
+        std::fs::read_dir(root).map_err(|e| format!("{folder}: {e}"))?;
+        let library = self.library.as_deref();
+        // (the photos copied into the library are not arrivals)
+        if library.is_some_and(|l| crate::walk::keeps_out(root, l)) {
+            return Err(format!("{folder}: the library keeps its own files here"));
+        }
+        // a photo reached through a link to a folder would be added a second time under that name
+        let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        let walked = crate::walk::files_in_entering(root, library, self.limits, crate::import::is_supported, |p| !is_link(p));
+        let mut unreadable: BTreeMap<PathBuf, String> = walked.refused.into_iter().collect();
+        let mut files = Vec::new();
+        let mut not_unicode = 0_usize;
+        for path in walked.files {
+            let Some(name) = path.to_str() else {
+                not_unicode = not_unicode.saturating_add(1);
+                continue;
+            };
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => files.push((name.to_string(), m.len())),
+                Ok(_) => {}
+                // moved or deleted since it was listed
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    unreadable.entry(path.parent().unwrap_or(root).to_path_buf()).or_insert_with(|| e.to_string());
+                }
+            }
+        }
+        let mut warnings = Vec::new();
+        // (first, as it is the one that is said: the folders named can stay the same while more are refused)
+        if walked.refused_unnamed > 0 {
+            warnings.push(AutoImportWarning::ManyUnreadable { count: unreadable.len().saturating_add(walked.refused_unnamed) });
+        }
+        warnings.extend(
+            unreadable.into_iter().map(|(folder, error)| AutoImportWarning::Unreadable { folder: folder.to_string_lossy().to_string(), error }),
+        );
+        if walked.unexamined > 0 {
+            warnings.push(AutoImportWarning::Unexamined { count: walked.unexamined });
+        }
+        if not_unicode > 0 {
+            warnings.push(AutoImportWarning::NotUnicode { count: not_unicode });
+        }
+        if walked.truncated {
+            warnings.push(AutoImportWarning::Stopped { levels: self.limits.max_depth, entries: self.limits.max_entries });
+        }
+        Ok(AutoImportListing { files, warnings })
+    }
+}
+
+/// The visible files at the top level of the auto-import folder, with their sizes.
 pub fn list_auto_import_folder(folder: &str) -> std::result::Result<Vec<(String, u64)>, String> {
     let rd = std::fs::read_dir(folder).map_err(|e| format!("{folder}: {e}"))?;
     Ok(rd

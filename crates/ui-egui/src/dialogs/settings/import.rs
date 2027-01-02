@@ -22,15 +22,12 @@ fn auto_import_button(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool) -
     ui.is_enabled() && enabled && shown.clicked()
 }
 
-fn auto_import_copy(ui: &mut egui::Ui, value: bool) -> Option<bool> {
-    let shown = Checkbox::new(Bind::given(value))
-        .id_salt("check:settingsAutoCopy")
-        .label(crate::i18n::tr("Copy into the library (else use the files where they are)").to_owned())
-        .show(ui);
+fn auto_import_check(ui: &mut egui::Ui, id: &str, label: &str, value: bool) -> Option<bool> {
+    let shown = Checkbox::new(Bind::given(value)).id_salt(id).label(crate::i18n::tr(label).to_owned()).show(ui);
     if auto_import_measuring(ui) {
         return None;
     }
-    crate::widgets::register_response("check:settingsAutoCopy", shown.response.rect, &shown.response);
+    crate::widgets::register_response(id, shown.response.rect, &shown.response);
     shown.events.committed().copied().filter(|next| ui.is_enabled() && *next != value)
 }
 
@@ -380,7 +377,21 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         }
         if d.auto_folder.is_some() {
             row(ui, t, "", |ui| {
-                if let Some(copy) = auto_import_copy(ui, d.auto_copy) {
+                if let Some(subfolders) = auto_import_check(ui, "check:settingsAutoSubfolders", "Include subfolders", d.auto_subfolders) {
+                    let _ = app.run("library.autoImport", json!({"subfolders": subfolders}));
+                }
+            });
+            // the first few: all of them are in the log
+            for warning in app.ui.auto_import_warnings.iter().filter(|_| d.auto_subfolders).take(3) {
+                row(ui, t, "", |ui| {
+                    let text = crate::dialogs::import::auto_warning_text(warning);
+                    ui.label(RichText::new(text).font(Tokens::role(ui, TypeRole::Caption)).color(t.caution));
+                });
+            }
+            row(ui, t, "", |ui| {
+                if let Some(copy) =
+                    auto_import_check(ui, "check:settingsAutoCopy", "Copy into the library (else use the files where they are)", d.auto_copy)
+                {
                     let _ = app.run("library.autoImport", json!({"copy": copy}));
                 }
             });

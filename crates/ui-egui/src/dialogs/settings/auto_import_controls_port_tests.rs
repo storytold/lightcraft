@@ -13,6 +13,7 @@ use crate::{LightcraftApp, Services};
 const CHOOSE: &str = "button:settingsAutoFolder";
 const OFF: &str = "button:settingsAutoOff";
 const COPY: &str = "check:settingsAutoCopy";
+const SUBFOLDERS: &str = "check:settingsAutoSubfolders";
 
 // Every draw gets fresh fake services. The picker ONLY cancels: no selected string can reach
 // engine library.autoImport's hardcoded Path::is_dir. Copy and {folder:null} need no OS access.
@@ -232,6 +233,26 @@ fn auto_import_copy_pointer_and_space_commit_true_once_to_the_fake_library() {
             f.frame(vec![], 0, true);
         }
         assert_eq!(f.snapshot(), stable);
+    }
+}
+
+/// Issue #1109: off by default, and only there while a folder is watched.
+#[test]
+fn auto_import_include_subfolders_switches_the_setting() {
+    assert!(!Fixture::new(false, true).has(SUBFOLDERS));
+    for keyboard in [false, true] {
+        let mut f = Fixture::new(true, true);
+        assert!(!f.app.session.import_defaults.auto_subfolders);
+        for on in [true, false] {
+            if keyboard {
+                f.tab_to(SUBFOLDERS);
+                f.key(Key::Space);
+            } else {
+                f.click(SUBFOLDERS, true);
+            }
+            assert_eq!(f.app.session.import_defaults.auto_subfolders, on);
+            f.saved_matches_model();
+        }
     }
 }
 

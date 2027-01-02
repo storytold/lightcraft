@@ -736,6 +736,13 @@ pub struct UiState {
     /// starts and once when the folder can be read again, and shown in Settings ▸ Import.
     #[serde(skip)]
     pub auto_import_error: Option<(String, String)>,
+    /// What the last listing of the watched folder's subfolders left out: said once when it changes, and shown in
+    /// Settings ▸ Import.
+    #[serde(skip)]
+    pub auto_import_warnings: Vec<lightcraft_engine::cmd::library::AutoImportWarning>,
+    /// The listing those warnings are of: watching another folder, or the same one otherwise, drops them.
+    #[serde(skip)]
+    pub auto_import_warned: Option<lightcraft_engine::cmd::library::AutoImportWalk>,
     /// When the automatic XMP writes that failed were last tried again (monotonic app time).
     #[serde(skip)]
     pub sidecar_retry_at: f64,
@@ -1332,6 +1339,8 @@ impl Default for UiState {
             was_focused: true,
             auto_import_at: 0.0,
             auto_import_error: None,
+            auto_import_warnings: Vec::new(),
+            auto_import_warned: None,
             sidecar_retry_at: 0.0,
             sidecars_waiting_in: None,
             known_cards: None,
