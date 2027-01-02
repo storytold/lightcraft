@@ -113,13 +113,21 @@ impl QuickJob {
         let cache_only = || self.cache_only.as_ref().is_some_and(|(only, path)| (only.check)(std::path::Path::new(path)));
         let mut embedded_fallback = None;
         if let Some((path, loader, edge)) = &self.embedded {
-            let kept =
-                self.embedded_cache.as_ref().and_then(|(cache, k, _)| if self.embedded_on_disk { cache.get(*k) } else { cache.get_memory(*k) });
+            let kept = self.embedded_cache.as_ref().and_then(|(cache, k, _)| {
+                // (the one of the stored content first, unless the file is known to be another)
+                let stored = (!self.shapes.file_is_another()).then_some(*k);
+                let mut keys = stored.into_iter().chain([replaced_file_key(*k, path)]);
+                keys.find_map(|k| if self.embedded_on_disk { cache.get(k) } else { cache.get_memory(k) })
+            });
             let image = match kept {
                 Some(img) => Some(Arc::unwrap_or_clone(img)),
                 None if cache_only() => {
                     // what Build Previews kept at a larger size, shrunk
-                    let larger = self.cache_only.as_ref().zip(self.cached.first()).and_then(|((only, _), (cache, _))| only.kept_larger(cache, *edge));
+                    let larger = self
+                        .cache_only
+                        .as_ref()
+                        .zip(self.cached.first())
+                        .and_then(|((only, path), (cache, _))| only.kept_larger(cache, *edge, path, self.shapes.file_is_another()));
                     if let Some(image) = larger {
                         return done(rendered(image), Some(QuickSource::Cached));
                     }
@@ -129,11 +137,13 @@ impl QuickJob {
                     let image = loader(path, *edge);
                     // written for the generation the job was made in: a cache cleared meanwhile stays clear
                     if let (Some(image), Some((cache, k, generation))) = (&image, &self.embedded_cache) {
-                        self.shapes.keep_camera_preview(image, cache, *k, |since| {
+                        let fits = self.shapes.fits_camera_preview(image);
+                        let k = if fits { *k } else { replaced_file_key(*k, path) };
+                        self.shapes.keep(fits, cache, *generation, k, |since| {
                             if self.embedded_on_disk {
-                                cache.put_deferred_since(since, *generation, *k, Arc::new(image.clone()));
+                                cache.put_deferred_since(since, *generation, k, Arc::new(image.clone()));
                             } else {
-                                cache.put_memory_since(since, *generation, *k, Arc::new(image.clone()));
+                                cache.put_memory_since(since, *generation, k, Arc::new(image.clone()));
                             }
                         });
                     }
@@ -174,6 +184,12 @@ impl QuickJob {
 /// The thumbnail cache's key for the camera JPEG standing for the thumbnail of cache key `k`.
 pub(super) fn embedded_thumb_key(k: Hash128) -> Hash128 {
     Hasher128::new().str("embedded-thumb").u64((k.0 >> 64) as u64).u64(k.0 as u64).finish()
+}
+
+/// Where a picture is kept instead of under `k` when the file at `path` turned out to be of another shape than the catalog
+/// has: `k` stands for the stored content, which other photos may have in files of their own (issue #7396).
+pub(super) fn replaced_file_key(k: Hash128, path: &str) -> Hash128 {
+    Hasher128::new().str("replaced-file").u64((k.0 >> 64) as u64).u64(k.0 as u64).str(path).finish()
 }
 
 /// Whether these settings request an infrared camera look from the photo's raw decoder. An imported camera profile

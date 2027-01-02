@@ -87,7 +87,7 @@ pub struct RenderJob {
 pub struct OriginalKeys {
     pub cache: Option<Hash128>,
     pub view: Option<Hash128>,
-    /// The photo's file was known to be another than the kept views show when the job was made
+    /// The photo's file was known to be another than the kept views and thumbnails show when the job was made
     /// ([`crate::Session::stored_shape_is_wrong`]): none of them may answer it ([`RenderJob::views_outdated`]).
     pub views_outdated: bool,
     /// The thumbnail key the camera's own JPEG stands under, when it is not [`Self::cache`] or the job's own: a
@@ -109,10 +109,12 @@ pub struct CacheOnly {
 }
 
 impl CacheOnly {
-    /// The picture kept at the larger size, shrunk to `edge`.
-    pub fn kept_larger(&self, cache: &PreviewCache, edge: usize) -> Option<Rgba8> {
-        let img = cache.get(self.larger?)?;
-        fit_cached(&img, edge, edge)
+    /// The picture kept at the larger size, shrunk to `edge`: the one of the stored content, unless the file at `path` is
+    /// known to be another (`outdated`), else the one made of that file.
+    pub(super) fn kept_larger(&self, cache: &PreviewCache, edge: usize, path: &str, outdated: bool) -> Option<Rgba8> {
+        let larger = self.larger?;
+        let mut keys = (!outdated).then_some(larger).into_iter().chain([super::quick::replaced_file_key(larger, path)]);
+        fit_cached(&*keys.find_map(|k| cache.get(k))?, edge, edge)
     }
 }
 
@@ -193,9 +195,28 @@ impl RenderJob {
         self.settings.denoise_amount() > 0.0 && matches!(self.source, SourceRef::File { denoise: Some(_), .. })
     }
 
-    /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own.
+    /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own, unless the
+    /// photo's file is known to be another than they stand for; then where one made of such a file is ([`Self::kept_under`]).
     pub(crate) fn cache_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
-        self.cache.iter().flat_map(move |(cache, own)| self.original_keys.cache.into_iter().chain([*own]).map(move |k| (cache, k)))
+        self.thumbnail_reads().map(|(cache, key, _)| (cache, key))
+    }
+
+    /// [`Self::cache_reads`], each with whether it has the stored shape.
+    fn thumbnail_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128, bool)> + '_ {
+        let first = if self.views_outdated() { &[false][..] } else { &[true, false] };
+        self.cache.iter().flat_map(move |(cache, own)| {
+            let keys = move || self.original_keys.cache.into_iter().chain([*own]);
+            first.iter().flat_map(move |fits| keys().map(move |k| (cache, self.kept_under(*fits, k), *fits)))
+        })
+    }
+
+    /// Where the job's thumbnail for `key` is kept: there when its source has the stored shape (`fits`), else under a key
+    /// of the file's own, as another photo with the same stored content may have its file unchanged.
+    pub(crate) fn kept_under(&self, fits: bool, key: Hash128) -> Hash128 {
+        match &self.origin {
+            lightcraft_catalog::Source::File { path } if !fits => super::quick::replaced_file_key(key, path),
+            _ => key,
+        }
     }
 
     /// [`Self::cache_reads`] for the view preview.
@@ -556,11 +577,11 @@ impl RenderJob {
                 solved_upright: None,
             };
         }
-        let kept = self.cache_reads().find_map(|(cache, key)| {
+        let kept = self.thumbnail_reads().find_map(|(cache, key, fits)| {
             let img = cache.get_at(self.cache_generation, key)?;
             let saved = if require_thumbnail && cache.stored_dims(key).is_none() {
                 // A failed disk write leaves a memory copy. Retry only under the job's writable key.
-                if self.original_keys.cache == Some(key) {
+                if self.original_keys.cache.is_some_and(|original| self.kept_under(fits, original) == key) {
                     return None;
                 }
                 #[cfg(test)]
@@ -569,7 +590,7 @@ impl RenderJob {
                 }
                 // (one that is no longer the photo's file is not kept: rendered again)
                 let put = |since| keep_thumbnail(cache.put_since(since, self.cache_generation, key, img.clone()));
-                self.shapes.keep(true, cache, self.cache_generation, key, put)?
+                self.shapes.keep(fits, cache, self.cache_generation, key, put)?
             } else {
                 Ok(())
             };
@@ -600,7 +621,7 @@ impl RenderJob {
             && (only.check)(std::path::Path::new(path))
         {
             if let Some((cache, _)) = &self.cache
-                && let Some(image) = only.kept_larger(cache, self.request.max_w.max(self.request.max_h))
+                && let Some(image) = only.kept_larger(cache, self.request.max_w.max(self.request.max_h), path, self.views_outdated())
             {
                 let histogram = Histogram::of_srgb8(&image);
                 return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }), ..self.failed(String::new()) };
@@ -856,9 +877,10 @@ impl RenderJob {
                 } else if let Some((cache, key)) = &self.cache
                     && can_keep
                 {
-                    // (one of the earlier file is not kept over the new one's: that is no failure)
-                    let put = |since| keep_thumbnail(cache.put_since(since, self.cache_generation, *key, Arc::new(rendered.image.clone())));
-                    self.shapes.keep(right_shape, cache, self.cache_generation, *key, put).unwrap_or(Ok(()))
+                    // (one of the earlier file is not kept once the file is known to be another: that is no failure)
+                    let key = self.kept_under(right_shape, *key);
+                    let put = |since| keep_thumbnail(cache.put_since(since, self.cache_generation, key, Arc::new(rendered.image.clone())));
+                    self.shapes.keep(right_shape, cache, self.cache_generation, key, put).unwrap_or(Ok(()))
                 } else {
                     Ok(())
                 };

@@ -793,6 +793,8 @@ when it ends, so use a library for command-line exports you want to update later
   portrait one with the same name on a memory card. The Crop panel now says so, with a button that reloads the photo
   from disk, and Build Previews says how many such photos it left without a large preview. For agents, the crop
   commands return a `warning` and `library.buildPreviews` lists the photos as `wrongSize` (issue #7049).
+- When such a photo has the same stored content as another one, its new thumbnail no longer appears for the other photo,
+  and it stops showing the old one once LightCraft has read the new file (issue #7396).
 
 ### Pin points to watch their pixel values
 - Pixel Values, under the histogram in Edit, can now show several places of a photo at once (#7301). Right-click the photo
