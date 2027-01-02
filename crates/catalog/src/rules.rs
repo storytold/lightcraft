@@ -332,6 +332,11 @@ fn album_problem(v: &Value, cat: &Catalog, owner: Option<crate::AlbumId>) -> Fou
     }
 }
 
+/// The trimmed text with a space between date and time read as the "T".
+fn t_separator(s: &str) -> String {
+    s.trim().char_indices().map(|(i, c)| if i == 10 && c == ' ' { 'T' } else { c }).collect()
+}
+
 /// A rule date in its one reading: `2026`, `2026-08`, `2026-08-14`, then optionally `T10`,
 /// `T10:00` or `T10:00:00` (a space works as the `T`), and after whole seconds a fraction and a
 /// time zone as imported capture times carry them (`.250`, `+02:00`, `Z`); a real date and time
@@ -339,7 +344,7 @@ fn album_problem(v: &Value, cat: &Catalog, owner: Option<crate::AlbumId>) -> Fou
 /// and the matcher both read dates this way.
 pub fn rule_date(s: &str) -> Result<String, Issue> {
     const PATTERN: &str = "dddd-dd-ddTdd:dd:dd";
-    let s: String = s.trim().char_indices().map(|(i, c)| if i == 10 && c == ' ' { 'T' } else { c }).collect();
+    let s = t_separator(s);
     let shaped = |t: &str| {
         matches!(t.len(), 4 | 7 | 10 | 13 | 16 | 19)
             && t.chars().zip(PATTERN.chars()).all(|(c, p)| if p == 'd' { c.is_ascii_digit() } else { c == p })
@@ -848,8 +853,9 @@ fn date_op(op: &str, have: Option<&str>, value: &Value) -> bool {
         return have.is_none_or(str::is_empty);
     }
     let Some(h) = have.filter(|h| !h.is_empty()) else { return op == "notInLast" };
-    // the rule's date as the check reads it (a space as the "T"); one it can't read as written
-    let s = |v: &Value| v.as_str().map(|d| rule_date(d).unwrap_or_else(|_| d.trim().to_string())).unwrap_or_default();
+    // the rule's date as the check reads it (a space as the "T"); one it can't read keeps its
+    // text, with the space still read as the "T"
+    let s = |v: &Value| v.as_str().map(|d| rule_date(d).unwrap_or_else(|_| t_separator(d))).unwrap_or_default();
     match op {
         // a prefix: 2026, 2026-04, 2026-04-12
         "is" => {
