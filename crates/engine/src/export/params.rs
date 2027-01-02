@@ -181,7 +181,8 @@ impl ExportOptions {
     /// [`ExportOptions::validate`] is strict about what a caller types; settings saved on disk are
     /// not the caller's typo, and refusing them would make a preset or Export with Previous fail
     /// for good after an update. A `bitDepth` the stored format doesn't have (written at the
-    /// format's own depth before issue #1952) is dropped too.
+    /// format's own depth before issue #1952) is dropped too, and so is an `id`: it names a photo of the call it was
+    /// written for, not one for later exports.
     pub fn known_keys_only(p: &serde_json::Value) -> serde_json::Value {
         let mut p = Self::known_keys(p);
         Self::drop_unfit_depth(&mut p, ExportFormat::default());
@@ -193,7 +194,7 @@ impl ExportOptions {
     pub(crate) fn known_keys(p: &serde_json::Value) -> serde_json::Value {
         let mut p = p.clone();
         if let Some(o) = p.as_object_mut() {
-            o.retain(|k, _| OPTION_PARAMS.contains(&k.as_str()) || TARGET_PARAMS.contains(&k.as_str()));
+            o.retain(|k, _| k != "id" && (OPTION_PARAMS.contains(&k.as_str()) || TARGET_PARAMS.contains(&k.as_str())));
             if let Some(w) = o.get_mut("watermark").and_then(serde_json::Value::as_object_mut) {
                 w.retain(|k, _| WATERMARK_PARAMS.contains(&k.as_str()));
             }
