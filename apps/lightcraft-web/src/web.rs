@@ -9,7 +9,7 @@ use std::sync::Arc;
 use lightcraft_engine::Session;
 use lightcraft_engine::catalog::Source;
 use lightcraft_engine::library::LibraryStores;
-use lightcraft_ui_egui::{LightcraftApp, Services, UiState, WriteFn};
+use lightcraft_ui_egui::{LightcraftApp, Services, WriteFn};
 use serde_json::json;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -17,10 +17,11 @@ use wasm_bindgen::prelude::*;
 use crate::backend::Backend;
 use crate::backup::{ACTIVE_LIBRARY, DEFAULT_LIBRARY_DIR, valid_library_dir};
 use crate::bench::Bench;
-use crate::files::{Files, FlushOp, LIBRARY_FILES};
+use crate::files::{Files, FlushOp};
 use crate::host::{Incoming, Outgoing};
 use crate::safety::{self, notice};
 use crate::store::{Originals, content_hash, download_name, storage_key};
+use crate::ui_prefs::{self, PrefsWriter};
 use crate::wire::ThumbIndex;
 use crate::workers::{THUMB_INDEX, Workers};
 
@@ -32,9 +33,6 @@ fn accept_list() -> String {
 
 /// After a failed save, wait this long before trying again (ms).
 const SAVE_RETRY_MS: f64 = 2000.0;
-
-/// How long a notice stays on screen (s).
-const NOTICE_SECS: f64 = 8.0;
 
 /// How often view state, UI prefs and the thumbnail index are saved (ms).
 const SAVE_EVERY_MS: f64 = 1000.0;
@@ -106,24 +104,47 @@ impl Options {
     }
 }
 
-/// Store a picked/dropped file (bytes into browser storage, then queue its import).
-async fn store_file(originals: Originals, backend: Option<Backend>, name: String, bytes: Vec<u8>, ctx: egui::Context) {
+fn report_refusal(bridge: &crate::host::Bridge, failure: Outgoing) {
+    if !bridge.post(&failure) {
+        log::warn!("lightcraft: a refused open could not be reported to the page");
+    }
+}
+
+/// Queue a picked, dropped or host-supplied file only once its original has a home.
+async fn store_file(
+    originals: Originals,
+    backend: Option<Backend>,
+    name: String,
+    bytes: Vec<u8>,
+    ctx: egui::Context,
+    host: Option<crate::host::Bridge>,
+) {
     let hash = content_hash(&bytes);
     if let Some(b) = &backend
         && let Err(e) = b.write(&storage_key(&hash), &bytes).await
     {
         // a photo whose bytes aren't stored would be gone after a reload: don't add it
-        notice(format!("{name} was not added: browser storage refused it ({e}). Free up space or back up and clear old photos."));
+        let error = lightcraft_ui_egui::i18n::original_storage_refused(&name, &e);
+        if let Some(bridge) = host {
+            report_refusal(&bridge, Outgoing::Failed(error.clone()));
+        }
+        notice(error);
         return;
     }
-    originals.added(&name, &hash, Arc::from(bytes));
+    if originals.added(&name, &hash, bytes, backend.is_some()).is_none() {
+        safety::memory_refused(&name);
+        if let Some(bridge) = host {
+            report_refusal(&bridge, Outgoing::memory_refused(&name));
+        }
+        return;
+    }
     ctx.request_repaint();
 }
 
 /// Read a browser `File` into storage.
 async fn read_file(originals: Originals, backend: Option<Backend>, file: web_sys::File, ctx: egui::Context) {
     match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
-        Ok(buf) => store_file(originals, backend, file.name(), js_sys::Uint8Array::new(&buf).to_vec(), ctx).await,
+        Ok(buf) => store_file(originals, backend, file.name(), js_sys::Uint8Array::new(&buf).to_vec(), ctx, None).await,
         Err(e) => log::warn!("reading {}: {e:?}", file.name()),
     }
 }
@@ -131,7 +152,13 @@ async fn read_file(originals: Originals, backend: Option<Backend>, file: web_sys
 /// Show the browser's open dialog; picked files are imported asynchronously.
 fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Context) {
     let Some(doc) = window().and_then(|w| w.document()) else { return };
-    let Ok(input) = doc.create_element("input").map(|e| e.unchecked_into::<web_sys::HtmlInputElement>()) else { return };
+    let input = match doc.create_element("input") {
+        Ok(e) => e.unchecked_into::<web_sys::HtmlInputElement>(),
+        Err(e) => {
+            log::warn!("creating the file input: {e:?}");
+            return;
+        }
+    };
     input.set_type("file");
     input.set_multiple(true);
     input.set_accept(&accept_list());
@@ -148,6 +175,19 @@ fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Contex
     input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
     on_change.forget();
     input.click();
+}
+
+/// Start the write in the button gesture. Only the resolved promise confirms a clipboard change.
+fn copy_file_paths(paths: &[String], finished: Box<dyn FnOnce(bool)>) {
+    let clipboard = window().filter(|w| w.is_secure_context()).map(|w| w.navigator().clipboard());
+    let Some(clipboard) = clipboard.filter(|c| !c.is_null() && !c.is_undefined()) else {
+        finished(false);
+        return;
+    };
+    let write = clipboard.write_text(&paths.join("\n"));
+    wasm_bindgen_futures::spawn_local(async move {
+        finished(wasm_bindgen_futures::JsFuture::from(write).await.is_ok());
+    });
 }
 
 /// Offer `bytes` as a download named after `path`.
@@ -246,7 +286,9 @@ fn services(
     };
     Services {
         local_places: None,
+        copy_file_paths: Some(Box::new(copy_file_paths)),
         picker: None,
+        pick_refused: None,
         pick_display_profile: None,
         screen_profile: None,
         system_reduce_motion: None,
@@ -319,11 +361,13 @@ fn services(
         // (and therefore screenshot paths) is not available on the web
         write_new: None,
         // downloads happen on the main thread: exports run in the foreground on the web
+        publish_new: None,
         write_shared: None,
         png: Some(Box::new(|img: &lightcraft_raster::Rgba8| {
             lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
         })),
         reveal: None,
+        reveal_many: None,
         log_file: None,
         open_with: None,
         open_all_with: None,
@@ -335,6 +379,7 @@ fn services(
         pick_folder: None,
         // the browser reports prefers-color-scheme to egui
         system_theme: None,
+        keep_awake: None,
     }
 }
 
@@ -342,27 +387,24 @@ fn services(
 /// storage cleared) is recorded in `files` — the catalog then reports changes as unsaved instead
 /// of accepting them silently — and retried after [`SAVE_RETRY_MS`].
 async fn flush(files: Files, backend: Backend, dir: String, flushing: Rc<Cell<bool>>, failed_at: Rc<Cell<f64>>) {
-    'outer: loop {
-        let ops = files.take_dirty();
-        if ops.is_empty() {
+    let result = files
+        .flush_pending(async |op| match op {
+            FlushOp::Create { name, data } => backend.create(&library_key(&dir, name), data).await,
+            FlushOp::Write { name, data } => backend.write(&library_key(&dir, name), data).await,
+            FlushOp::Append { name, offset, data } => backend.write_at(&library_key(&dir, name), Some(*offset), data).await,
+        })
+        .await;
+    match result {
+        Ok(()) => {
             if files.error().is_some() {
                 log::info!("lightcraft: saving works again");
             }
             files.set_error(None);
-            break;
         }
-        for (i, op) in ops.iter().enumerate() {
-            let r = match op {
-                FlushOp::Write { name, data } => backend.write(&library_key(&dir, name), data).await,
-                FlushOp::Append { name, offset, data } => backend.write_at(&library_key(&dir, name), Some(*offset), data).await,
-            };
-            if let Err(e) = r {
-                log::error!("saving {} failed: {e}", op.name());
-                files.failed(&ops[i..]);
-                files.set_error(Some(e));
-                failed_at.set(lightcraft_ui_egui::monotonic_ms());
-                break 'outer;
-            }
+        Err(e) => {
+            log::error!("{e}");
+            files.set_error(Some(e));
+            failed_at.set(lightcraft_ui_egui::monotonic_ms());
         }
     }
     flushing.set(false);
@@ -384,6 +426,7 @@ struct Boot {
     /// Library files that exist but couldn't be read (#1507): the library isn't opened and
     /// nothing is saved, so the stored copy stays as it was.
     load_error: Option<String>,
+    newest_backup: Option<u64>,
 }
 
 async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
@@ -399,10 +442,11 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             }
         }
     };
-    let files = Files::default();
+    let files = if backend.is_some() { Files::for_browser_storage(safety::tab_lock_held()) } else { Files::default() };
     let mut index = ThumbIndex::default();
     let mut lib_dir = DEFAULT_LIBRARY_DIR.to_string();
     let mut load_error = None;
+    let mut newest_backup = None;
     if let Some(b) = &backend {
         if opts.reset {
             // everything this site keeps in the browser, photos included: never without asking
@@ -431,12 +475,24 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             // not knowing which library is in use, any library opened could be the wrong one
             Err(e) => load_error = Some(format!("couldn't read which library is in use from browser storage ({e})")),
         }
+        // A `segments` folder beside the library files is a layout this version doesn't read
+        // (#3962): `preload_start_up` notes it on the mirror, so the catalog store's
+        // `has_folder` check refuses the library before anything is written, as the native
+        // store does. Only a folder counts — a regular file named `segments` is not one, on
+        // either backend. A file that couldn't be read or a probe that couldn't be made stops
+        // start-up rather than risk overwriting the library (#1507). Not knowing which library
+        // is in use, neither is read.
         if load_error.is_none() {
-            let mut reads = Vec::new();
-            for name in LIBRARY_FILES {
-                reads.push((name, b.read(&library_key(&lib_dir, name)).await));
-            }
-            if let Err(e) = crate::files::preload_library(&files, reads) {
+            // Reserve names of previously kept damaged logs, even when their bytes aren't read.
+            let listed = b.list(&lib_dir).await;
+            newest_backup = listed.as_ref().ok().and_then(|names| ui_prefs::newest_backup_time(names));
+            let read = |name: String, max_bytes| {
+                let key = library_key(&lib_dir, &name);
+                let b = &b;
+                async move { b.read_with_limit(&key, max_bytes).await }
+            };
+            let segments = b.is_folder(&format!("{lib_dir}/segments")).await;
+            if let Err(e) = crate::files::read_start_up(&files, listed, read, segments).await {
                 log::error!("{e}");
                 load_error = Some(e);
             }
@@ -461,7 +517,10 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         let known: std::collections::HashSet<String> = b
             .list("thumbs")
             .await
-            .unwrap_or_default()
+            .unwrap_or_else(|e| {
+                log::warn!("listing cached thumbnails: {e}");
+                Vec::new()
+            })
             .into_iter()
             .filter(|n| n.ends_with(".jpg"))
             .map(|n| n.trim_end_matches(".jpg").to_string())
@@ -483,7 +542,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         index.len(),
         index.total() as f64 / 1e6
     );
-    Boot { opts, backend, files, index, lib_dir, bridge, load_error }
+    Boot { opts, backend, files, index, lib_dir, bridge, load_error, newest_backup }
 }
 
 struct WebApp {
@@ -495,15 +554,16 @@ struct WebApp {
     flushing: Rc<Cell<bool>>,
     /// When the last save to storage failed (ms; 0 = never).
     flush_failed_at: Rc<Cell<f64>>,
-    /// Saving stopped (a restored backup is about to replace this library: the page reloads).
+    /// Saving stopped after an open failure or while a restored backup replaces the library.
     frozen: Rc<Cell<bool>>,
     lib_dir: String,
     bench: Option<Bench>,
     first_frame_logged: bool,
     /// The page title last set (`document.title`), so it is written only when it changes.
     title: String,
+    notices: crate::notices::VisibleNotices,
     last_save: f64,
-    ui_written: Vec<u8>,
+    ui_prefs: PrefsWriter,
     bridge: Option<crate::host::Bridge>,
 }
 
@@ -534,15 +594,35 @@ impl crate::drop_gate::QueuedDrops for WebApp {
     }
 }
 
+/// The browser's local time (`YYYY-MM-DDTHH:MM:SS`), for the session's clock. `Session::new`'s own is a fixed stand-in,
+/// which would be kept and shown as when a photo was imported, edited or deleted.
+fn browser_clock() -> String {
+    let now = js_sys::Date::new_0();
+    // (the offset is in minutes, positive west of UTC)
+    let secs = now.get_time() / 1000.0 - now.get_timezone_offset() * 60.0;
+    lightcraft_engine::import::civil(secs as i64)
+}
+
+fn new_session() -> Session {
+    let mut session = Session::new();
+    session.clock = Box::new(browser_clock);
+    session
+}
+
 impl WebApp {
     /// Construct the web app from the boot options: install originals and open the library from
     /// browser storage (a read failure starts an empty session and a blocking `LibraryProblem`),
     /// load the stored UI state, start render workers and the optional benchmark.
-    fn new(cc: &eframe::CreationContext<'_>, boot: Boot, chinese_font: Vec<u8>) -> Self {
-        let Boot { opts, backend, files, index, lib_dir, bridge, load_error } = boot;
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        boot: Boot,
+        chinese_font: Vec<u8>,
+        host_fonts: Vec<lightcraft_engine::ServedFace>,
+    ) -> Result<Self, String> {
+        let Boot { opts, backend, files, index, lib_dir, bridge, load_error, newest_backup } = boot;
         let originals = Originals::default();
         let t = perf_now();
-        let mut session = Session::new();
+        let mut session = new_session();
         originals.install(&mut session);
         let stores = LibraryStores {
             dir: format!("browser:{}/{lib_dir}", backend.as_ref().map_or("memory", |b| b.kind())).into(),
@@ -552,7 +632,6 @@ impl WebApp {
         };
         let mut problem = None;
         // a library that couldn't be read is not opened: it would show incomplete, then save over the stored copy
-        let read_failed = load_error.is_some();
         let opened = match load_error {
             Some(e) => Err(format!("{e}. Nothing was changed in storage")),
             None => session.open_library_in(stores, true).cloned().map_err(|e| e.to_string()),
@@ -569,7 +648,7 @@ impl WebApp {
             Err(e) => {
                 // never a silent demo session (issue #100): an empty one, and the window says why
                 log::error!("opening the library failed: {e}");
-                session = Session::new();
+                session = new_session();
                 originals.install(&mut session);
                 problem = Some(lightcraft_ui_egui::panels::library_problem::LibraryProblem {
                     can_retry: false,
@@ -592,23 +671,20 @@ impl WebApp {
         }
         // previews are large (≤ 2560 px, f32): keep few in a 32-bit address space
         session.media.preview_capacity = 3;
-        // nothing is saved while the stored library couldn't be read
-        let frozen = Rc::new(Cell::new(read_failed));
+        // A failed read or a refused catalog must leave the stored library untouched.
+        let frozen = Rc::new(Cell::new(problem.is_some()));
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
-        let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
-        let ui_written = files.get("ui.json").unwrap_or_default();
-        // an arrangement from an older docking version starts again from the default
-        let mut saved = serde_json::from_slice::<serde_json::Value>(&ui_written).unwrap_or_default();
-        if let Some(fields) = saved.as_object_mut() {
-            lightcraft_ui_egui::docking::drop_outdated(fields);
-            // a stored ui.json means an installation that has been run: due What's New, never
-            // the first-run tour (the same migration the desktop settings loader runs)
-            lightcraft_ui_egui::startup::migrate_legacy_seen_version(fields);
-        }
-        if let Ok(ui) = serde_json::from_value::<UiState>(saved) {
+        let mut app = LightcraftApp::new(session, services)
+            .with_chinese_font(chinese_font)
+            .with_font_fetcher(Arc::new(crate::fonts::BrowserFetcher), host_fonts);
+        app.try_install_framework(&cc.egui_ctx)?;
+        let recovery_allowed = backend.is_some() && safety::tab_lock_held();
+        let ui_prefs = ui_prefs::load(&files, problem.is_none(), recovery_allowed, js_sys::Date::now() as u64, newest_backup);
+        if let Some(ui) = ui_prefs.ui {
             app.ui = ui;
         }
         app.ui = app.ui.sanitized();
+        app.notices.extend(ui_prefs.warning.map(|warning| warning.into_notice(app.ui.language)));
         app.library_problem = problem;
         let n = opts.workers.unwrap_or_else(|| {
             let cores = window().map_or(1, |w| w.navigator().hardware_concurrency() as usize);
@@ -639,7 +715,7 @@ impl WebApp {
             }
         }
         let origin = lightcraft_ui_egui::monotonic_ms();
-        WebApp {
+        Ok(WebApp {
             app,
             originals,
             files,
@@ -652,10 +728,11 @@ impl WebApp {
             bench: opts.bench.then(|| Bench::new(origin)),
             first_frame_logged: false,
             title: String::new(),
+            notices: Default::default(),
             last_save: 0.0,
-            ui_written,
+            ui_prefs: ui_prefs.writer,
             bridge,
-        }
+        })
     }
 
     /// What the page framing LightCraft sent since the last frame: photos to add (as if dropped
@@ -665,12 +742,17 @@ impl WebApp {
         for m in bridge.take_incoming() {
             match m {
                 Incoming::Open { name, bytes } => {
-                    wasm_bindgen_futures::spawn_local(store_file(self.originals.clone(), self.backend.clone(), name, bytes, ctx.clone()));
+                    wasm_bindgen_futures::spawn_local(store_file(
+                        self.originals.clone(),
+                        self.backend.clone(),
+                        name,
+                        bytes,
+                        ctx.clone(),
+                        Some(bridge.clone()),
+                    ));
                 }
                 Incoming::Refused(error) => {
-                    if !bridge.post(&Outgoing::Failed(error)) {
-                        log::warn!("lightcraft: a refused open could not be reported to the page");
-                    }
+                    report_refusal(&bridge, Outgoing::Failed(error));
                 }
                 Incoming::Cmd { id, params } => {
                     let r = match crate::automation::params(&params) {
@@ -690,11 +772,15 @@ impl WebApp {
         }
     }
 
+    fn pending_writes(&self) -> bool {
+        self.files.is_dirty() || self.ui_prefs.is_recovering()
+    }
+
     /// Whether closing the page now would lose something: a write to browser storage still
     /// queued or running, or changes storage refused (quota). The page framing LightCraft hears
     /// when this changes (`lightcraft:dirty`), so it can ask before closing a window with edits.
     fn dirty_for_host(&self) -> bool {
-        self.files.is_dirty() || self.flushing.get() || self.app.session.unsaved().is_some()
+        self.pending_writes() || self.flushing.get() || self.app.session.unsaved().is_some()
     }
 
     /// Consume the drops the raw-input hook queued once (never re-read `raw.dropped_files` in a
@@ -716,7 +802,7 @@ impl WebApp {
             wasm_bindgen_futures::spawn_local(async move {
                 let name = egui::DroppedFile::path(f.as_ref()).to_string_lossy().to_string();
                 match egui::DroppedFile::bytes_async(f.as_ref()).await {
-                    Ok(bytes) => store_file(originals, backend, name, bytes, ctx).await,
+                    Ok(bytes) => store_file(originals, backend, name, bytes, ctx, None).await,
                     Err(e) => notice(lightcraft_ui_egui::i18n::dropped_file_unreadable(&name, &e.to_string())),
                 }
             });
@@ -772,6 +858,9 @@ impl WebApp {
 
     /// Save view state, UI prefs and the thumbnail index now and then; flush dirty files.
     fn save(&mut self) {
+        if let Some(warning) = self.ui_prefs.finish_recovery(&self.files) {
+            self.app.notices.push(warning.into_notice(self.app.ui.language));
+        }
         if self.frozen.get() {
             return;
         }
@@ -779,12 +868,7 @@ impl WebApp {
         if now - self.last_save >= SAVE_EVERY_MS {
             self.last_save = now;
             self.app.session.save_view();
-            if let Ok(ui) = serde_json::to_vec_pretty(&self.app.ui)
-                && ui != self.ui_written
-            {
-                self.files.write("ui.json", &ui);
-                self.ui_written = ui;
-            }
+            self.ui_prefs.save(&self.files, &self.app.ui);
             if let (Some(w), Some(b)) = (&self.workers, &self.backend)
                 && let Some(index) = w.take_index_if_dirty()
             {
@@ -806,6 +890,25 @@ impl WebApp {
             self.flushing.set(true);
             let (files, dir, flushing, failed_at) = (self.files.clone(), self.lib_dir.clone(), self.flushing.clone(), self.flush_failed_at.clone());
             wasm_bindgen_futures::spawn_local(flush(files, b.clone(), dir, flushing, failed_at));
+        } else if let Some(b) = &self.backend
+            && let Some((recovery, result)) = self.ui_prefs.take_recovery(&self.files, self.flushing.get())
+        {
+            let (b, dir, frozen) = (b.clone(), self.lib_dir.clone(), self.frozen.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let outcome = recovery
+                    .backup(
+                        async |name, limit| b.read_with_limit(&library_key(&dir, name), Some(limit)).await,
+                        async |name, bytes| {
+                            if frozen.get() {
+                                return Err("library saving has stopped".into());
+                            }
+                            b.create_once(&library_key(&dir, name), bytes).await
+                        },
+                    )
+                    .await;
+                result.set(Some(outcome));
+                request_repaint();
+            });
         }
     }
 }
@@ -836,7 +939,7 @@ impl WebApp {
         json!({
             "storage": self.backend.as_ref().map_or("memory", |b| b.kind()),
             "library": self.lib_dir,
-            "dirty": self.files.is_dirty(),
+            "dirty": self.pending_writes(),
             "flushing": self.flushing.get(),
             "saveError": self.files.error(),
             "workers": {"alive": alive, "ready": ready, "remoteJobs": remote, "inlineJobs": inline},
@@ -865,13 +968,9 @@ impl WebApp {
 }
 
 impl eframe::App for WebApp {
-    /// eframe's non-drawing pass for the browser host: drain safety notices and queued inbox work,
+    /// eframe's non-drawing pass for the browser host: drain queued inbox work,
     /// load originals the UI requested, apply the cache budget, run the app's logic, then save.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for text in safety::take_notices() {
-            let now = self.app.tick_now();
-            self.app.ui.toast = Some((text, now + NOTICE_SECS, None));
-        }
         self.run_inbox();
         self.run_host(ctx);
         self.load_originals(ctx);
@@ -901,9 +1000,22 @@ impl eframe::App for WebApp {
         // blocking library window (over an already open library) keeps a stored drop queued.
         let ctx = ui.ctx().clone();
         self.import_dropped(&ctx);
+        // A successful import can set its own toast. Show refusals after that, before drawing.
+        let now = self.app.tick_now();
+        self.notices.show(safety::take_notices(), &mut self.app.ui, now);
         self.app.ui(ui);
+        if self.app.ui.toast.is_none() && self.notices.is_showing() {
+            // Process a dismissal or recompose the notices that outlasted the rendered toast.
+            ctx.request_repaint();
+        }
+        // The drain and library.import are synchronous in this pass. Never sweep
+        // between them, or while queued/background imports still need the bytes.
+        if self.backend.is_none() {
+            let busy = self.app.import.is_some() || self.app.scan.is_some() || !self.app.waiting_import.files.is_empty();
+            self.originals.reclaim(&self.app.session, busy);
+        }
         // eframe's web runner ignores `ViewportCommand::Title`: name the open photo in the page title
-        let title = self.app.page_title(self.files.is_dirty() || self.flushing.get());
+        let title = self.app.page_title(self.pending_writes() || self.flushing.get());
         if title != self.title
             && let Some(doc) = window().and_then(|w| w.document())
         {
@@ -938,7 +1050,13 @@ impl eframe::App for WebApp {
 /// (as in [`crate::safety::acquire_tab_lock`]): without a usable navigator Auto stays English,
 /// as before.
 fn install_browser_language() {
-    let Ok(navigator) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else { return };
+    let navigator = match js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) {
+        Ok(navigator) => navigator,
+        Err(e) => {
+            log::warn!("reading navigator: {e:?}");
+            return;
+        }
+    };
     let mut tags: Vec<String> = Vec::new();
     if let Ok(languages) = js_sys::Reflect::get(&navigator, &"languages".into())
         && let Some(languages) = languages.dyn_ref::<js_sys::Array>()
@@ -971,6 +1089,8 @@ pub fn start(chinese_font: Vec<u8>) {
     if chinese_font.is_empty() {
         log::warn!("lightcraft: no Simplified Chinese font supplied; Chinese-only glyphs will show as boxes");
     }
+    // asked for now, so the answer is usually here by the time the library is open
+    let host_fonts = crate::fonts::request_host_manifest();
     let opts = Options::from_url();
     // `?host=parent`: a same-origin page framing LightCraft hands photos in, stores what would
     // be downloaded and hears about unsaved changes (see `host`). `data-host="page"` on the
@@ -1007,8 +1127,11 @@ pub fn start(chinese_font: Vec<u8>) {
             return;
         };
         let boot = boot(opts, bridge.clone()).await;
+        let host_fonts = crate::fonts::host_faces(host_fonts, !chinese_font.is_empty()).await;
         let runner = eframe::WebRunner::new();
-        let r = runner.start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font))))).await;
+        let r = runner
+            .start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font, host_fonts)?))))
+            .await;
         match r {
             Ok(()) => {
                 if let Some(el) = window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("lightcraft_loading")) {

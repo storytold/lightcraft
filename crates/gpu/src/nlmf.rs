@@ -193,6 +193,10 @@ impl Plan {
             leaky: u32::from(act != Act::None),
             alpha: if act == Act::Leaky { 0.1 } else { 0.0 },
             zero: 0,
+            m_block: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         let (wi, bi) = (self.weight(weight), self.weight(b));
         let out = self.tensor(if mode_up { cout } else { n }, side);

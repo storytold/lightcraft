@@ -25,7 +25,7 @@ fn model_json(m: &aidefringe::Manifest) -> Value {
 fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "aiDefringe.toggle";
     let id = photo(s, p, C)?;
-    let mut d = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
+    let d = s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?;
     let on = match p.get("enabled") {
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "`enabled` must be true or false"))?,
         None => !d.optics.ai_defringe_enabled(),
@@ -48,10 +48,11 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the photo has an invalid AI Defringe amount"));
     }
     if d.optics.ai_defringe != amount || d.optics.ai_defringe_on != Some(on) {
-        s.end_interaction()?;
-        d.optics.ai_defringe = amount;
-        d.optics.ai_defringe_on = Some(on);
-        let op = s.develop_op(id, d, "AI Defringe").ok_or_else(|| bad(C, "no such photo"))?;
+        s.end_interaction_on(id)?;
+        let mut settings = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
+        settings.optics.ai_defringe = amount;
+        settings.optics.ai_defringe_on = Some(on);
+        let op = s.develop_op(id, settings, "AI Defringe").ok_or_else(|| bad(C, "no such photo"))?;
         s.commit("AI Defringe", op)?;
     }
     Ok(json!({"id": id.0, "enabled": on, "amount": amount}))
@@ -147,7 +148,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "aiDefringe.pump", "AI Defringe Pump", [], None, "{} → {arrived, generation} — called every frame by the app: takes in a finished correction and starts the active photo's when AI Defringe is on and it has none", always, pump),
         cmd!(query "aiDefringe.make", "Make AI Defringe Correction", [], None, "{id?} → {id, changed} — make a photo's correction now and wait for it (for scripts); `changed` is how many pixels it changes", always, make),
         cmd!(query "aiDefringe.retry", "Retry AI Defringe", [], None, "{id?} → {id, photo} — try a photo whose correction failed again", always, retry),
-        cmd!(query "aiDefringe.models.inspect", "Inspect Defringe Model", [], None, "{path} → {id, name, version, licence, file, sha256, contract, notice?, url?} — the defringe-model.json beside an .onnx file, checked, or one made up from the file when there is none (licence \"Not stated\"); never runs the file", always, inspect),
+        cmd!(read "aiDefringe.models.inspect", "Inspect Defringe Model", [], None, "{path} → {id, name, version, licence, file, sha256, contract, notice?, url?} — the defringe-model.json beside an .onnx file, checked, or one made up from the file when there is none (licence \"Not stated\"); never runs the file", always, inspect),
         cmd!(query "aiDefringe.models.install", "Install Defringe Model", [], None, "{path, model, acknowledged: true} → {installed, model} — install a defringe model from an .onnx file (with a defringe-model.json beside it, or without one: `aiDefringe.models.inspect` describes it), after checking its SHA-256 and running it once; it replaces the installed one. `model` is what `aiDefringe.models.inspect` gave and `acknowledged` must be true: the user has been shown that model's licence and notice and accepted them. If the file or its description changed since, nothing is installed", always, install),
         cmd!(query "aiDefringe.models.remove", "Remove Defringe Model", [], None, "{} → {removed} — delete the installed defringe model (corrections already made stay until cleared)", always, remove),
         cmd!(query "aiDefringe.clear", "Clear AI Defringe Cache", [], None, "{} → {deleted, bytes} — delete every cached AI Defringe correction of this library (they are made again when wanted)", always, clear),

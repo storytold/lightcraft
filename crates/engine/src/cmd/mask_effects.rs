@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 
 use lightcraft_catalog::PhotoId;
-use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask};
+use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, Mixer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -36,7 +36,15 @@ pub const FIELDS: &[&str] = &[
     "lens_blur",
     "color_hue",
     "color_sat",
+    "grain",
 ];
+
+/// The masking and Lens Blur brushes' smallest and largest radius, as fractions of the photo's long
+/// edge (#5400): the smallest is about 10 px across on a 61 MP photo.
+pub const BRUSH_SIZE: (f64, f64) = (0.0005, 0.25);
+
+/// The field name for a preset that carries the mask's Color Mixer.
+pub const MIXER_FIELD: &str = "mixer";
 
 /// Brush settings an effect can carry (Lightroom keeps these per brush, not in presets).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -62,7 +70,7 @@ impl BrushSettings {
         let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
         let d = Self::default();
         Self {
-            size: c(self.size, 0.002, 0.5, d.size),
+            size: c(self.size, BRUSH_SIZE.0, BRUSH_SIZE.1, d.size),
             feather: c(self.feather, 0.0, 100.0, d.feather),
             flow: c(self.flow, 1.0, 100.0, d.flow),
             density: c(self.density, 1.0, 100.0, d.density),
@@ -79,6 +87,9 @@ impl BrushSettings {
 pub struct MaskEffect {
     pub name: String,
     pub adjust: LocalAdjustments,
+    /// When present, applying the effect replaces this mask's Color Mixer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixer: Option<Mixer>,
     /// The Effect menu folder ("" = none).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub group: String,
@@ -104,6 +115,7 @@ impl Default for MaskEffect {
         Self {
             name: String::new(),
             adjust: LocalAdjustments::default(),
+            mixer: None,
             group: String::new(),
             favorite: false,
             fields: Vec::new(),
@@ -123,6 +135,7 @@ pub fn get(a: &LocalAdjustments, k: &str) -> f64 {
 /// known also while its JSON leaves it out at 0 (`lens_blur`).
 pub fn set(a: &LocalAdjustments, k: &str, v: f64) -> LocalAdjustments {
     let Ok(Value::Object(mut o)) = serde_json::to_value(a) else { return *a };
+    // A neutral `grain` is skipped from the JSON, so a settable key may be absent from it.
     if !(o.contains_key(k) || FIELDS.contains(&k)) || !v.is_finite() {
         return *a;
     }
@@ -137,6 +150,15 @@ pub fn changed_fields(a: &LocalAdjustments) -> Vec<String> {
         out.push("color_hue".into());
     }
     out
+}
+
+/// The sliders a mask changes, including the Color Mixer as a group.
+pub fn changed_mask_fields(mask: &Mask) -> Vec<String> {
+    let mut changed = changed_fields(&mask.adjust);
+    if !mask.mixer.is_neutral() {
+        changed.push(MIXER_FIELD.into());
+    }
+    changed
 }
 
 impl MaskEffect {
@@ -156,6 +178,14 @@ impl MaskEffect {
         }
         out
     }
+    /// Apply the settings the effect carries to a mask.
+    pub fn apply_to(&self, mask: &mut Mask) {
+        mask.adjust = super::masks::clamp_local(self.apply(&mask.adjust));
+        if let Some(mixer) = self.mixer {
+            mask.mixer = mixer;
+        }
+    }
+
     /// Does `a` carry exactly this preset's sliders? A tint's hue doesn't count without its
     /// saturation (it does nothing then).
     pub fn matches(&self, a: &LocalAdjustments) -> bool {
@@ -167,21 +197,37 @@ impl MaskEffect {
     }
     /// Does the effect set nothing (all its sliders at 0, nothing kept from an import)?
     pub fn is_empty(&self) -> bool {
-        self.extra.is_empty() && changed_fields(&self.adjust).iter().all(|k| !self.field_list().contains(&k.as_str()))
+        self.extra.is_empty()
+            && self.mixer.as_ref().is_none_or(Mixer::is_neutral)
+            && changed_fields(&self.adjust).iter().all(|k| !self.field_list().contains(&k.as_str()))
     }
     /// The same effect with its values in range and its field list normalised.
     pub fn normalized(mut self) -> Self {
         self.name = self.name.trim().to_string();
         self.group = self.group.trim().to_string();
+        // grain kept in `extra` before it was a slider (a .lrtemplate's `grain`, an XMP's `LocalGrain`: both 0..1)
+        let mut moved = false;
+        for k in ["grain", "LocalGrain"] {
+            if let Some(v) = self.extra.remove(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0)
+                && self.adjust.grain == 0.0
+            {
+                self.adjust.grain = v * 100.0;
+                moved = true;
+            }
+        }
+        if moved && !self.fields.is_empty() {
+            self.fields.push("grain".into());
+        }
         let amount = if self.with_amount { self.adjust.amount } else { 100.0 };
         self.adjust = super::masks::clamp_local(LocalAdjustments { amount, ..self.adjust });
-        self.fields.retain(|f| FIELDS.contains(&f.as_str()));
+        self.mixer = self.mixer.map(Mixer::clamped);
+        self.fields.retain(|f| FIELDS.contains(&f.as_str()) || (f == MIXER_FIELD && self.mixer.is_some()));
         if self.fields.iter().any(|f| f == "color_sat") && !self.fields.iter().any(|f| f == "color_hue") {
             self.fields.push("color_hue".into());
         }
         self.fields.sort_by_key(|f| FIELDS.iter().position(|k| k == f));
         self.fields.dedup();
-        if self.fields.len() == FIELDS.len() {
+        if FIELDS.iter().all(|field| self.fields.iter().any(|f| f == field)) {
             self.fields.clear();
         }
         self.brush = self.brush.map(BrushSettings::clamped);
@@ -242,9 +288,12 @@ pub fn menu_order(effects: &[MaskEffect]) -> Vec<(String, Vec<usize>)> {
 }
 
 /// Name of the effect the mask adjustments `a` match, if any (full presets before partial ones).
-pub fn matching_effect(s: &Session, a: &LocalAdjustments) -> Option<String> {
-    let full = s.mask_effects.iter().filter(|e| e.fields.is_empty()).find(|e| e.matches(a));
-    full.or_else(|| s.mask_effects.iter().find(|e| e.matches(a))).map(|e| e.name.clone())
+pub fn matching_effect(s: &Session, mask: &Mask) -> Option<String> {
+    s.mask_effects
+        .iter()
+        .filter(|e| e.mixer.is_none_or(|mixer| mixer == mask.mixer) && e.matches(&mask.adjust))
+        .min_by_key(|e| (!e.fields.is_empty(), e.mixer.is_none()))
+        .map(|e| e.name.clone())
 }
 
 fn position(s: &Session, name: &str) -> Option<usize> {
@@ -297,26 +346,30 @@ fn selected_mask(s: &Session, p: &Value, c: &str) -> Result<Mask> {
 /// The kind of a mask's first component (`brush`, `linear`, `radial`, `subject`…): the tool the
 /// effect is remembered for.
 pub fn mask_tool(m: &Mask) -> Option<String> {
+    if matches!(&m.components.first()?.shape, lightcraft_develop::MaskShape::Prompt { text, .. } if text == "sky") {
+        return Some("sky".into());
+    }
+    // a SAM Subject / Background (Find Subject's selection; Background inverted), as the legacy ones
+    let first = m.components.first()?;
+    if matches!(&first.shape, lightcraft_develop::MaskShape::Prompt { text, .. } if text == crate::segment::SUBJECT_PROMPT) {
+        return Some(if first.invert { "background" } else { "subject" }.into());
+    }
     m.components.first().and_then(|c| serde_json::to_value(&c.shape).ok()).and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_string))
 }
 
 /// The adjustments a new mask made with `tool` starts with: the effect last applied to a mask of
 /// that kind (Lightroom carries the chosen effect over to the next mask), else all at 0.
-pub fn new_mask_adjust(s: &Session, tool: &str) -> LocalAdjustments {
-    s.mask_tool_effects
-        .get(tool)
-        .and_then(|name| position(s, name))
-        .and_then(|i| s.mask_effects.get(i))
-        .map(|e| super::masks::clamp_local(e.apply(&LocalAdjustments::default())))
-        .unwrap_or_default()
+pub fn apply_remembered_effect(s: &Session, tool: &str, mask: &mut Mask) {
+    if let Some(effect) = s.mask_tool_effects.get(tool).and_then(|name| position(s, name)).and_then(|i| s.mask_effects.get(i)) {
+        effect.apply_to(mask);
+    }
 }
 
 fn list(s: &Session) -> Value {
     let current = s
         .active()
         .and_then(|id| s.develop_of(id))
-        .and_then(|d| s.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid).map(|m| m.adjust)))
-        .and_then(|a| matching_effect(s, &a));
+        .and_then(|d| s.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid)).and_then(|m| matching_effect(s, m)));
     let groups: Vec<Value> = menu_order(&s.mask_effects)
         .into_iter()
         .map(|(g, ix)| json!({"name": g, "effects": ix.iter().filter_map(|i| s.mask_effects.get(*i)).map(|e| e.name.clone()).collect::<Vec<_>>()}))
@@ -354,7 +407,7 @@ fn apply_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let set_masks = |d: &DevelopSettings, ids: &[u32]| {
         let mut d = d.clone();
         for m in d.masks.iter_mut().filter(|m| ids.contains(&m.id)) {
-            m.adjust = super::masks::clamp_local(effect.apply(&m.adjust));
+            effect.apply_to(m);
         }
         d
     };
@@ -378,12 +431,12 @@ fn apply_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let mine = set_masks(&d, &ids);
     let photos = 1 + others.len();
     if others.is_empty() {
-        s.set_develop(id, mine, &label)?;
+        s.set_develop_of_masks(id, mine, &label)?;
     } else {
         // one undo step for every photo
         let mut ops: Vec<_> = s.develop_op(id, mine, &label).into_iter().collect();
         ops.extend(others.into_iter().filter_map(|(x, o)| s.develop_op(x, o, &label)));
-        s.commit(&label, lightcraft_catalog::Op::Batch { ops })?;
+        s.editing_masks_of(id, |s| s.commit(&label, lightcraft_catalog::Op::Batch { ops }))?;
     }
     // the next mask made with this tool starts with the effect
     if p.get("remember").and_then(Value::as_bool).unwrap_or(true) {
@@ -398,20 +451,29 @@ fn apply_effect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The fields a save keeps: `fields: [..]` | `"changed"` | `"all"` (default).
-fn fields_param(p: &Value, a: &LocalAdjustments, c: &str) -> Result<Vec<String>> {
-    match p.get("fields") {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::String(x)) if x == "all" => Ok(Vec::new()),
+fn fields_param(p: &Value, mask: &Mask, c: &str) -> Result<(Vec<String>, Option<Mixer>)> {
+    let fields = match p.get("fields") {
+        None | Some(Value::Null) => return Ok((Vec::new(), Some(mask.mixer))),
+        Some(Value::String(x)) if x == "all" => return Ok((Vec::new(), Some(mask.mixer))),
         Some(Value::String(x)) if x == "changed" => {
-            let f = changed_fields(a);
-            if f.is_empty() { Err(bad(c, "the mask changes no slider; nothing to save")) } else { Ok(f) }
+            let fields = changed_mask_fields(mask);
+            if fields.is_empty() {
+                return Err(bad(c, "the mask changes no slider; nothing to save"));
+            }
+            fields
         }
         Some(Value::Array(v)) => {
-            let f: Vec<String> = v.iter().filter_map(Value::as_str).filter(|k| FIELDS.contains(k)).map(str::to_string).collect();
-            if f.is_empty() { Err(bad(c, format!("`fields` names no slider (one of {})", FIELDS.join(", ")))) } else { Ok(f) }
+            let fields: Vec<String> =
+                v.iter().filter_map(Value::as_str).filter(|k| FIELDS.contains(k) || *k == MIXER_FIELD).map(str::to_string).collect();
+            if fields.is_empty() {
+                return Err(bad(c, format!("`fields` names no slider (one of {}, {MIXER_FIELD})", FIELDS.join(", "))));
+            }
+            fields
         }
-        Some(_) => Err(bad(c, "`fields` is \"all\", \"changed\" or a list of slider names")),
-    }
+        Some(_) => return Err(bad(c, "`fields` is \"all\", \"changed\" or a list of slider names")),
+    };
+    let mixer = fields.iter().any(|f| f == MIXER_FIELD).then_some(mask.mixer);
+    Ok((fields, mixer))
 }
 
 fn brush_param(p: &Value, c: &str) -> Result<Option<BrushSettings>> {
@@ -424,13 +486,15 @@ fn brush_param(p: &Value, c: &str) -> Result<Option<BrushSettings>> {
 fn save_effect(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "mask.saveEffect";
     let name = name_param(p, C)?;
-    let adjust = selected_mask(s, p, C)?.adjust;
+    let mask = selected_mask(s, p, C)?;
+    let (fields, mixer) = fields_param(p, &mask, C)?;
     let group = str_param(p, "group").map(|g| g.trim().to_string()).unwrap_or_default();
     let e = MaskEffect {
         name,
-        adjust,
+        adjust: mask.adjust,
+        mixer,
         group,
-        fields: fields_param(p, &adjust, C)?,
+        fields,
         with_amount: p.get("amount").and_then(Value::as_bool).unwrap_or(false),
         brush: brush_param(p, C)?,
         ..Default::default()
@@ -446,12 +510,12 @@ fn update_effect(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "mask.updateEffect";
     let name = name_param(p, C)?;
     let i = effect_index(s, &name, C)?;
-    let adjust = selected_mask(s, p, C)?.adjust;
+    let mask = selected_mask(s, p, C)?;
     let brush = brush_param(p, C)?;
     let e = s.mask_effects.get_mut(i).ok_or_else(|| bad(C, format!("no effect `{name}`")))?;
-    let mut next = MaskEffect { adjust, extra: Map::new(), ..e.clone() };
-    if let Some(f) = p.get("fields").filter(|v| !v.is_null()) {
-        next.fields = fields_param(&json!({"fields": f}), &adjust, C)?;
+    let mut next = MaskEffect { adjust: mask.adjust, mixer: e.mixer.map(|_| mask.mixer), extra: Map::new(), ..e.clone() };
+    if p.get("fields").is_some_and(|v| !v.is_null()) {
+        (next.fields, next.mixer) = fields_param(p, &mask, C)?;
     }
     if let Some(a) = p.get("amount").and_then(Value::as_bool) {
         next.with_amount = a;
@@ -605,7 +669,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Mask Effect",
             [],
             None,
-            "{name, id? | ids?: [maskId] | all?: bool, photos?: \"selected\" (also the masks of the same names on the other selected photos, one undo step), remember?: bool (true: new masks of this kind start with it)} — sets the effect's sliders (all, or the ones it keeps; Amount only if it carries it) → {name, masks, photos, brush}",
+            "{name, id? | ids?: [maskId] | all?: bool, photos?: \"selected\" (also the masks of the same names on the other selected photos, one undo step), remember?: bool (true: new masks of this kind start with it)} — sets the effect's sliders and its Color Mixer and Amount when carried → {name, masks, photos, brush}",
             has_active,
             apply_effect
         ),
@@ -614,7 +678,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Mask Effect",
             [],
             None,
-            "{name, id?, group?, fields?: \"all\" (default) | \"changed\" | [slider], amount?: bool (carry Amount), brush?: {size, feather, flow, density, auto_mask}} — the selected mask's sliders as an effect preset (replaces one of that name), saved with the library",
+            "{name, id?, group?, fields?: \"all\" (default) | \"changed\" | [slider|mixer], amount?: bool (carry Amount), brush?: {size, feather, flow, density, auto_mask}} — the selected mask's sliders as an effect preset (replaces one of that name), saved with the library",
             has_active,
             save_effect
         ),
@@ -663,7 +727,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Mask Effects",
             [],
             None,
-            "{path | paths: [file or folder], group?, dryRun?} — Lightroom Classic local adjustment presets (.lrtemplate), Camera Raw local correction presets (.xmp), .lceffect files and .zip bundles of these; folders and Lightroom's divider presets (\"10 ----- DETAIL ----- 10\") become groups; same-named effects are replaced → {imported: [{name, group, file, unmapped}], dividers: [{name, group, file}], failed: [[file, error]]}",
+            "{path | paths: [file or folder], group?, dryRun?} — Lightroom Classic local adjustment presets (.lrtemplate), Camera Raw local correction presets (.xmp), .lceffect files and .zip bundles of these; folders and Lightroom's divider presets (\"10 ----- DETAIL ----- 10\") become groups; same-named effects are replaced → {imported: [{name, group, file, unmapped}], dividers: [{name, group, file}], failed: [[file, error]], notSaved?: error (the effects were added but not written to disk yet)}",
             always,
             files::import_effects
         ),
@@ -749,6 +813,23 @@ mod tests {
             names,
             vec![("".to_string(), vec!["3 a", "Burn"]), ("Detail".to_string(), vec!["11 a", "12 b"]), ("Retouch".to_string(), vec!["20 r"]),]
         );
+    }
+
+    #[test]
+    fn normalized_moves_grain_kept_aside_by_older_imports_into_the_slider() {
+        for key in ["grain", "LocalGrain"] {
+            let mut extra = Map::new();
+            extra.insert(key.into(), json!(0.25));
+            extra.insert("pointColors".into(), json!([1]));
+            let e = MaskEffect { extra: extra.clone(), ..Default::default() }.normalized();
+            assert_eq!(e.adjust.grain, 25.0, "{key}");
+            assert!(!e.extra.contains_key(key) && e.extra.contains_key("pointColors"), "{key}");
+            // an explicit field list gets it too; a grain already in the slider wins
+            let e = MaskEffect { extra: extra.clone(), fields: vec!["exposure".into()], ..Default::default() }.normalized();
+            assert_eq!((e.fields.as_slice(), e.adjust.grain), (["exposure".to_string(), "grain".into()].as_slice(), 25.0));
+            let own = MaskEffect { adjust: LocalAdjustments { grain: 10.0, ..Default::default() }, extra, ..Default::default() }.normalized();
+            assert_eq!(own.adjust.grain, 10.0);
+        }
     }
 
     #[test]

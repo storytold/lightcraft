@@ -151,5 +151,7 @@ pub(super) fn make_gpu(cpu: &lightcraft_denoise::runtime::CpuRunner, path: &Path
     if got.len() != want.len() || !got.iter().all(|v| v.is_finite()) || worst > GPU_AGREE {
         return Err(format!("its answer on the check tile is not the CPU's (off by {worst:.1e} of the largest value): not used"));
     }
-    Ok(GpuSide { adapter: runner.adapter(), runner: Box::new(runner), card_ms, cpu_ms })
+    let adapter = runner.adapter();
+    log::info!("denoise: {adapter} runs a tile in {card_ms:.0} ms, the CPU in {cpu_ms:.0} ms");
+    Ok(GpuSide { adapter, runner: Box::new(runner), card_ms, cpu_ms })
 }

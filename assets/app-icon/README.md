@@ -35,7 +35,7 @@ vectorised. `lightcraft.svg` here is the canonical artwork. Licence:
 | `lightcraft.icns` | macOS bundle icon (`CFBundleIconFile`) |
 | `lightcraft.ico` | Windows icon, 16-256 px, embedded in `lightcraft.exe` by `apps/lightcraft/build.rs` |
 | `hicolor/<n>x<n>/apps/ai.storyteller.lightcraft.png` | Linux icon theme, 16-512 px; the 256 px one is also the runtime window icon on Windows and Linux |
-| `hicolor/scalable/apps/ai.storyteller.lightcraft.svg` | Linux scalable icon (the small SVG) |
+| `hicolor/scalable/apps/ai.storyteller.lightcraft.svg` | Linux scalable icon (wraps the 512 px render because QtSvg drops the small trace's ink path) |
 
 The app id is `ai.storyteller.lightcraft`: the Wayland app id, the `.desktop` file
 (`packaging/linux/ai.storyteller.lightcraft.desktop`, `Icon=ai.storyteller.lightcraft`) and the hicolor icon
@@ -44,7 +44,7 @@ and the `.desktop` file into `applications/`.
 
 ## Regenerate
 
-Edit `lightcraft.svg` (or `lightcraft-small.svg`), then run `packaging/icons.sh` (needs `resvg`; `iconutil`
+Edit `lightcraft.svg`, then run `packaging/icons.sh` (needs `resvg`; `iconutil`
 on macOS for the `.icns`; the `.ico` is packed by `cargo xtask ico`). Every output is committed.
 
 ## Nightly channel

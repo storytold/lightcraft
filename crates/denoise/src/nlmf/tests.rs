@@ -218,7 +218,7 @@ fn a_narrow_overlap_cleans_as_well_as_a_wide_one() {
     let noisy: Vec<f32> = truth.iter().zip(&g).map(|(&v, &n)| v + n * 3f32.sqrt() * (a * v + b).sqrt()).collect();
     let runner = NlmfRunner { net, noise: Some((a, b)) };
     let run = |overlap: usize| {
-        let p = Params { tile: 128, overlap, gain: crate::manifest::Gain::None, clip: None, parallel: 1 };
+        let p = Params { tile: 128, overlap, gain: crate::manifest::Gain::None, clip: None, protect_saturated: true, parallel: 1 };
         let t = std::time::Instant::now();
         let out = denoise_bayer(&noisy, w, h, Layout { dx: 0, dy: 0 }, &runner, &p, &Control::default()).unwrap();
         (out, t.elapsed())

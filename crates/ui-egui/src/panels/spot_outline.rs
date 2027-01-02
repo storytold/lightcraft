@@ -11,12 +11,21 @@ use egui::Pos2;
 const SAMPLES: (f32, f32) = (24.0, 128.0);
 
 /// Whether a pointer at `q` adds a point to a stroke whose last stored point is `last`, in screen points, for a brush
-/// of radius `r`. A point comes every `r / 4` (at least 2 points), like the mask brush's dabs, so a held or slowly
-/// dragged pointer stores nothing more. On release (`end`) the stroke only has to reach `q` within `r / 8`.
+/// of radius `r`. The usual movement threshold is `r / 4` with a floor of 2 points, capped at `r / 2` to retain
+/// turns with small brushes. On release (`end`) the threshold is `r / 8`. A held pointer never adds a point.
 pub fn adds_point(last: Pos2, q: Pos2, r: f32, end: bool) -> bool {
     let d = last.distance(q);
-    let min = if end { r / 8.0 } else { (r / 4.0).max(2.0) };
-    d.is_finite() && d > 0.0 && d >= min
+    let min = if end { r / 8.0 } else { (r / 4.0).max(2.0).min(r / 2.0) };
+    r.is_finite() && r > 0.0 && d.is_finite() && d > 0.0 && d >= min
+}
+
+/// Interpolate a pointer segment from `last` to `q` with a target spacing of `r / 2`, including subpixel spacing.
+/// A move within `r / 2` is `q` alone. The step cap bounds the work for very long synthetic moves.
+pub fn stroke_to(last: Pos2, q: Pos2, r: f32) -> impl Iterator<Item = Pos2> {
+    // far more than any screen needs: automation can send any coordinates
+    const MAX_STEPS: f32 = 4096.0;
+    let steps = (last.distance(q) / (r / 2.0)).ceil().clamp(1.0, MAX_STEPS) as usize;
+    (1..=steps).map(move |k| last.lerp(q, k as f32 / steps as f32))
 }
 
 /// The distance from `q` to the nearest of `centres`, when it is within `r` (the stroke can be grabbed there).
@@ -277,9 +286,12 @@ mod tests {
         assert!(!adds_point(last, last, r, false), "stationary");
         assert!(!adds_point(last, at(9.0), r, false), "closer than r/4");
         assert!(adds_point(last, at(10.0), r, false));
-        // a small brush still needs 2 points of movement
+        // the two-point floor applies only down to a radius of four points
         assert!(!adds_point(last, at(1.5), 4.0, false));
         assert!(adds_point(last, at(2.0), 4.0, false));
+        assert!(!adds_point(last, at(0.375), 1.0, false));
+        assert!(adds_point(last, at(0.5), 1.0, false));
+        assert!(!adds_point(last, at(2.0), 0.0, false));
         // the release reaches where the pointer is once it moved r/8
         assert!(!adds_point(last, at(4.9), r, true));
         assert!(adds_point(last, at(5.0), r, true));

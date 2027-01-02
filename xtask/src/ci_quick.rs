@@ -10,7 +10,9 @@
 //! - heif when `lightcraft-codecs` changed (or the workspace files, which pin craft-heif);
 //! - parity when the tracker docs, a command/control crate, or a file's path changed (renames and
 //!   deletions: the tracker cites paths);
-//! - the wasm check of the changed packages that must build for wasm32.
+//! - the wasm check of the changed packages that must build for wasm32;
+//! - gpu-software (the GPU tests on a software adapter, when it is the only one) when
+//!   `lightcraft-gpu` changed.
 //!
 //! A file outside any package that a crate compiles in (`include_str!` of `docs/whats-new.md`,
 //! fonts and camera profiles under `assets/`, ...) counts as a change to that crate (`EMBEDDED`).
@@ -29,11 +31,14 @@ const WORKSPACE_WIDE_DIRS: &[&str] = &[".cargo/"];
 const PARITY_PACKAGES: &[&str] = &["lightcraft-engine", "lightcraft-develop", "lightcraft-ui-egui", "lightcraft-cli"];
 const PARITY_DOCS: &[&str] = &["docs/parity-checklist.md", "docs/gaps.md"];
 const HEIF_PACKAGES: &[&str] = &["lightcraft-codecs"];
+/// The package whose tests the `gpu-software` step runs.
+pub const GPU_PACKAGE: &str = "lightcraft-gpu";
 /// Files outside a package's directory that it compiles in (`include_str!` / `include_bytes!`,
 /// a build script's `rerun-if-changed`): a change to one counts as a change to those packages.
 /// An entry ending in `/` covers the directory. `embedded_files_are_mapped` keeps this complete.
 const EMBEDDED: &[(&str, &[&str])] = &[
     ("assets/app-icon/", &["lightcraft", "lightcraft-ui-egui"]),
+    ("assets/camera-looks/", &["lightcraft-engine"]),
     ("assets/camera-profiles/", &["lightcraft-engine"]),
     ("assets/camera-tone/", &["lightcraft-engine"]),
     ("assets/fonts/", &["lightcraft-engine", "lightcraft-ui-egui"]),
@@ -42,6 +47,7 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("packaging/linux/flatpak/", &["lightcraft-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lightcraft-raw"]),
     ("docs/raf-corpus.sha256", &["lightcraft-raw"]),
+    ("docs/xmp-interop.md", &["lightcraft-engine"]),
     ("xtask/src/raw_samples.rs", &["lightcraft-raw"]),
     ("crates/ui-egui/src/menus.rs", &["xtask"]),
     ("crates/ui-egui/src/menus/", &["xtask"]),
@@ -78,6 +84,12 @@ impl Plan {
     /// Whether anything compiled changed (otherwise clippy and the tests are skipped).
     pub fn rust(&self) -> bool {
         self.workspace_wide || !self.packages.is_empty()
+    }
+
+    /// Whether the `gpu-software` step applies: [`GPU_PACKAGE`] changed (not one it depends on:
+    /// like the test step, `--quick` leaves dependents to the full `ci`), or everything is tested.
+    pub fn gpu(&self) -> bool {
+        self.workspace_wide || self.packages.contains(GPU_PACKAGE)
     }
 }
 
@@ -150,6 +162,16 @@ fn parse_paths_z(out: &str) -> impl Iterator<Item = Changed> + '_ {
 /// The files changed since the merge base with `base` (default `origin/main`, else `main`):
 /// committed, staged, unstaged and untracked. Returns the base description and the files.
 pub fn changed_files(root: &Path, base: Option<&str>) -> Result<(String, Vec<Changed>), String> {
+    changes(root, base, true)
+}
+
+/// [`changed_files`] without the untracked files: what CI's `--affected` compares, where anything
+/// untracked was made by the job (a checkout of another repository, generated files), not changed.
+pub fn tracked_changes(root: &Path, base: Option<&str>) -> Result<(String, Vec<Changed>), String> {
+    changes(root, base, false)
+}
+
+fn changes(root: &Path, base: Option<&str>, untracked: bool) -> Result<(String, Vec<Changed>), String> {
     let base = match base {
         Some(b) => b.to_owned(),
         None => ["origin/main", "main"]
@@ -160,7 +182,9 @@ pub fn changed_files(root: &Path, base: Option<&str>) -> Result<(String, Vec<Cha
     };
     let merge_base = git(root, &["merge-base", "HEAD", &base])?.trim().to_owned();
     let mut files = parse_name_status(&git(root, &["diff", "--name-status", "-z", "-M", &merge_base])?);
-    files.extend(parse_paths_z(&git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?));
+    if untracked {
+        files.extend(parse_paths_z(&git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?));
+    }
     let short: String = merge_base.chars().take(10).collect();
     Ok((format!("{base} (merge base {short})"), files))
 }
@@ -196,6 +220,8 @@ mod tests {
             ("lightcraft-codecs", "crates/codecs"),
             ("lightcraft-engine", "crates/engine"),
             ("lightcraft-cli", "apps/lightcraft-cli"),
+            ("lightcraft-gpu", "crates/gpu"),
+            ("lightcraft-pipeline", "crates/pipeline"),
             ("xtask", "xtask"),
             ("lightcraft-raw-nested", "crates/raw/nested"),
         ]
@@ -229,6 +255,15 @@ mod tests {
         assert!(p.parity && !p.heif);
         let p = plan(&[Changed { path: "crates/raw/src/old.rs".into(), gone: true }], &pkgs(), "b".into());
         assert!(p.parity, "a removed path may be cited by the tracker");
+    }
+
+    #[test]
+    fn the_gpu_software_run_follows_the_gpu_crate_only() {
+        assert!(plan(&[ch("crates/gpu/src/ctx.rs")], &pkgs(), "b".into()).gpu());
+        assert!(plan(&[ch("Cargo.lock")], &pkgs(), "b".into()).gpu(), "workspace-wide");
+        assert!(!plan(&[ch("crates/engine/src/lib.rs")], &pkgs(), "b".into()).gpu(), "a dependent is not tested");
+        assert!(!plan(&[ch("crates/pipeline/src/lib.rs")], &pkgs(), "b".into()).gpu(), "nor a dependency");
+        assert!(!plan(&[ch("docs/gpu-pipeline.md")], &pkgs(), "b".into()).gpu());
     }
 
     #[test]
@@ -296,7 +331,7 @@ mod tests {
                 }
             }
         }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask is in the workspace").to_path_buf();
+        let root = crate::root();
         // `a/b/../c` -> `a/c`, relative to the root; None outside it
         let normalize = |p: &Path| -> Option<String> {
             let mut parts: Vec<String> = Vec::new();
