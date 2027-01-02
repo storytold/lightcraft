@@ -281,7 +281,7 @@
   before, a group the copy had left out was silently skipped.
 - A crop pasted, pasted from the previous photo, synced or carried by Auto Sync onto a photo of another shape keeps its
   aspect ratio, angle and relative size instead of being stretched, and stays centred where it was as far as the photo
-  allows (a straightened crop off the centre can move in to stay inside the turned photo). A locked ratio such as 3:2
+  allows (one that would stick out moves in only from that side, to the edge). A locked ratio such as 3:2
   is kept even when it crops nothing on the copied photo; an Original lock takes the new photo's own shape. On a photo
   of the same shape the crop is pasted as it is. Presets apply their crop as stored. Auto Sync carries a new crop
   rectangle or angle as the two together, refitted the same way except on a photo with an aspect lock of its own

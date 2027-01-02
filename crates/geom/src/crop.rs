@@ -253,7 +253,24 @@ impl CropGeometry {
         let k = k.max(least.min(1.0));
         let c = self.rect.center();
         let rect = Rect::from_center(Point::new(c.x * tw, c.y * th), t.width() * k, t.height() * k);
-        CropGeometry { rect: normalized(rect, tw, th), angle: self.angle }.constrained(tw, th)
+        CropGeometry { rect: normalized(rect, tw, th), angle: self.angle }.moved_inside(tw, th).constrained(tw, th)
+    }
+
+    /// This crop moved the shortest way that puts it inside the rotated image, so only along an image side it sticks
+    /// out of. One too large to fit is centred on that axis, and still sticks out.
+    fn moved_inside(&self, w: f64, h: f64) -> CropGeometry {
+        if self.is_within_image(w, h) {
+            return *self;
+        }
+        let r = self.rect_px(w, h);
+        let (mid, turn) = (Point::new(w / 2.0, h / 2.0), self.angle.to_radians());
+        let (s, c) = (turn.sin().abs(), turn.cos().abs());
+        // half the crop's extent along each image side, which its centre keeps from the edges
+        let (hx, hy) = ((r.width() * c + r.height() * s) / 2.0, (r.width() * s + r.height() * c) / 2.0);
+        let keep = |v: f64, half: f64, size: f64| v.min(size - half.min(size / 2.0)).max(half.min(size / 2.0));
+        let q = Affine::rotate_about(-turn, mid).apply(r.center());
+        let q = Affine::rotate_about(turn, mid).apply(Point::new(keep(q.x, hx, w), keep(q.y, hy, h)));
+        CropGeometry { rect: normalized(Rect::from_center(q, r.width(), r.height()), w, h), angle: self.angle }
     }
 
     /// The largest scale, at most 1, at which this crop shrunk about its own centre lies inside the
@@ -707,7 +724,32 @@ mod tests {
         assert_eq!(t.angle, 20.0);
         assert!((t.rect_px(400.0, 600.0).aspect() - 1.0).abs() < 1e-9, "{:?}", t.rect);
         assert!(t.is_within_image(400.0, 600.0), "{:?}", t.rect);
-        assert!(near(t.rect, [0.08125, 0.3, 0.68125, 0.7]), "{:?}", t.rect);
+        let x = t.rect.center().x;
+        assert!(x > c.rect.center().x && x < 0.5, "moved in, not to the middle: {:?}", t.rect);
+    }
+
+    /// A crop that sticks out on one side moves only there, and only up to the edge.
+    #[test]
+    fn refit_moves_a_crop_only_on_the_side_it_sticks_out_of() {
+        let (from, to) = ((600.0, 400.0), (400.0, 600.0));
+        let center = |c: CropGeometry, (w, h): (f64, f64)| {
+            let back = Affine::rotate_about(-c.angle.to_radians(), Point::new(w / 2.0, h / 2.0));
+            back.apply(c.rect_px(w, h).center())
+        };
+        // a square against the top left corner
+        let c = CropGeometry { rect: Rect::new(0.0, 0.0, 0.5, 0.75), angle: 0.0 };
+        let t = c.refit(from, to, RefitShape::Free);
+        assert_eq!(t.rect.x0, 0.0);
+        assert!((t.rect.center().y - c.rect.center().y).abs() < 1e-9, "{t:?}");
+        // the same on a turned photo, along its own sides
+        let c = CropGeometry { rect: Rect::new(0.1, 0.2, 0.5, 0.8), angle: 8.0 };
+        let t = c.refit(from, to, RefitShape::Free);
+        let wanted = CropGeometry { rect: Rect::from_center(c.rect.center(), t.rect.width(), t.rect.height()), angle: 8.0 };
+        assert!(!wanted.is_within_image(to.0, to.1) && t.is_within_image(to.0, to.1), "{t:?}");
+        let (was, now) = (center(wanted, to), center(t, to));
+        assert!(now.x > was.x && (now.y - was.y).abs() < 1e-6, "{was:?} {now:?}");
+        let nearer = CropGeometry { rect: t.rect.translate(Vec2::new(-0.5 / to.0, 0.0)), angle: 8.0 };
+        assert!(!nearer.is_within_image(to.0, to.1), "it stops at the edge: {t:?}");
     }
 
     #[test]
