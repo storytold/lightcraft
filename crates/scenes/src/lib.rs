@@ -73,13 +73,13 @@ impl Scene {
     /// Render fitting within `max_edge` on the long side (at most the scene's own size).
     pub fn render_fit(&self, max_edge: usize) -> Rgb32f {
         let (w, h) = self.fit(max_edge);
-        self.render(w, h)
+        paint::render_fitted(self.kind, self.seed, w, h, true)
     }
 
     /// [`Scene::render_fit`] on the calling thread alone, without rayon (the same pixels).
     pub fn render_fit_serial(&self, max_edge: usize) -> Rgb32f {
         let (w, h) = self.fit(max_edge);
-        paint::render_serial(self.kind, self.seed, w, h)
+        paint::render_fitted(self.kind, self.seed, w, h, false)
     }
 
     fn fit(&self, max_edge: usize) -> (usize, usize) {
@@ -240,7 +240,7 @@ mod tests {
                 assert_eq!(s.render_fit_serial(edge), s.render_fit(edge), "{} at {edge}", s.name);
             }
         }
-        assert!(paint::render_serial(Kind::Dunes, 1, 0, 5).data.is_empty());
+        assert!(paint::render_fitted(Kind::Dunes, 1, 0, 5, false).data.is_empty());
         assert!(demo_library()[0].render(0, 0).data.is_empty());
     }
 
