@@ -1173,7 +1173,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         decimals: 0,
         track: Track::Plain,
     };
-    let enabled = colored && app.ui.mask_overlay;
+    let enabled = colored && (app.ui.mask_overlay || app.ui.mask_overlay_all);
     // Keep the original row geometry and each interactive response ID. Separate SDK
     // slider/number controls retain the existing track and exact-entry locators.
     let w = ui.available_width();
@@ -1263,7 +1263,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         out.events.committed().is_some()
     };
     if real && ui.is_enabled() && all_changed {
-        app.ui.mask_overlay_all = !all;
+        let _ = app.run("view.maskOverlayAll", json!({}));
     }
     let mut pins = app.ui.mask_pins;
     let changed = {
