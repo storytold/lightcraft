@@ -466,9 +466,12 @@ impl PartFile {
         };
         // held open meanwhile, so it's this file that is looked at, whatever the name holds by then
         let file = std::fs::File::open(&self.part).map_err(failed)?;
+        // as written, before another program can write into it under its name
+        let written = FileStamp::of(&file);
         give(&self.part, &self.target).map_err(failed)?;
         self.done = true;
-        Ok(FileStamp::of(&file))
+        // some volumes number a file anew when it is renamed
+        Ok(FileStamp { id: FileStamp::of(&file).id, ..written })
     }
 }
 
@@ -496,12 +499,31 @@ impl FileStamp {
         FileStamp { id, len: meta.as_ref().map_or(0, std::fs::Metadata::len), modified: meta.and_then(|m| m.modified().ok()) }
     }
 
-    /// Whether the file at `path` is still this one, unchanged. One that can't be told is not.
-    fn is_at(&self, path: &Path) -> bool {
-        self.id.is_some()
-            && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
-            && std::fs::File::open(path).is_ok_and(|f| FileStamp::of(&f) == *self)
+    /// What is at `path` now. On a volume without file numbers the length and the time tell.
+    fn look(&self, path: &Path) -> Found {
+        let unknown = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { Found::Nothing } else { Found::Unknown(e) };
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if !m.is_file() => return Found::Other,
+            Ok(_) => {}
+            Err(e) => return unknown(e),
+        }
+        match std::fs::File::open(path) {
+            Ok(f) if (self.id.is_some() || self.modified.is_some()) && FileStamp::of(&f) == *self => Found::Same,
+            Ok(_) => Found::Other,
+            Err(e) => unknown(e),
+        }
     }
+}
+
+/// What [`FileStamp::look`] finds at a name.
+enum Found {
+    /// The file this export wrote, unchanged.
+    Same,
+    /// Another file, or this one changed.
+    Other,
+    Nothing,
+    /// It couldn't be looked at.
+    Unknown(std::io::Error),
 }
 
 impl Drop for PartFile {
@@ -794,27 +816,24 @@ pub(crate) fn commit_all(parts: Vec<PartFile>, guard: &OriginalGuard, ops: &File
     for (target, stamp, kept) in named.into_iter().rev() {
         let prev = prev_name(&target);
         // a file someone else already removed counts as removed, one someone else saved there stays
-        let gone = std::fs::symlink_metadata(&target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if !gone && !stamp.is_at(&target) {
-            error.push_str(&format!("; and {} was changed or replaced meanwhile, so it was left as it is", target.display()));
+        let left = match stamp.look(&target) {
+            Found::Same => match (ops.remove)(&target) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Some(format!("{} from this export could not be removed: {e}", target.display()))
+                }
+                _ => None,
+            },
+            Found::Nothing => None,
+            Found::Other => Some(format!("{} was changed or replaced meanwhile, so it was left as it is", target.display())),
+            Found::Unknown(e) => Some(format!("{} could not be checked, so it was left as it is: {e}", target.display())),
+        };
+        if let Some(left) = left {
+            error.push_str(&format!("; and {left}"));
             if kept {
                 error.push_str(&format!(" (what this export replaced is at {})", prev.display()));
             }
-            continue;
-        }
-        match (ops.remove)(&target) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                error.push_str(&format!("; and {} from this export could not be removed: {e}", target.display()));
-                if kept {
-                    error.push_str(&format!(" (what it replaced is at {})", prev.display()));
-                }
-            }
-            _ if kept => {
-                if let Err(back) = put_back(&prev, &target) {
-                    error.push_str(&back);
-                }
-            }
-            _ => {}
+        } else if kept && let Err(back) = put_back(&prev, &target) {
+            error.push_str(&back);
         }
     }
     Err(error)

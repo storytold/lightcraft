@@ -485,6 +485,43 @@ mod tests {
             assert!(!page(3).exists() && !prev(2).exists());
             std::fs::remove_file(prev(1)).unwrap();
         }
+        // another program writes into page 1 the moment it has its name
+        std::fs::write(page(1), b"old 1").unwrap();
+        let give = |from: &Path, to: &Path| {
+            if to == page(3) {
+                return Err(std::io::Error::other("refused"));
+            }
+            crate::slideshow_export::fs_give(from, to)?;
+            if to == page(1) { std::fs::write(to, b"longer") } else { Ok(()) }
+        };
+        let err = commit_all(staged(), &guard, &FileOps { give: &give, ..FileOps::REAL }).unwrap_err();
+        assert!(err.contains("Proofs-001.jpg was changed or replaced meanwhile"), "{err}");
+        assert_eq!(std::fs::read(page(1)).unwrap(), b"longer");
+        std::fs::remove_file(prev(1)).unwrap();
+        // a page that can't be looked at stays, and the error doesn't say that it was changed
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m: u32| std::fs::set_permissions(page(1), std::fs::Permissions::from_mode(m)).unwrap();
+            std::fs::write(page(1), b"old 1").unwrap();
+            let readable = std::cell::Cell::new(false);
+            let give = |from: &Path, to: &Path| {
+                if to == page(3) {
+                    mode(0);
+                    readable.set(std::fs::File::open(page(1)).is_ok());
+                    return Err(std::io::Error::other("refused"));
+                }
+                crate::slideshow_export::fs_give(from, to)
+            };
+            let err = commit_all(staged(), &guard, &FileOps { give: &give, ..FileOps::REAL }).unwrap_err();
+            // root reads it anyway
+            if !readable.get() {
+                assert!(err.contains("Proofs-001.jpg could not be checked") && !err.contains("changed or replaced"), "{err}");
+                mode(0o644);
+                assert_eq!(std::fs::read(page(1)).unwrap(), b"new");
+                std::fs::remove_file(prev(1)).unwrap();
+            }
+        }
         // a file saved at page 2's name just before the page would take it: that page fails, and
         // what page 2 replaced can't go back either
         std::fs::write(page(1), b"old 1").unwrap();

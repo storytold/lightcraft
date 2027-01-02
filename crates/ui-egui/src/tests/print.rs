@@ -481,7 +481,7 @@ fn print_to_jpeg_files_picks_a_folder_and_writes_a_file_per_page() {
         picker: Some(Box::new(move |req| {
             requests.lock().unwrap().push(req);
             let (tx, rx) = std::sync::mpsc::channel();
-            tx.send(vec![picked.clone()]).unwrap();
+            tx.send(Ok(vec![picked.clone()])).unwrap();
             Ok(rx)
         })),
         write_shared: Some(Arc::new(|_, _| Ok(()))),
