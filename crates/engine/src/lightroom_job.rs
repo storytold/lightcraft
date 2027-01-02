@@ -1144,6 +1144,34 @@ mod tests {
         assert!(s.catalog.albums().next().is_none());
     }
 
+    /// The sizes of the records the rows of one missing 20 x 10 file make, each row in a batch of its own or all in one.
+    fn sizes_of_rows(orientations: &[&str], one_batch: bool) -> Vec<(u32, u32)> {
+        let rows: Vec<_> = orientations
+            .iter()
+            .zip(1..)
+            .map(|(o, id)| photo(id, "/missing/turned.jpg", &[("orientation", (*o).into()), ("fileWidth", 20.into()), ("fileHeight", 10.into())]))
+            .collect();
+        let mut s = crate::Session::new();
+        let mut import = LightroomImport::begin(&s, start_with_photos(&s, empty_data(), &rows, rows.len())).unwrap();
+        let batches = if one_batch { vec![rows] } else { rows.into_iter().map(|row| vec![row]).collect() };
+        for photos in batches {
+            let b = batch(&s, photos);
+            import.commit(&mut s, b).unwrap();
+        }
+        import.finish(&mut s, true).unwrap();
+        s.catalog.photos().map(|p| (p.width, p.height)).collect()
+    }
+
+    /// The last row of a missing file gives its record's size, whether the rows share a batch or not (#7647).
+    #[test]
+    fn the_last_row_of_a_missing_file_decides_its_upright_size() {
+        for one_batch in [true, false] {
+            for (orientations, expected) in [(["DA", "AB"], (20, 10)), (["AB", "DA"], (10, 20)), (["DA", "DA"], (10, 20)), (["AB", "AB"], (20, 10))] {
+                assert_eq!(sizes_of_rows(&orientations, one_batch), [expected], "{orientations:?}, one batch: {one_batch}");
+            }
+        }
+    }
+
     #[test]
     fn undo_of_many_batches_replays_from_the_log() {
         let (dir, _) = catalog_with_original("undo-many-batches");

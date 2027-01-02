@@ -1958,11 +1958,19 @@ fn has_stored_size(p: &Photo, src: &CatalogPhoto) -> bool {
         && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight"))
 }
 
-/// Whether `p` is a record to turn: one made from its catalog row alone (in `made`), or a virtual copy of one. A file
-/// that was read gave its own size, which the catalog's orientation says nothing about.
-fn is_unturned(p: &Photo, src: &CatalogPhoto, made: [&HashSet<PhotoId>; 2]) -> bool {
+/// Whether the size of `p` is to be turned for `src`'s orientation: `p` is a record made from its catalog row alone (in
+/// `made`), or a virtual copy of one, and its size is not yet the upright one. That is the stored size when the row turns
+/// the photo a quarter, and the stored size turned when a later row of the file does not (an earlier row turned the
+/// record). A file that was read gave its own size, which the catalog's orientation says nothing about.
+fn needs_turn(p: &Photo, src: &CatalogPhoto, made: [&HashSet<PhotoId>; 2]) -> bool {
     let unread = |id| made.iter().any(|set| set.contains(&id));
-    (unread(p.id) || p.copy_of.is_some_and(unread)) && has_stored_size(p, src)
+    if p.width == p.height || !(unread(p.id) || p.copy_of.is_some_and(unread)) {
+        return false;
+    }
+    let size = (i64::from(p.width), i64::from(p.height));
+    let stored = (number(&src.image, "fileWidth"), number(&src.image, "fileHeight"));
+    let turns = crop_frame(src).is_some_and(|f| f.orientation.swaps_axes());
+    size == if turns { stored } else { (stored.1, stored.0) }
 }
 
 fn turn_sizes(ops: &mut [Op], turned: &HashSet<PhotoId>) {
@@ -1975,8 +1983,8 @@ fn turn_sizes(ops: &mut [Op], turned: &HashSet<PhotoId>) {
     }
 }
 
-fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) {
-    if before.kind != p.kind || before.import_look != p.import_look {
+fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool, turn: bool) {
+    if turn || before.kind != p.kind || before.import_look != p.import_look {
         // Repair older imports with existing reversible operations. Removing just the
         // record leaves album/stack membership intact; the enclosing batch is atomic.
         let mut repaired = before.clone();
@@ -2109,7 +2117,7 @@ impl LightroomApply {
         let mut by_path = HashMap::new();
         let mut ids = HashMap::new();
         let mut indexed_photos = BTreeMap::new();
-        // new records still holding the catalog's stored size of a quarter-turned file
+        // records whose size is to be turned when the batch is committed (see `needs_turn`)
         let mut turned = HashSet::new();
         let mut made = HashSet::new();
         let mut ops = Vec::new();
@@ -2315,7 +2323,13 @@ impl LightroomApply {
             kept_own_profile.insert(p.id, kept);
             let from_row = offline && existing_id.is_none() && master == 0;
             made.extend(from_row.then_some(p.id));
-            turned.extend(is_unturned(&p, src, [&made, &self.rows.made]).then_some(p.id));
+            // (the last row of a record decides: an earlier row's turn is undone when a later row of it needs none)
+            let turn = needs_turn(&p, src, [&made, &self.rows.made]);
+            if turn {
+                turned.insert(p.id);
+            } else {
+                turned.remove(&p.id);
+            }
             s.pin_import_denoisers(&mut p, &mut default_denoiser);
             // Missing files bypass normal-file preparation, including its Local promotion.
             // Import still joins the library, and a virtual copy must inherit that membership.
@@ -2350,7 +2364,7 @@ impl LightroomApply {
                 let before = earlier.map_or(stored, Arc::new);
                 let promoted = was_local && promoted.insert(p.id);
                 imported += usize::from(promoted);
-                stage_existing(&mut ops, &before, &p, promoted);
+                stage_existing(&mut ops, &before, &p, promoted, turn);
             } else {
                 // (a record an earlier row of this import added is replaced, not counted again)
                 imported += usize::from(added.add(&mut ops, p, repeated.then_some(start).flatten(), offline));
