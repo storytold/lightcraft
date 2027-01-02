@@ -25,7 +25,7 @@ fn model_json(m: &aidefringe::Manifest) -> Value {
 fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "aiDefringe.toggle";
     let id = photo(s, p, C)?;
-    let mut d = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
+    let d = s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?;
     let on = match p.get("enabled") {
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "`enabled` must be true or false"))?,
         None => !d.optics.ai_defringe_enabled(),
@@ -48,10 +48,11 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the photo has an invalid AI Defringe amount"));
     }
     if d.optics.ai_defringe != amount || d.optics.ai_defringe_on != Some(on) {
-        s.end_interaction()?;
-        d.optics.ai_defringe = amount;
-        d.optics.ai_defringe_on = Some(on);
-        let op = s.develop_op(id, d, "AI Defringe").ok_or_else(|| bad(C, "no such photo"))?;
+        s.end_interaction_on(id)?;
+        let mut settings = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
+        settings.optics.ai_defringe = amount;
+        settings.optics.ai_defringe_on = Some(on);
+        let op = s.develop_op(id, settings, "AI Defringe").ok_or_else(|| bad(C, "no such photo"))?;
         s.commit("AI Defringe", op)?;
     }
     Ok(json!({"id": id.0, "enabled": on, "amount": amount}))

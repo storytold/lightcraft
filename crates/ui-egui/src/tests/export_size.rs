@@ -10,10 +10,29 @@ use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(60);
 
-fn dialog() -> Headless {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+/// A library of three photos of `w` by `h` pixels imported from `dir`. They are small: a demo photo is generated at its
+/// full size for an export, which takes longer than a slow machine's wait, in every test process. Patterned, so that
+/// quality shows in the size.
+fn small_photos(dir: &std::path::Path, w: usize, h: usize) -> lightcraft_engine::Session {
+    let files = ["a.png", "b.png", "c.png"].map(|name| dir.join(name));
+    for (file, shade) in files.iter().zip([40u8, 120, 200]) {
+        let image =
+            lightcraft_raster::Rgba8::from_fn(w, h, |x, y| [shade.wrapping_add(((x * 37 + y * 91) % 64) as u8), (x * 4) as u8, (y * 6) as u8, 255]);
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
+        std::fs::write(file, png).unwrap();
+    }
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": files})).unwrap();
+    session
+}
+
+/// The Export dialog on one photo in `dir`.
+fn dialog(dir: &std::path::Path) -> Headless {
+    let app = LightcraftApp::new(small_photos(dir, 60, 40), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1300.0], 1.0);
     h.settle(T);
+    let first = h.app.session.visible().first().expect("a photo").0;
+    h.app.run("library.select", json!({"ids": [first]})).unwrap();
     let r = h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -35,7 +54,8 @@ fn set(h: &mut Headless, change: impl FnOnce(&mut lightcraft_engine::export::Exp
 /// the file's name and place leave it alone.
 #[test]
 fn the_size_follows_the_settings_that_change_it() {
-    let mut h = dialog();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dialog(dir.path());
     let first = bytes(&mut h);
     assert!(crate::control::widget_rect(&h.app, "label:exportFileSize").is_some());
     set(&mut h, |o| o.naming = "{name}-web".into());
@@ -48,7 +68,8 @@ fn the_size_follows_the_settings_that_change_it() {
 /// An estimate there was no memory for is tried again, and its size takes the place of the refusal.
 #[test]
 fn a_retry_replaces_the_refusal_with_a_size() {
-    let mut h = dialog();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dialog(dir.path());
     let first = bytes(&mut h);
     h.app.export_size.refuse();
     h.step();
@@ -59,7 +80,8 @@ fn a_retry_replaces_the_refusal_with_a_size() {
 /// Memory that doesn't come free is not waited for forever.
 #[test]
 fn an_estimate_there_is_never_memory_for_stops_being_tried() {
-    let mut h = dialog();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dialog(dir.path());
     bytes(&mut h);
     h.app.export_size.refuse();
     assert!(h.app.export_size.retries_pending());
@@ -72,7 +94,8 @@ fn an_estimate_there_is_never_memory_for_stops_being_tried() {
 /// Changes to other photos, such as background work makes all the time, leave the size alone.
 #[test]
 fn only_a_change_to_the_exported_photos_starts_over() {
-    let mut h = dialog();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dialog(dir.path());
     bytes(&mut h);
     let exported = h.app.session.active().unwrap();
     let other = h.app.session.visible().iter().copied().find(|id| *id != exported).unwrap();
@@ -88,7 +111,8 @@ fn only_a_change_to_the_exported_photos_starts_over() {
 /// there. Returns the dialog and the bytes of an original.
 fn two_originals(dir: &std::path::Path, on_disk: &[&str], online_only: fn(&std::path::Path) -> bool) -> (Headless, Vec<u8>) {
     std::fs::create_dir_all(dir).unwrap();
-    let mut session = lightcraft_engine::Session::with_demo().with_fs();
+    // (past the 2560 pixels of a preview: a smaller export is made from the copy in memory and reads no file)
+    let mut session = small_photos(dir, 2600, 1700);
     session.media.online_only = online_only;
     let ids: Vec<lightcraft_catalog::PhotoId> = session.visible().iter().copied().take(2).collect();
     let jpeg = lightcraft_engine::export::export_photo(&mut session, ids[0], &Default::default(), 1).unwrap().bytes;
@@ -110,6 +134,8 @@ fn two_originals(dir: &std::path::Path, on_disk: &[&str], online_only: fn(&std::
     let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1300.0], 1.0);
     h.settle(T);
+    // (the batch is sampled in grid order: `one.jpg` first, however the imported photos' dates tie)
+    h.app.run("library.sort", json!({"key": "fileName", "ascending": true})).unwrap();
     h.app.run("library.select", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
     h.app.run("dialog.export", json!({})).unwrap();
     (h, jpeg)
@@ -148,7 +174,8 @@ fn a_downloaded_original_gets_its_size() {
 /// A render can't be stopped once begun, so the next estimate waits for it rather than encode beside it.
 #[test]
 fn an_estimate_waits_for_the_stopped_one() {
-    let mut h = dialog();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dialog(dir.path());
     bytes(&mut h);
     let stopped = h.app.export_size.occupy();
     set(&mut h, |o| o.quality = 20);
@@ -161,7 +188,8 @@ fn an_estimate_waits_for_the_stopped_one() {
 /// A screen reader gets the reason the tooltip gives.
 #[test]
 fn the_reason_is_read_with_the_size() {
-    let mut h = dialog();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dialog(dir.path());
     set(&mut h, |o| o.format = lightcraft_engine::export::ExportFormat::Original);
     bytes(&mut h);
     h.view.ctx.enable_accesskit();
@@ -183,7 +211,8 @@ fn no_size_reads_as_1024_mb() {
 #[test]
 fn closing_the_dialog_drops_the_estimate() {
     for full_screen in [false, true] {
-        let mut h = dialog();
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = dialog(dir.path());
         bytes(&mut h);
         if full_screen {
             h.app.run("view.fullScreenPreview", json!({})).unwrap();
@@ -195,18 +224,9 @@ fn closing_the_dialog_drops_the_estimate() {
     }
 }
 
-/// The Export dialog on three photos in `dir`, in a grid sorted by file name. They are small: a demo photo is generated at
-/// its full size for an export, which takes minutes of a small machine's time for each that no other test uses.
+/// The Export dialog on three photos in `dir`, in a grid sorted by file name.
 fn batch(dir: &std::path::Path) -> Headless {
-    let files = ["a.png", "b.png", "c.png"].map(|name| dir.join(name));
-    for (file, shade) in files.iter().zip([40, 120, 200]) {
-        let image = lightcraft_raster::Rgba8::filled(60, 40, [shade, 90, 90, 255]);
-        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
-        std::fs::write(file, png).unwrap();
-    }
-    let mut session = lightcraft_engine::Session::new().with_fs();
-    session.execute("library.import", &json!({"paths": files})).unwrap();
-    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let app = LightcraftApp::new(small_photos(dir, 60, 40), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1300.0], 1.0);
     h.settle(T);
     h.app.run("library.sort", json!({"key": "fileName", "ascending": true})).unwrap();
@@ -231,7 +251,8 @@ fn the_order_of_a_batch_is_kept_until_the_grid_changes() {
     h.step();
     let sorted = h.app.export_size.order().unwrap();
     assert!(sorted.iter().eq(first.iter().rev()), "{sorted:?} after {first:?}");
-    let mut h = dialog();
+    let one = tempfile::tempdir().unwrap();
+    let mut h = dialog(one.path());
     bytes(&mut h);
     assert!(h.app.export_size.order().is_none(), "one photo was ordered");
 }

@@ -47,6 +47,53 @@ fn chroma(p: [u8; 4]) -> f32 {
 }
 
 #[test]
+fn a_mask_grade_follows_its_alpha_amount_and_eye() {
+    let src = Rgb32f::filled(W, H, [0.18; 3]);
+    let mut s = left_mask(LocalAdjustments::default());
+    let base = shot(&src, &s);
+    let mask = &mut s.masks[0];
+    mask.grading.global.hue = 35.0;
+    mask.grading.global.sat = 65.0;
+    mask.grading.global.lum = 15.0;
+    let full = shot(&src, &s);
+    let inside = |img: &Rgba8| img.get(W / 4, H / 2);
+    assert_ne!(inside(&base), inside(&full));
+    assert_eq!(full.get(3 * W / 4, H / 2), base.get(3 * W / 4, H / 2));
+
+    let photo_grade = DevelopSettings { grading: s.masks[0].grading, ..Default::default() };
+    let photo = shot(&src, &photo_grade);
+    assert!(inside(&photo).into_iter().zip(inside(&full)).all(|(a, b)| a.abs_diff(b) <= 1));
+
+    s.masks[0].adjust.amount = 50.0;
+    let half = shot(&src, &s);
+    let tint = |img: &Rgba8| chroma(inside(img));
+    assert!(tint(&base) < tint(&half) && tint(&half) < tint(&full));
+
+    s.masks[0].adjust.amount = 0.0;
+    assert_eq!(shot(&src, &s).data, base.data);
+    s.masks[0].adjust.amount = 100.0;
+    s.masks[0].set_section_enabled("grading", false);
+    assert_eq!(shot(&src, &s).data, base.data);
+    s.masks[0].set_section_enabled("grading", true);
+    assert_eq!(shot(&src, &s).data, full.data);
+    s.masks[0].visible = false;
+    assert_eq!(shot(&src, &s).data, base.data);
+}
+
+#[test]
+fn masks_with_the_same_id_keep_separate_grades() {
+    let src = Rgb32f::filled(W, H, [0.18; 3]);
+    let mut s = left_mask(LocalAdjustments::default());
+    s.masks[0].grading.global.lum = 45.0;
+    let expected = shot(&src, &s);
+    let mut other = s.masks[0].clone();
+    other.grading = Default::default();
+    other.components[0].invert = true;
+    s.masks.push(other);
+    assert_eq!(shot(&src, &s).data, expected.data, "the ungraded mask must not take the grade of the first mask");
+}
+
+#[test]
 fn local_clarity_changes_only_the_visible_mask() {
     // Two identical midtone edges, well inside and well outside the mask.
     let src = Rgb32f::from_fn(W, H, |x, _| [if x % (W / 2) < W / 4 { 0.10 } else { 0.28 }; 3]);
@@ -248,6 +295,68 @@ fn sample_of(px: [u8; 4], hue_shift: f64) -> lightcraft_develop::PointColor {
 /// An orange top half and a blue bottom half.
 fn two_colours() -> Rgb32f {
     Rgb32f::from_fn(W, H, |_, y| if y < H / 2 { [0.30, 0.16, 0.05] } else { [0.04, 0.10, 0.40] })
+}
+
+#[test]
+fn masked_hsl_changes_its_band_inside_the_mask_and_obeys_the_eye() {
+    use lightcraft_develop::Process;
+
+    let src = two_colours();
+    for process in [Process::V17, Process::LATEST] {
+        let mut settings = left_mask(LocalAdjustments::default());
+        settings.process = process.version();
+        let plain = shot(&src, &settings);
+        settings.masks[0].mixer.orange.sat = -100.0;
+        let mixed = shot(&src, &settings);
+        let (orange, blue) = (30 * W + 20, 90 * W + 20);
+        let difference = |i: usize| (0..3).map(|c| mixed.data[i][c].abs_diff(plain.data[i][c]) as u32).sum::<u32>();
+        let orange_change = difference(orange);
+        assert!(orange_change > 10 && orange_change > 3 * difference(blue), "{process:?}: {orange_change}");
+        assert_eq!(max_diff(&plain, &mixed, 150, 230), 0);
+        settings.masks[0].set_section_enabled("mixer", false);
+        assert_eq!(shot(&src, &settings).data, plain.data);
+        settings.masks[0].set_section_enabled("mixer", true);
+        assert_eq!(shot(&src, &settings).data, mixed.data);
+        settings.masks[0].visible = false;
+        assert_eq!(shot(&src, &settings).data, plain.data);
+    }
+}
+
+#[test]
+fn masked_hsl_blends_with_amount_and_composes_overlaps_in_order() {
+    let src = two_colours();
+    let (x, y) = (20, 30);
+    let sample = |s: &DevelopSettings| shot(&src, s).get(x, y);
+    let distance = |a: [u8; 4], b: [u8; 4]| (0..3).map(|c| a[c].abs_diff(b[c]) as u32).sum::<u32>();
+    let mut s = left_mask(LocalAdjustments::default());
+    let plain = sample(&s);
+    s.masks[0].mixer.orange.sat = -100.0;
+    let full = sample(&s);
+    s.masks[0].adjust.amount = 50.0;
+    let half = distance(plain, sample(&s));
+    assert!(half > 0 && half < distance(plain, full), "{plain:?} {full:?} {half}");
+    s.masks[0].adjust.amount = 0.0;
+    assert_eq!(sample(&s), plain);
+    s.masks[0].adjust.amount = 100.0;
+
+    let mut feathered = s.clone();
+    feathered.masks[0].components[0].shape = MaskShape::Linear { start: Point::new(0.02, 0.5), end: Point::new(0.15, 0.5) };
+    let feather = distance(plain, sample(&feathered));
+    assert!(feather > 0 && feather < distance(plain, full), "a feathered edge partially applies the mixer");
+
+    s.masks[0].mixer.orange.hue = 100.0;
+    let first_only = sample(&s);
+    let mut second = Mask { id: 2, mixer: Default::default(), ..s.masks[0].clone() };
+    second.mixer.orange.lum = 85.0;
+    s.masks.push(second);
+    let combined = sample(&s);
+    assert_ne!(combined, first_only, "the second mixer also affects the overlap");
+    s.masks.swap(0, 1);
+    assert_ne!(sample(&s), combined, "the overlap composes the two mixers in order");
+    s.masks[1].visible = false;
+    let second_only = sample(&s);
+    assert_ne!(second_only, combined, "hiding the first mask leaves the second one active");
+    assert_ne!(second_only, plain);
 }
 
 #[test]

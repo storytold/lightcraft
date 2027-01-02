@@ -15,7 +15,7 @@
 //! ([`crate::curve_stage`]). It replaces the mixer of V19 and earlier in [`crate::colorops::ColorOps`].
 
 use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab, oklab_from_2020, oklab_to_2020};
-use lightcraft_develop::{DevelopSettings, Process, Treatment};
+use lightcraft_develop::{DevelopSettings, Mixer, Process, Treatment};
 
 use crate::mixer_stage_model as m;
 
@@ -33,6 +33,7 @@ const SLIDERS: usize = 24;
 const LIGHT: [f32; 3] = [0.55, 0.78, 0.92];
 /// The table's chroma levels per lightness level: bright colours reach less chroma, so their levels sit lower.
 const CHROMA: [[f32; 3]; 3] = [[0.07, 0.13, 0.19], [0.045, 0.09, 0.14], [0.025, 0.05, 0.09]];
+const MEASURED_PROCESS: Process = Process::V22;
 
 /// The stage's combined response table: per row (lightness level × 3 + chroma level), output and hue bin, the hue
 /// shift (radians), the chroma factor and the lightness change of every slider together, sampled from the model.
@@ -134,10 +135,14 @@ impl MixerStage {
     /// colour stage; its colour mixer sliders are not shown and must not change the render.
     pub fn new(s: &DevelopSettings) -> Option<MixerStage> {
         let bw = s.treatment == Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.");
-        if s.process.process() < Process::V22 || bw {
+        if s.process.process() < MEASURED_PROCESS || bw {
             return None;
         }
-        let sliders: Vec<(usize, f32)> = s.mixer.bands().iter().flat_map(|b| [b.hue, b.sat, b.lum]).enumerate().map(|(i, v)| (i, v as f32)).collect();
+        Self::from_mixer(&s.mixer)
+    }
+
+    fn from_mixer(mixer: &Mixer) -> Option<Self> {
+        let sliders: Vec<(usize, f32)> = mixer.bands().iter().flat_map(|b| [b.hue, b.sat, b.lum]).enumerate().map(|(i, v)| (i, v as f32)).collect();
         combine(&sliders).map(|table| MixerStage { chroma: CHROMA, light: LIGHT, table })
     }
 
@@ -174,6 +179,54 @@ impl MixerStage {
         let [l, c, h] = lab_to_lch(oklab_from_2020(d));
         let [dh, k, dl] = self.look(l, c, h);
         oklab_to_2020(lch_to_lab([(l + dl).max(0.0), c * k, h + dh]))
+    }
+}
+
+/// A mask's HSL mixer uses the same band model as the photo's process version.
+#[derive(Clone, Debug)]
+pub enum MaskMixer {
+    Legacy(Box<craft_develop::colorops::ColorOps>),
+    Measured(MixerStage),
+}
+
+impl MaskMixer {
+    pub(crate) fn new(mixer: &Mixer, process: Process) -> Option<Self> {
+        let mixer = mixer.clamped();
+        if mixer.is_neutral() {
+            return None;
+        }
+        if process >= MEASURED_PROCESS {
+            MixerStage::from_mixer(&mixer).map(Self::Measured)
+        } else {
+            let settings = craft_develop_model::DevelopSettings { mixer: crate::bridge::to_craft_mixer(&mixer), ..Default::default() };
+            let ops = craft_develop::colorops::ColorOps::new(&settings);
+            Some(Self::Legacy(Box::new(ops)))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply(&self, rgb: [f32; 3], alpha: f32) -> [f32; 3] {
+        let [l, c, h] = lab_to_lch(oklab_from_2020(rgb));
+        let (dh, ds, dl) = match self {
+            Self::Legacy(ops) => {
+                let mut shift = (0.0, 0.0, 0.0);
+                for (i, w) in craft_develop::colorops::band_weights(h).into_iter().enumerate() {
+                    shift.0 += w * ops.hue[i];
+                    shift.1 += w * ops.sat[i];
+                    shift.2 += w * ops.lum[i];
+                }
+                let chroma_weight = (c / 0.12).min(1.0);
+                (shift.0 * chroma_weight, shift.1, shift.2 * chroma_weight * l.max(0.05).sqrt())
+            }
+            Self::Measured(stage) => {
+                let [dh, k, dl] = stage.look(l, c, h);
+                (dh, k - 1.0, dl)
+            }
+        };
+        // Scale the adjustment itself. Above 100% Amount, desaturation can reach neutral.
+        let l = l + alpha * dl;
+        let l = if matches!(self, Self::Measured(_)) { l.max(0.0) } else { l };
+        oklab_to_2020(lch_to_lab([l, c * (1.0 + alpha * ds).max(0.0), h + alpha * dh]))
     }
 }
 
@@ -336,6 +389,34 @@ mod tests {
         let (ra, rb, r) = (a.look(l, c, h), b.look(l, c, h), both.look(l, c, h));
         assert!((r[1] - ra[1] * rb[1]).abs() < 1e-5, "chroma changes multiply: {ra:?} {rb:?} {r:?}");
         assert!((r[2] - ra[2] - rb[2]).abs() < 1e-5, "lightness changes add");
+    }
+
+    #[test]
+    fn masked_desaturation_stops_at_neutral_above_full_amount() {
+        let mut mixer = Mixer::default();
+        mixer.orange.sat = -100.0;
+        let stage = MaskMixer::new(&mixer, Process::V22).unwrap();
+        let source = colour(0.78, 0.09, 50.0);
+        let full = lch_of(stage.apply(source, 1.0));
+        let boosted = lch_of(stage.apply(source, 2.0));
+        assert!(full[1] < lch_of(source)[1], "{full:?}");
+        assert!(boosted[1] < full[1], "{full:?} -> {boosted:?}");
+        assert!(boosted[1] < 1e-5 || hue_shift(stage.apply(source, 1.0), stage.apply(source, 2.0)).abs() < 5.0);
+    }
+
+    #[test]
+    fn oversized_mask_mixer_values_match_the_slider_limit() {
+        let mut mixer = Mixer::default();
+        mixer.orange.sat = 1e100;
+        let source = colour(0.78, 0.09, 50.0);
+        for process in [Process::V19, Process::V22] {
+            let imported = MaskMixer::new(&mixer, process).unwrap();
+            assert_eq!(matches!(&imported, MaskMixer::Measured(_)), process == Process::V22);
+            let mut limited = mixer;
+            limited.orange.sat = 100.0;
+            let limited = MaskMixer::new(&limited, process).unwrap();
+            assert_eq!(imported.apply(source, 1.0), limited.apply(source, 1.0));
+        }
     }
 
     #[test]

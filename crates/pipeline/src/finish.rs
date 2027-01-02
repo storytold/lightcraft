@@ -10,6 +10,7 @@ use lightcraft_raster::Rgba8;
 use crate::colorops::{ColorOps, PointK};
 use crate::geometry::Frame;
 use crate::local::log_lum;
+use crate::mixer_stage::MaskMixer;
 use crate::output::{DeepImage, DeepSamples, OutputDepth, OutputSpace, OutputTrc};
 use crate::tone::ToneMap;
 use crate::{Prepared, SourceInfo, for_rows};
@@ -245,6 +246,18 @@ fn apply_local_curve(l: &LocalCurve, e: [f32; 3], a: f32, hdr: bool) -> [f32; 3]
     })
 }
 
+/// Apply each HSL mixer to the current colour, scaled by its own alpha including Amount.
+#[inline]
+fn apply_mask_mixers(mut rgb: [f32; 3], masks: &[crate::masks::Evaluated], mixers: &[(usize, MaskMixer)], i: usize) -> [f32; 3] {
+    for (index, mixer) in mixers {
+        let alpha = masks[*index].alpha.data[i];
+        if alpha > 0.0 {
+            rgb = mixer.apply(rgb, alpha);
+        }
+    }
+    rgb
+}
+
 /// The masks' local Curves (`local`: each mask with its tables, in mask order) on encoded values `e` at pixel `i`,
 /// each weighted by its mask (feather, Amount, invert and combined components are all in the alpha).
 #[inline]
@@ -298,6 +311,21 @@ fn apply_masks_points(d: [f32; 3], masks: &[crate::masks::Evaluated], points: &[
         let lch = points.iter().fold(lab_to_lch(lab), |lch, k| k.apply(lch));
         let to = lch_to_lab(lch);
         d = oklab_to_2020(std::array::from_fn(|c| lab[c] + alpha * (to[c] - lab[c])));
+    }
+    d
+}
+
+/// Apply each mask's grade in mask order, blending in OkLab with the evaluated mask's alpha.
+#[inline]
+fn apply_mask_grades(mut d: [f32; 3], grades: &[(&crate::masks::Evaluated, &crate::grading_stage::GradingStage)], i: usize) -> [f32; 3] {
+    use lightcraft_color::perceptual::{oklab_from_2020, oklab_to_2020};
+    for (mask, grade) in grades {
+        let alpha = mask.alpha.data[i];
+        if alpha > 0.0 {
+            let lab = oklab_from_2020(d);
+            let to = grade.apply(lab);
+            d = oklab_to_2020(std::array::from_fn(|c| lab[c] + alpha * (to[c] - lab[c])));
+        }
     }
     d
 }
@@ -718,10 +746,14 @@ pub struct FinishParams {
     pub sample_at_curve_stage: bool,
     /// Refine Saturation as 0..1 (1 = the curves' own saturation).
     pub refine_sat: f32,
+    /// Active local HSL mixers by index in the evaluated masks, in compositing order.
+    pub mask_mixers: Vec<(usize, MaskMixer)>,
     /// The visible masks' own Point Color samples that change something, by [`crate::masks::Evaluated::id`]; empty
     /// for a photo without any (and for a black & white one, which has no Point Color), which then renders exactly
     /// as before.
     pub mask_points: Vec<(u32, Vec<PointK>)>,
+    /// Color grades in evaluated mask order.
+    mask_grades: Vec<Option<crate::grading_stage::GradingStage>>,
     pub vig: Option<Vig>,
     /// Linear Rec.2020 → linear output RGB, the output's luminance weights (gamut mapping) and its
     /// encoding curve (see [`crate::output`]).
@@ -895,6 +927,15 @@ impl FinishParams {
             sample_at_curve_stage: false,
             curve_stage: curve_stage_for(s, proraw.is_some()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
+            mask_mixers: if crate::is_bw(s) {
+                Vec::new()
+            } else {
+                crate::masks::evaluated(&s.masks, frame, w, h)
+                    .enumerate()
+                    .filter(|(_, m)| m.adjust.amount > 0.0 && m.section_enabled("mixer"))
+                    .filter_map(|(index, m)| MaskMixer::new(&m.mixer, s.process.process()).map(|mixer| (index, mixer)))
+                    .collect()
+            },
             mask_points: if crate::is_bw(s) {
                 Vec::new()
             } else {
@@ -905,6 +946,15 @@ impl FinishParams {
                     .filter(|(_, k)| !k.is_empty())
                     .collect()
             },
+            mask_grades: crate::masks::evaluated(&s.masks, frame, w, h)
+                .map(|m| {
+                    if m.adjust.amount > 0.0 && m.section_enabled("grading") {
+                        crate::grading_stage::GradingStage::for_grade(&m.grading)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
             vig,
             to_out,
             out_luma: space.luma(),
@@ -945,6 +995,11 @@ impl FinishParams {
             vig_size,
             view: frame.view.map_or([0.0, 0.0, w as f32, h as f32], |v| [v.x as f32, v.y as f32, v.full_w as f32, v.full_h as f32]),
         }
+    }
+
+    /// Grade at the given position in the evaluated masks.
+    pub fn mask_grade(&self, index: usize) -> Option<&crate::grading_stage::GradingStage> {
+        self.mask_grades.get(index).and_then(Option::as_ref)
     }
 
     /// Render into a display's primaries (sRGB curve) instead of the output space, soft proof
@@ -1442,6 +1497,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     if mask_points.iter().all(|k| k.is_empty()) {
         mask_points.clear();
     }
+    let mask_grades: Vec<_> = p.masks.iter().enumerate().filter_map(|(i, m)| fp.mask_grade(i).map(|g| (m, g))).collect();
     // Dithering uses the output origin, even when the vignette follows the crop.
     let [vx, vy, _, _] = fp.view;
     let haze = p.haze.as_deref().and_then(|map| crate::haze::Render::new(map, fp.gain, fp.expo_knee));
@@ -1537,12 +1593,15 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + tint[0], lab[2] + tint[1]]);
             }
 
+            d = apply_mask_mixers(d, &p.masks, &fp.mask_mixers, i);
+
             // the masks' own Point Color, in mask order, each weighted by its alpha
             d = apply_masks_points(d, &p.masks, &mask_points, i);
             if stop == Stop::Color(crate::colorops::ColorInput::MaskPoint) {
                 *px = store(vx_u + x, vy_u + y, d);
                 continue;
             }
+            d = apply_mask_grades(d, &mask_grades, i);
 
             // --- vignette (display linear, post-crop)
             if let (Some(v), Some(f)) = (vig, &vig_fall) {

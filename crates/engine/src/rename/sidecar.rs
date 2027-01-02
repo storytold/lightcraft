@@ -1,5 +1,5 @@
 use super::fs::{MoveFs, is_respelling, move_one};
-use super::{Path, PathBuf};
+use super::{Path, PathBuf, PhotoId};
 
 /// An unfinished sidecar operation. Keep its exact paths and any recorded copy requirement: the photo may
 /// already have followed its new path, so a retry cannot infer this work from the catalog.
@@ -14,6 +14,24 @@ pub(crate) struct SidecarMove {
     /// Observed packets in the partial move, including the separated source. Absent planned
     /// destinations are never owned; a completed repair advances these observations.
     pub(super) companions: Vec<RetainedPacket>,
+    /// Provenance to carry forward when the repair brings the packet to its photos.
+    /// The queue isn't saved: after a restart the packet counts as unread, and saves keep what it says.
+    pub(super) reads: Vec<PacketRead>,
+}
+
+/// How a photo knew a packet that its stuck move left behind.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PacketRead {
+    /// The library `photo` is of ([`crate::Session::library_generation`]): the queue outlives a library switch.
+    pub(super) library: u64,
+    pub(super) photo: PhotoId,
+    /// Where the photo's file ended up.
+    pub(super) path: String,
+    /// How the packet was known. A search observation follows the repaired packet in the session, alongside any
+    /// catalog record for the photo's other sidecar.
+    pub(super) known: super::plan::KnownBy,
+    /// The packet's ending before the move.
+    pub(super) ending: crate::sidecar::SidecarEnding,
 }
 
 /// A content version, not an assertion that a pathname still names the same packet.
@@ -24,7 +42,7 @@ pub(crate) struct PacketVersion {
 }
 
 impl PacketVersion {
-    pub(super) fn of(bytes: &[u8]) -> Self {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         Self { len: bytes.len() as u64, hash: lightcraft_preview::hash_bytes(bytes) }
     }
 }
@@ -110,10 +128,11 @@ impl SidecarMove {
 
 /// Complete known unfinished sidecars before moving any more photos. Completed operations
 /// leave the queue; a failure retains that operation and the rest, without replacing a file.
-pub(crate) fn retry_sidecars(fs: &dyn MoveFs, pending: &mut Vec<SidecarMove>) -> std::result::Result<(), String> {
+/// `landed` gets the completed ones that a photo had read, also when a later one fails.
+pub(crate) fn retry_sidecars(fs: &dyn MoveFs, pending: &mut Vec<SidecarMove>, landed: &mut Vec<SidecarMove>) -> std::result::Result<(), String> {
     validate_sidecars(fs, pending)?;
     while !pending.is_empty() {
-        apply_repair(fs, pending, 0)?;
+        apply_repair(fs, pending, 0, landed)?;
     }
     Ok(())
 }
@@ -129,7 +148,7 @@ pub(crate) fn validate_sidecars(fs: &dyn MoveFs, pending: &[SidecarMove]) -> std
 
 /// Finish one operation and transfer its observed content to the remaining repairs. Do not
 /// infer ownership by reading an occupied destination or by retaining a planned pathname.
-fn apply_repair(fs: &dyn MoveFs, pending: &mut Vec<SidecarMove>, i: usize) -> std::result::Result<(), String> {
+fn apply_repair(fs: &dyn MoveFs, pending: &mut Vec<SidecarMove>, i: usize, landed: &mut Vec<SidecarMove>) -> std::result::Result<(), String> {
     let Some(mut repair) = pending.get(i).cloned() else { return Ok(()) };
     repair.copied = repair.validate_repair(fs)?;
     let aliases = packet_aliases(&repair.companions, fs, &repair.from);
@@ -138,12 +157,21 @@ fn apply_repair(fs: &dyn MoveFs, pending: &mut Vec<SidecarMove>, i: usize) -> st
         advance_packets(&mut remaining.companions, &aliases, &repair.to, repair.copied, fs);
     }
     pending.remove(i);
+    if !repair.reads.is_empty() {
+        landed.push(repair);
+    }
     Ok(())
 }
 
 /// Repair only operations that affect a sidecar being saved. Unrelated unavailable originals
 /// must not block healthy metadata saves. Completed repairs retire; failures stay queued.
-pub(crate) fn retry_sidecars_for_paths(fs: &dyn MoveFs, pending: &mut Vec<SidecarMove>, paths: &[PathBuf]) -> std::result::Result<(), String> {
+/// `landed` is as for [`retry_sidecars`].
+pub(crate) fn retry_sidecars_for_paths(
+    fs: &dyn MoveFs,
+    pending: &mut Vec<SidecarMove>,
+    paths: &[PathBuf],
+    landed: &mut Vec<SidecarMove>,
+) -> std::result::Result<(), String> {
     for repair in pending.iter().filter(|m| paths.iter().any(|path| m.touches(fs, path))) {
         repair.validate_repair(fs)?;
     }
@@ -160,7 +188,7 @@ pub(crate) fn retry_sidecars_for_paths(fs: &dyn MoveFs, pending: &mut Vec<Sideca
             }) {
                 return Err(format!("{} already exists while repairing {} → {}", path.display(), m.from.display(), m.to.display()));
             }
-            apply_repair(fs, pending, i)?;
+            apply_repair(fs, pending, i, landed)?;
         } else {
             i += 1;
         }
