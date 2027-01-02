@@ -340,3 +340,35 @@ fn a_rebuild_waits_behind_smart_previews_and_does_not_stop_them() {
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Issue #4689 (review of #4919): a catalog in memory opened after a library on disk (as an embedder of the engine
+/// does) keeps no cache on disk: none is reported, and neither Remove Unused nor Clear touches the library's files.
+#[test]
+fn a_catalog_in_memory_after_a_library_on_disk_leaves_its_cache_alone() {
+    use lightcraft_catalog::MemStore;
+    let (mut s, root, ids) = library("to-memory", 1);
+    build(&mut s, &ids);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    let before = pictures(&thumbs);
+    assert!(!before.is_empty());
+    // (old enough for Remove Unused to take, were it to look)
+    age(&before, Duration::from_secs(2 * 24 * 3600));
+    let stores = crate::library::LibraryStores {
+        dir: "memory-library".into(),
+        catalog: Box::new(MemStore::new()),
+        files: Box::new(MemStore::new()),
+        on_disk: false,
+    };
+    s.open_library_in(stores, false).unwrap();
+    let info = s.execute("library.previewCacheInfo", &json!({"wait": true})).unwrap();
+    assert_eq!(info["disk"], false, "{info}");
+    assert!(s.execute("library.prunePreviews", &json!({"wait": true})).is_err(), "no cache on disk to look through");
+    for wait in [false, true] {
+        let r = s.execute("library.clearPreviews", &json!({"wait": wait})).unwrap();
+        assert_eq!((r["cleared"].as_bool(), r["deleting"].as_bool()), (Some(true), Some(false)), "{r}");
+    }
+    assert_eq!(pictures(&thumbs), before, "the library's cache is as it was");
+    assert!(!thumbs.join(".lightcraft-clearing").exists(), "and not marked as cleared");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
