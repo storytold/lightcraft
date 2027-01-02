@@ -249,7 +249,7 @@ file, on a background job (activity kind `focus`); `wait: true` returns the run'
 A photo's `sha256` in `photo.inspect` is the SHA-256 of its original file (64 lowercase hex digits), which is what
 its content is known by. A photo catalogued by an older version is known by an older content hash until it is
 upgraded ([catalog-persistence.md](catalog-persistence.md)): `library.upgradeContentHashes {wait?, ids?}` reads the
-files of those photos (all, or `ids`), gives each its `sha256`, renames its Smart Preview, cached thumbnails and AI
+files of those photos (all, or `ids` with the photos that share their files, such as virtual copies), gives each its `sha256`, renames its Smart Preview, cached thumbnails and AI
 results, and drops the older hash, on a background job (activity kind `contentHashes`). It replies
 `{upgraded, alreadyDone, skipped: [{id, reason: missing | offline | notLocal | changed | unreadable}], remaining,
 running, cancelled}`; `wait: true` returns when the run is done, else the reply says what was so when it started. While a run is

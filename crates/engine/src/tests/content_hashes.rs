@@ -540,6 +540,22 @@ fn a_crash_right_after_the_old_names_are_removed_finds_every_smart_preview() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Given a photo and its virtual copy on the older hash, when the upgrade is asked for the photo alone, then the
+/// copy, which has the same file, is upgraded with it, and a photo of another file is not.
+#[test]
+fn a_photo_asked_for_is_upgraded_with_the_virtual_copies_of_its_file() {
+    let dir = temp_dir("family");
+    let mut s = older_library(&dir, 2);
+    let (first, other) = (at(&s, &dir.join("000.png")), at(&s, &dir.join("001.png")));
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [first.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    make_older(&mut s);
+    s.execute("library.upgradeContentHashes", &json!({"wait": true, "ids": [first.0]})).unwrap();
+    assert_eq!(known(&s, first), (None, sha256_of(&dir.join("000.png"))));
+    assert_eq!(known(&s, copy), known(&s, first));
+    assert!(known(&s, other).0.is_some(), "not asked for");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Given a raw on the older hash whose Smart Preview is kept under the name made from its content alone (as an
 /// older release named it), sharded or flat, when the library is upgraded, then the preview is still among the
 /// files the photo's record asks for, and is the only one.

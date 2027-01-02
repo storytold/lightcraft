@@ -283,7 +283,19 @@ pub(crate) fn remaining(s: &Session) -> usize {
 fn candidates(s: &Session, only: Option<&HashSet<u64>>) -> (Vec<File>, Vec<PhotoId>) {
     let mut by_path: HashMap<&str, File> = HashMap::new();
     let mut halfway = Vec::new();
-    let asked = |ph: &Photo| only.is_none_or(|ids| ids.contains(&ph.id.0));
+    fn file(ph: &Photo) -> Option<&str> {
+        match &ph.source {
+            Source::File { path } => Some(path),
+            Source::Demo { .. } => None,
+        }
+    }
+    // (a file is one content for every photo that has it: a virtual copy left on the older hash beside an original
+    // known by its SHA-256 would no longer be matched with it)
+    let files: Option<HashSet<&str>> = only.map(|ids| s.catalog.photos().filter(|ph| ids.contains(&ph.id.0)).filter_map(|ph| file(ph)).collect());
+    let asked = |ph: &Photo| match (only, &files) {
+        (Some(ids), Some(files)) => ids.contains(&ph.id.0) || file(ph).is_some_and(|path| files.contains(path)),
+        _ => true,
+    };
     for ph in s.catalog.photos().filter(|ph| named_after_older_hash(ph) && asked(ph)) {
         if ph.sha256.is_some() {
             halfway.push(ph.id);

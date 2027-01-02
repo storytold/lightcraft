@@ -684,12 +684,15 @@ fn restore_duplicate(
                 ops.push(crate::cmd::missing::relink_op(photo.id, path));
                 if photo.imported_raw_hash().is_some() {
                     // The replacement is byte-identical to this family's recorded DNG.
-                    let siblings = s.catalog.photos().filter(|p| {
-                        p.copy_of == Some(photo.id)
-                            && p.content_hash == photo.content_hash
-                            && p.sha256 == photo.sha256
-                            && crate::cmd::convert::shares_reload_source(p, photo)
-                    });
+                    // (a copy the upgrade has not finished yet is known by both hashes, its original by one)
+                    let same_content = |p: &Photo| {
+                        (p.content_hash == photo.content_hash && p.sha256 == photo.sha256)
+                            || crate::content::Id::of(p).same(crate::content::Id::of(photo))
+                    };
+                    let siblings = s
+                        .catalog
+                        .photos()
+                        .filter(|p| p.copy_of == Some(photo.id) && same_content(p) && crate::cmd::convert::shares_reload_source(p, photo));
                     ops.extend(siblings.map(|p| crate::cmd::missing::relink_op(p.id, path)));
                 }
             }
