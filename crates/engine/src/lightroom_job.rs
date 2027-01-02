@@ -732,7 +732,13 @@ impl LightroomImport {
     /// Finish the import: its collections become albums when `complete` (every batch was added;
     /// a cancelled import adds them when imported again), and the report. The archive-index write (the photos added, so importing again continues) is
     /// returned for a worker.
-    pub fn finish(mut self, s: &mut crate::Session, complete: bool) -> crate::Result<LightroomCompletion> {
+    pub fn finish(self, s: &mut crate::Session, complete: bool) -> crate::Result<LightroomCompletion> {
+        self.finish_measured(s, complete, false).map(|(completion, _)| completion)
+    }
+
+    /// [`finish`](Self::finish), also giving the serialized size of the import index the finished import holds when
+    /// `measure` (for a session that has no library to write it to).
+    fn finish_measured(mut self, s: &mut crate::Session, complete: bool, measure: bool) -> crate::Result<(LightroomCompletion, Option<usize>)> {
         // (another library's undo steps and albums are not this import's to touch)
         if !self.token.matches(s) {
             return Err(error("Lightroom import belongs to a different open library"));
@@ -752,7 +758,8 @@ impl LightroomImport {
             }
         })?;
         s.step_kept(before);
-        Ok(LightroomCompletion { report, finalization: self.index_write()? })
+        let index_bytes = if measure { Some(serde_json::to_vec(&self.apply.index).map_err(|e| error(e.to_string()))?.len()) } else { None };
+        Ok((LightroomCompletion { report, finalization: self.index_write()? }, index_bytes))
     }
 }
 

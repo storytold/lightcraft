@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
-use super::{LightroomImport, LightroomJob, LightroomProgress, is_master};
+use super::{LightroomImport, LightroomJob, LightroomProgress, MAX_INDEX_BYTES, is_master};
 use crate::lightroom_catalog::{self, CatalogImport, ImportIndex, key};
 
 const COMMAND: &str = "library.inspectLightroom";
@@ -197,7 +197,14 @@ impl MigrationCheck {
         if cancel.load(Ordering::Relaxed) {
             return Err(crate::EngineError::Cancelled("Lightroom catalog inspection cancelled".into()));
         }
-        let report = import.finish(&mut scratch, true)?.report;
+        let (completion, index_bytes) = import.finish_measured(&mut scratch, true, self.destination.writes_index())?;
+        let report = completion.report;
+        // The scratch session has no library, so nothing above serialized the index the import would save.
+        if let (Some(bytes), Some(path)) = (index_bytes, self.destination.index_path())
+            && bytes > MAX_INDEX_BYTES
+        {
+            preview.blocking_errors.push(format!("{}: the Lightroom import index would exceed 16 MiB", path.display()));
+        }
         preview.additions = report["imported"].as_u64().unwrap_or_default() as usize;
         let mut existing = HashSet::new();
         if let Some(mapping) = report["mapping"].as_object() {
@@ -238,6 +245,18 @@ impl MigrationCheck {
 }
 
 impl MigrationDestination {
+    /// The index file the import saves, for a destination on disk.
+    fn index_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Open(dir) => dir.as_ref().map(|dir| dir.join("lightroom-index.json")),
+            Self::New(dir) => Some(dir.join("Interop").join("lightroom-index.json")),
+        }
+    }
+
+    fn writes_index(&self) -> bool {
+        self.index_path().is_some()
+    }
+
     fn index(&self) -> Result<ImportIndex, String> {
         use std::fs;
         use std::io::ErrorKind::NotFound;
@@ -252,6 +271,10 @@ impl MigrationDestination {
             },
             Self::Open(None) => None,
             Self::New(dir) => {
+                // Creating the library refuses a Lightroom catalog's own folders, whether or not they exist yet.
+                if crate::lightroom_folder::lightroom_catalog_at(dir).is_some() {
+                    return Err(format!("{}: this is part of a Lightroom catalog, so it cannot be a new library", dir.display()));
+                }
                 for ancestor in dir.ancestors() {
                     match fs::read_dir(ancestor) {
                         Ok(mut contents) => {
@@ -261,6 +284,8 @@ impl MigrationDestination {
                             break;
                         }
                         Err(e) if e.kind() == NotFound && fs::symlink_metadata(ancestor).is_err() => {}
+                        // Creating the folder needs to search and write in the folder above it, not to list it.
+                        Err(_) if ancestor != dir.as_path() && fs::metadata(ancestor).is_ok_and(|meta| meta.is_dir()) => break,
                         Err(e) => return Err(format!("{}: {e}", ancestor.display())),
                     }
                 }

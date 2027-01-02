@@ -787,6 +787,8 @@ pub(crate) fn inspect_for_dialog(app: &mut LightcraftApp, params: Value) -> Resu
     let task = app.lightroom.as_mut().ok_or_else(|| crate::i18n::tr("Catalog inspection did not start.").to_owned())?;
     let result = InspectionResult::default();
     task.inspection_result = Some(Arc::downgrade(&result));
+    // The dialog owns this check: its result is not kept for polling, so it has no handle to poll.
+    task.check_id = None;
     Ok(result)
 }
 
@@ -808,8 +810,14 @@ fn start_inspect(app: &mut LightcraftApp, path: PathBuf, params: &Value, ctx: &e
     let mut task = LightroomTask::new(&app.session, Kind::Inspect, path.clone(), cancel, progress, rx);
     let mut result = json!({"running": true, "kind": "inspect", "path": path});
     if params["migrationPreview"] == true {
-        static NEXT_CHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_CHECK.fetch_add(1, Ordering::Relaxed);
+        // A handle from an earlier run of the desktop must not name a check of this one, so the numbers start
+        // from the start time (below 2^53, which JSON clients keep exactly).
+        static NEXT_CHECK: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+        let first = || {
+            let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            std::sync::atomic::AtomicU64::new(((millis & 0xFFFF_FFFF) << 16) | 1)
+        };
+        let id = NEXT_CHECK.get_or_init(first).fetch_add(1, Ordering::Relaxed);
         task.check_id = Some(id);
         result["checkId"] = json!(id);
     }
@@ -1137,12 +1145,17 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, mut task: LightroomTask,
 #[cfg(not(target_arch = "wasm32"))]
 pub fn wait_for(app: &mut LightcraftApp, ctx: &egui::Context, timeout: std::time::Duration) -> Result<Value, String> {
     let start = std::time::Instant::now();
+    // A dialog's check keeps its result for the dialog, so an earlier result in `lightroom_last` is not its answer.
+    let private = app.lightroom.as_ref().and_then(|task| task.inspection_result.clone());
     while app.lightroom.is_some() {
         tick(app, ctx);
         if start.elapsed() >= timeout {
             return Err("timed out waiting for Lightroom task".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if let Some(value) = private.and_then(|result| result.upgrade()).and_then(|result| result.get().cloned()) {
+        return Ok(value);
     }
     Ok(app.lightroom_last.clone().unwrap_or(Value::Null))
 }

@@ -350,11 +350,19 @@ pub struct MigrationCheck {
     request: Value,
     result: crate::lightroom_import::InspectionResult,
     details: Option<std::sync::Arc<str>>,
+    /// The open catalog's revision the check read, for a merge. Another revision means photos were
+    /// added, removed or changed since, so the predicted additions and existing records may differ.
+    revision: u64,
+}
+
+/// What a check of `request` depends on in the open library: a merge reads its catalog, a new library starts empty.
+fn destination_revision(app: &LightcraftApp, request: &Value) -> u64 {
+    if request["into"] == "new" { 0 } else { app.session.catalog.revision }
 }
 
 impl MigrationCheck {
-    fn import_block(&self, request: &Value) -> Option<&'static str> {
-        if self.request != *request {
+    fn import_block(&self, request: &Value, revision: u64) -> Option<&'static str> {
+        if self.request != *request || self.revision != revision {
             return None;
         }
         match self.result.get() {
@@ -368,7 +376,9 @@ impl MigrationCheck {
 
     fn show(&mut self, app: &mut LightcraftApp, ui: &mut egui::Ui, request: Value, ready: bool) {
         let tr = crate::i18n::tr;
-        if self.request != request {
+        let revision = destination_revision(app, &request);
+        if self.request != request || self.revision != revision {
+            // A check still running is dropped with its result and cancels itself.
             *self = Self::default();
         }
         if !measuring(ui) && self.request == request && self.result.get().is_none() && app.lightroom.is_none() {
@@ -384,7 +394,7 @@ impl MigrationCheck {
             } else {
                 let result =
                     start_check(app, &request).unwrap_or_else(|error| std::sync::Arc::new(std::sync::OnceLock::from(json!({"error": error}))));
-                *self = Self { request, result, details: None };
+                *self = Self { request, result, details: None, revision };
             }
         }
         if self.request.is_null() {
@@ -460,9 +470,10 @@ fn start_check(app: &mut LightcraftApp, selection: &Value) -> Result<crate::ligh
     crate::lightroom_import::inspect_for_dialog(app, params)
 }
 
-pub(crate) fn check_blocks_confirm(dialog: &Dialog) -> bool {
+pub(crate) fn check_blocks_confirm(app: &LightcraftApp, dialog: &Dialog) -> bool {
     let Dialog::LightroomDestination { catalog, new_library, name, location, file_types, migration_check, then, .. } = dialog else { return false };
-    then.is_empty() && migration_check.import_block(&selection(catalog, *new_library, name, location, file_types)).is_some()
+    let request = selection(catalog, *new_library, name, location, file_types);
+    then.is_empty() && migration_check.import_block(&request, destination_revision(app, &request)).is_some()
 }
 
 /// The window's confirm button: import as chosen. "Don't ask again" is kept once a merge has
@@ -488,7 +499,7 @@ pub fn confirm(app: &mut LightcraftApp, dialog: &Dialog) -> Result<Value, String
         return Err(crate::i18n::tr("Select at least one file type.").to_owned());
     }
     if then.is_empty()
-        && let Some(reason) = migration_check.import_block(&p)
+        && let Some(reason) = migration_check.import_block(&p, destination_revision(app, &p))
     {
         return Err(crate::i18n::tr(reason).to_owned());
     }

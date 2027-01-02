@@ -1553,6 +1553,7 @@ fn stage_collections(
     rows: Vec<&Row>,
     albums: &HashMap<i64, lightcraft_catalog::AlbumId>,
     ids: &HashMap<i64, PhotoId>,
+    archived: bool,
     warnings: &mut Vec<String>,
 ) -> Vec<Op> {
     let mut ops = Vec::new();
@@ -1598,11 +1599,13 @@ fn stage_collections(
         let mut album = Album::new(id, text(collection, "name"));
         album.folder = text(collection, "creationId").contains("group");
         if text(collection, "creationId").contains("smart") {
-            warnings.push(format!(
-                "collection “{}” ({}): smart rules preserved in archive; imported current membership",
-                album.name,
-                number(collection, "id_local")
-            ));
+            // Only a saved archive keeps the rules; a preview or an import that saves none migrates the membership alone.
+            let rules = if archived {
+                "smart rules preserved in archive; imported current membership"
+            } else {
+                "imported current membership only; the smart rules are kept only if a recovery archive is saved"
+            };
+            warnings.push(format!("collection “{}” ({}): {rules}", album.name, number(collection, "id_local")));
         }
         if !album.folder {
             // (each photo once, in collection order: two catalogue rows of one file are one photo here, #6125)
@@ -2412,7 +2415,7 @@ impl LightroomApply {
             // Recheck allocation and ownership against the live catalog after the last batch.
             let albums = assign_collection_albums(&s.catalog, &self.data, &rows, &mut index)?;
             let live_ids = self.rows.ids.iter().filter(|(_, id)| s.catalog.photo(**id).is_some()).map(|(src, id)| (*src, *id)).collect();
-            let ops = stage_collections(&s.catalog, &self.data, rows, &albums, &live_ids, &mut warnings);
+            let ops = stage_collections(&s.catalog, &self.data, rows, &albums, &live_ids, archive_path.is_some(), &mut warnings);
             album_count = albums.len();
             if !ops.is_empty() {
                 s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;

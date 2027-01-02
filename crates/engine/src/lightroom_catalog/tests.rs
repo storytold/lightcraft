@@ -2655,6 +2655,35 @@ fn excluded_file_types_are_never_probed_or_imported() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Whether an import report has a warning naming `record` and containing `text`.
+fn has_warning(report: &Value, record: &str, text: &str) -> bool {
+    report["warnings"].as_array().is_some_and(|all| all.iter().filter_map(Value::as_str).any(|line| line.contains(record) && line.contains(text)))
+}
+
+/// An import that would leave the index over its limit is a blocking error, and the check writes nothing.
+fn index_over_the_limit_blocks(s: &mut crate::Session, request: &Value, index: &Path) {
+    let full = fill_index_to_limit(index);
+    let over = s.execute("library.inspectLightroom", request).unwrap();
+    assert!(over["migrationPreview"]["blockingErrors"][0].as_str().unwrap().contains("would exceed 16 MiB"), "{over}");
+    assert_eq!(std::fs::read(index).unwrap(), full);
+}
+
+/// Rewrite the import index without its collections and padded to exactly the 16 MiB it may be; returns its bytes.
+fn fill_index_to_limit(index: &Path) -> Vec<u8> {
+    let mut grown: Value = serde_json::from_slice(&std::fs::read(index).unwrap()).unwrap();
+    grown["collections"] = json!({});
+    grown.as_object_mut().unwrap().remove("collection_owners");
+    grown["photos"]["p"] = json!(1);
+    let base = serde_json::to_vec(&grown).unwrap().len();
+    let limit = 16 * 1024 * 1024;
+    grown["photos"].as_object_mut().unwrap().remove("p");
+    grown["photos"][format!("p{}", "x".repeat(limit - base))] = json!(1);
+    let full = serde_json::to_vec(&grown).unwrap();
+    assert_eq!(full.len(), limit);
+    std::fs::write(index, &full).unwrap();
+    full
+}
+
 #[test]
 fn migration_preview_matches_selected_import_and_reimport_without_saving() {
     use SqlValue::{Integer as I, Null as N, Text as T};
@@ -2721,7 +2750,7 @@ fn migration_preview_matches_selected_import_and_reimport_without_saving() {
         ("test.ARW", "CameraProfile"),
         ("image 3", "missing.ARW"),
         ("image 5", "skipped"),
-        ("Picks", "smart rules"),
+        ("Picks", "kept only if a recovery archive is saved"),
         ("Quick Collection", "system-only"),
     ] {
         assert!(warnings.iter().filter_map(Value::as_str).any(|line| line.contains(record) && line.contains(reason)), "{preview}");
@@ -2743,6 +2772,7 @@ fn migration_preview_matches_selected_import_and_reimport_without_saving() {
             .any(|warning| warning.as_str().is_some_and(|line| { line.contains("test.ARW") && line.contains("CameraProfile") })),
         "{imported}"
     );
+    assert!(has_warning(&imported, "Picks", "preserved in archive"), "a saved archive keeps the rules: {imported}");
     assert!(imported["mapping"]["2"].is_u64(), "virtual copy follows the selected master");
     assert!(imported["mapping"]["4"].is_null(), "excluded image is absent");
     assert_eq!(album_named(&s, "Picks").photos.len(), 1);
@@ -2766,6 +2796,8 @@ fn migration_preview_matches_selected_import_and_reimport_without_saving() {
     assert_eq!(new["migrationPreview"]["additions"], imported["imported"]);
     assert_eq!(new["migrationPreview"]["existing"], 0);
     assert!(!proposed.exists());
+    // An index the import would leave over the limit blocks the check, and the check writes nothing.
+    index_over_the_limit_blocks(&mut s, &request, &index);
     std::fs::write(&index, b"corrupt index").unwrap();
     let blocked = s.execute("library.inspectLightroom", &request).unwrap();
     let failure = blocked["migrationPreview"]["blockingErrors"][0].as_str().unwrap();
@@ -2786,9 +2818,29 @@ fn migration_preview_reports_blockers_and_cancels_during_original_probes() {
     assert!(legacy.get("migrationPreview").is_none() && legacy.get("missing").is_none());
     let no_match = s.execute("library.inspectLightroom", &json!({"path": source, "migrationPreview": true, "fileTypes": ["jpg"]})).unwrap();
     assert!(no_match["migrationPreview"]["blockingErrors"][0].as_str().unwrap().contains("no originals"));
+    let occupied = root.join("Occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("note.txt"), b"x").unwrap();
     let blocked =
-        s.execute("library.inspectLightroom", &json!({"path": source, "migrationPreview": true, "into": "new", "destination": &*root})).unwrap();
+        s.execute("library.inspectLightroom", &json!({"path": source, "migrationPreview": true, "into": "new", "destination": &occupied})).unwrap();
     assert!(blocked["migrationPreview"]["blockingErrors"][0].as_str().unwrap().contains("empty folder"));
+    // the folder holding the catalog is not a place for a library either
+    let beside =
+        s.execute("library.inspectLightroom", &json!({"path": source, "migrationPreview": true, "into": "new", "destination": &*root})).unwrap();
+    assert!(beside["migrationPreview"]["blockingErrors"][0].as_str().unwrap().contains("Lightroom catalog"), "{beside}");
+    // Lightroom's own data folders are refused as a new library, proposed or existing, as creating it would.
+    for name in ["Travel Previews.lrdata", "Travel.lrcat-data"] {
+        let folder = root.join(name);
+        let mut check =
+            || s.execute("library.inspectLightroom", &json!({"path": source, "migrationPreview": true, "into": "new", "destination": &folder}));
+        let proposed = check().unwrap();
+        assert!(proposed["migrationPreview"]["blockingErrors"][0].as_str().unwrap().contains("Lightroom catalog"), "{proposed}");
+        assert!(!folder.exists(), "the check creates nothing");
+        std::fs::create_dir(&folder).unwrap();
+        let empty = check().unwrap();
+        assert!(empty["migrationPreview"]["blockingErrors"][0].as_str().unwrap().contains("Lightroom catalog"), "{empty}");
+        std::fs::remove_dir(&folder).unwrap();
+    }
     let request = json!({"path": source, "migrationPreview": true});
     let cancel = Arc::new(AtomicBool::new(false));
     let probe_cancel = cancel.clone();

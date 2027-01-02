@@ -1154,7 +1154,7 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 /// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed
 /// (unless they were asked in another library: Save then says why nothing is done).
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
-    if smart_album_conflict(app, dlg).is_some() || crate::lightroom_destination::check_blocks_confirm(dlg) {
+    if smart_album_conflict(app, dlg).is_some() || crate::lightroom_destination::check_blocks_confirm(app, dlg) {
         return false;
     }
     let rename_blocked = match dlg {
