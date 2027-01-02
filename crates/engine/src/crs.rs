@@ -163,14 +163,15 @@ pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::
 }
 
 /// Whether the packet's `crs:` settings are an edit: one of tone or colour ([`has_preview_adjustments`]), or a crop, a
-/// spot, a mask, a geometry correction, grain or HDR. An app that only saves a rating writes its neutral settings too, with
-/// its own sharpening, noise reduction and lens profile defaults: those are no edit.
+/// spot, a mask that changes something (a non-zero Amount and a local setting), a geometry correction, grain or HDR.
+/// An app that only saves a rating writes its neutral settings too, with its own sharpening, noise reduction and lens
+/// profile defaults: those are no edit.
 pub(crate) fn has_edits(props: &Props, values: &crate::crs_masks::Values) -> bool {
     imported_alone(props, values).is_some_and(|s| {
         changes_tone_or_colour(&s)
             || s.crop.geometry != Default::default()
             || !s.spots.is_empty()
-            || !s.masks.is_empty()
+            || s.masks.iter().any(mask_edits)
             || !s.geometry.is_identity()
             || s.optics.distortion != 0.0
             || s.grain.amount != 0.0
@@ -186,6 +187,14 @@ fn imported_alone(props: &Props, values: &crate::crs_masks::Values) -> Option<li
     // Use the importer's process-specific defaults and its handling of identity point curves.
     let (partial, _) = to_partial_report(props, Some(values), Target::RawAbsolute, crate::crs_masks::DEFAULT_ASPECT);
     lightcraft_develop::DevelopSettings::from_json(&partial).ok()
+}
+
+/// Whether an imported mask changes anything at all: a non-zero Amount and at least one local setting
+/// (sharpness and noise included, which [`mask_adjusts`] leaves out).
+fn mask_edits(mask: &lightcraft_develop::Mask) -> bool {
+    use lightcraft_develop::LocalAdjustments;
+    let neutral = LocalAdjustments::default();
+    mask.adjust.amount > 0.0 && LocalAdjustments { amount: neutral.amount, ..mask.adjust } != neutral
 }
 
 fn changes_tone_or_colour(s: &lightcraft_develop::DevelopSettings) -> bool {
