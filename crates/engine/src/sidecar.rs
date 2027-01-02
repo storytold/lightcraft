@@ -3168,7 +3168,9 @@ impl Session {
         let replaces_ours = sc.replaces_ours && sc.develop.is_some();
         if replaces_ours {
             let fresh = crate::cmd::develop::fresh_settings_of(self, p);
-            q.develop = Arc::new(DevelopSettings { orientation: p.develop.orientation, ..fresh });
+            // (a crop that can't be placed leaves the photo's as it is, see `hold_unframed_crop`)
+            let crop = if sc.unframed_crop.is_some() { p.develop.crop } else { fresh.crop };
+            q.develop = Arc::new(DevelopSettings { orientation: p.develop.orientation, crop, ..fresh });
         }
         let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
         if merged.kept_own_profile {
