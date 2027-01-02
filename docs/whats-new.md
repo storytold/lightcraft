@@ -73,6 +73,13 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
+### A large move to the Recycle Bin keeps its first files
+- On Windows, Move Files to Trash no longer puts more into a disk's Recycle Bin in one go than the bin can hold.
+  Windows makes room in a full bin by erasing its oldest files for good, so a large cull could lose the photos it moved
+  first, and Undo could not bring them back. Photos that don't fit now stay where they are with their sidecars, and
+  LightCraft says so (issue #7739). Moving those afterwards is a new move: Windows may then erase the files of the
+  earlier one to make room.
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
@@ -386,7 +393,8 @@
 - On Windows (issue #1849) the files go to the Recycle Bin, and Explorer can restore them too. Windows deletes a file
   for good when it can't put it there. LightCraft doesn't let it: a photo on a network share, a memory card or a disk
   whose Recycle Bin is turned off stays where it is until you answer the separate question about erasing it, and a file
-  larger than the Recycle Bin stays too. If Windows cannot identify the drive, the move fails. Paths recorded with
+  larger than the Recycle Bin stays too, as do photos that don't fit beside the rest of the same move.
+  If Windows cannot identify the drive, the move fails. Paths recorded with
   forward slashes also work for Trash, Undo and Redo on Windows. Trash refuses paths with a file or folder name
   ending in a dot or space, because Windows could shorten the name and select a different file.
   A photo that stays in the library protects the file Windows opens for its recorded path and the sidecars it may use.

@@ -118,6 +118,10 @@ struct FolderBin {
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Every path offered to [`Bin::trash`], in order.
     calls: Mutex<Vec<PathBuf>>,
+    /// How many bytes it says it holds. Paths through an `other` folder are on a disk with its own.
+    largest: Option<u64>,
+    /// It says so only when it has a file, as one that was never used.
+    unused: bool,
 }
 
 impl Bin for FolderBin {
@@ -141,6 +145,13 @@ impl Bin for FolderBin {
 
     fn trash_here(&self, folder: &Path) -> TrashHere {
         if under(folder, "nas") { TrashHere::No } else { TrashHere::Unknown }
+    }
+
+    fn capacity(&self, folder: &Path) -> Option<(String, u64)> {
+        if self.unused && !exists_in(&self.dir) {
+            return None;
+        }
+        Some((if under(folder, "other") { "other" } else { "this" }.into(), self.largest?))
     }
 }
 
@@ -258,6 +269,68 @@ fn several_photos_go_as_one_step() {
     assert_eq!(s.selection.active, Some(PhotoId(ids[1])), "the photo left is the one selected");
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(paths.iter().all(|p| exists(p)));
+}
+
+fn exists_in(bin: &Path) -> bool {
+    std::fs::read_dir(bin).is_ok_and(|mut files| files.next().is_some())
+}
+
+/// How many bytes the files in the test's Trash have, without those named `except`.
+fn bytes_in_bin(dir: &Scratch, except: &str) -> u64 {
+    in_bin(dir).iter().filter(|name| !name.ends_with(except)).map(|name| dir.0.join("bin").join(name).metadata().unwrap().len()).sum()
+}
+
+/// Windows erases the oldest files of a full Recycle Bin, which would be the first ones of the same move.
+#[test]
+fn a_move_puts_no_more_in_the_recycle_bin_than_it_holds() {
+    const LARGEST: u64 = 10;
+    let dir = Scratch::new("bin-size");
+    let (locked, a, b, c) = (dir.file("locked.jpg", "12345678"), dir.file("a.jpg", "1234"), dir.file("b.jpg", "1234"), dir.file("c.jpg", "123"));
+    let (a_xmp, b_xmp) = (dir.file("a.xmp", "123"), dir.file("b.xmp", "123"));
+    let d = dir.file("other/d.jpg", "12345678");
+    let mut s = session(&dir);
+    s.trash = Arc::new(FolderBin { dir: dir.0.join("bin"), largest: Some(LARGEST), ..FolderBin::default() });
+    let ids: Vec<u64> = [&locked, &a, &b, &c, &d].into_iter().map(|p| add(&mut s, p)).collect();
+    let r = trash(&mut s, &ids);
+    let failed: Vec<_> = r["failed"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect();
+    assert_eq!(failed, [ids[0], ids[2]], "{r}");
+    assert!(bytes_in_bin(&dir, "-d.jpg") <= LARGEST, "{:?}", in_bin(&dir));
+    assert!(has(&s, ids[2]) && exists(&b) && exists(&b_xmp), "a photo that doesn't fit stays, and its sidecar with it");
+    assert!(!exists(&a) && !exists(&a_xmp) && !exists(&c), "there was room: the file that could not move took none");
+    assert!(!exists(&d), "another disk has its own bin");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!([&a, &a_xmp, &c, &d].into_iter().all(|p| exists(p)));
+}
+
+/// Windows can note the size of a Recycle Bin that was never used with the first file it gets.
+#[test]
+fn the_first_file_of_an_unused_recycle_bin_counts() {
+    const LARGEST: u64 = 10;
+    let dir = Scratch::new("bin-unused");
+    let (a, b) = (dir.file("a.jpg", "123456"), dir.file("b.jpg", "123456"));
+    let mut s = session(&dir);
+    s.trash = Arc::new(FolderBin { dir: dir.0.join("bin"), largest: Some(LARGEST), unused: true, ..FolderBin::default() });
+    let ids = [add(&mut s, &a), add(&mut s, &b)];
+    trash(&mut s, &ids);
+    assert!(!exists(&a) && exists(&b), "{:?}", in_bin(&dir));
+}
+
+/// A sidecar can have grown since Undo put it back.
+#[test]
+fn a_redo_puts_no_more_in_the_recycle_bin_than_it_holds() {
+    const LARGEST: u64 = 10;
+    let dir = Scratch::new("bin-size-redo");
+    let (a, b, a_xmp) = (dir.file("a.jpg", "1234"), dir.file("b.jpg", "1234"), dir.file("a.xmp", "1"));
+    let mut s = session(&dir);
+    s.trash = Arc::new(FolderBin { dir: dir.0.join("bin"), largest: Some(LARGEST), ..FolderBin::default() });
+    let ids = [add(&mut s, &a), add(&mut s, &b)];
+    trash(&mut s, &ids);
+    assert!(!exists(&a) && !exists(&a_xmp) && !exists(&b));
+    s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::write(&a_xmp, "12345").unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!exists(&a) && !exists(&a_xmp) && exists(&b), "{:?}", in_bin(&dir));
+    assert!(bytes_in_bin(&dir, "-none") <= LARGEST, "{:?}", in_bin(&dir));
 }
 
 #[test]

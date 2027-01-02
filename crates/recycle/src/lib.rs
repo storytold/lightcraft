@@ -7,7 +7,8 @@
 //! - only fixed disks have a bin (not a network share, a memory card or a USB stick), and only while
 //!   the person hasn't turned it off. An unsupported disk or a disabled bin returns [`Error::NoBin`].
 //!   An indeterminate drive lookup fails without offering permanent deletion;
-//! - a file larger than the bin is found by the size noted for the bin;
+//! - a file larger than the bin is found by the size noted for the bin. Files that each fit can be too much
+//!   together, and Windows then erases the oldest in the bin: the caller adds them up, see [`capacity`];
 //! - whatever else would delete a file is stopped when the shell announces it, or by answering its
 //!   question with No.
 //!
@@ -209,6 +210,11 @@ pub fn on_its_thread(name: &Path, before: Option<FileNumber>) -> Result<Option<P
 /// Whether the disk can have a Recycle Bin. `None` means the drive lookup was indeterminate.
 pub fn can_have_bin(folder: &Path) -> Option<bool> {
     shell::on_fixed_disk(&real_folder(folder).ok()?)
+}
+
+/// Which Recycle Bin takes the files of `folder`, and how many bytes it holds. `None` when there is no bin or no size is noted.
+pub fn capacity(folder: &Path) -> Option<(String, u64)> {
+    shell::capacity(&real_folder(folder).ok()?)
 }
 
 /// The folder on the disk it is really on: a link may lead to another one.
