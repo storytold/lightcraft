@@ -33,7 +33,7 @@ pub struct FileTypePicker {
     counts: std::collections::BTreeMap<String, usize>,
     loading: bool,
     #[serde(skip)]
-    count: crate::lightroom_import::FileTypeCount,
+    count: crate::lightroom_import::InspectionResult,
     error: Option<String>,
     /// The count just ended: the button that started it is gone, so focus goes to what replaced it.
     #[serde(skip)]
@@ -88,7 +88,7 @@ impl FileTypePicker {
                 choose.response.request_focus();
             }
             if !measuring(ui) && choose.clicked() {
-                match crate::lightroom_import::count_file_types(app, path) {
+                match crate::lightroom_import::inspect_for_dialog(app, json!({"path": path, "typesOnly": true})) {
                     Ok(count) => {
                         self.count = count;
                         self.starter = Some(choose.response.id);
@@ -282,6 +282,7 @@ pub fn import(app: &mut LightcraftApp, path: &str, req: &Request) -> Result<Valu
                 location,
                 dont_ask: false,
                 file_types: Box::new(FileTypePicker { selected: req.file_types.clone(), ..Default::default() }),
+                migration_check: Default::default(),
                 generation: app.session.library_generation(),
                 then: Vec::new(),
             });
@@ -299,6 +300,16 @@ fn into_new_library(app: &mut LightcraftApp, path: &str, req: &Request) -> Resul
     if !Path::new(path).is_file() {
         return Err(format!("{path}: there is no Lightroom catalog file here"));
     }
+    let (location, name) = new_library_details(app, path, req)?;
+    if req.file_types.is_some() {
+        // A filter that matches no original would fail the import after the library exists.
+        crate::panels::settings::check_new_library(app, &location, &name)?;
+        return crate::lightroom_import::check_types_then_new_library(app, path, req, &location, &name);
+    }
+    create_and_import(app, path, req, &location, &name)
+}
+
+fn new_library_details(app: &LightcraftApp, path: &str, req: &Request) -> Result<(PathBuf, String), String> {
     let location = match req.location.as_deref().map(str::trim) {
         Some("") => return Err("file.importLightroom: choose where to put the new library (`location`)".into()),
         Some(l) => PathBuf::from(l),
@@ -308,14 +319,7 @@ fn into_new_library(app: &mut LightcraftApp, path: &str, req: &Request) -> Resul
         return Err(format!("file.importLightroom: {}: the location must be a full folder path", location.display()));
     }
     let name = req.name.clone().unwrap_or_else(|| default_name(Path::new(path), Some(&location)));
-    if req.file_types.is_some() {
-        // a filter that matches no original would fail the import after the library exists: count the
-        // catalog's types on a worker first, and make the library only when something matches. A name
-        // or folder `app.newLibrary` would refuse is refused now, while the window is still open.
-        crate::panels::settings::check_new_library(app, &location, &name)?;
-        return crate::lightroom_import::check_types_then_new_library(app, path, req, &location, &name);
-    }
-    create_and_import(app, path, req, &location, &name)
+    Ok((location, name))
 }
 
 /// Make the library `name` in `location`, open it and start the import there.
@@ -328,9 +332,148 @@ pub(crate) fn create_and_import(app: &mut LightcraftApp, path: &str, req: &Reque
     Ok(started)
 }
 
-/// The window's choice as `file.importLightroom` params.
-fn params(catalog: &str, new_library: bool, name: &str, location: &str) -> Value {
-    if new_library { json!({"path": catalog, "into": "new", "name": name, "location": location}) } else { json!({"path": catalog, "into": "open"}) }
+/// The window's current import parameters, also used to tie a check to the choices it describes.
+fn selection(catalog: &str, new_library: bool, name: &str, location: &str, file_types: &FileTypePicker) -> Value {
+    let mut request = if new_library {
+        json!({"path": catalog, "into": "new", "name": name, "location": location})
+    } else {
+        json!({"path": catalog, "into": "open"})
+    };
+    if let Some(types) = &file_types.selected {
+        request["fileTypes"] = json!(types);
+    }
+    request
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MigrationCheck {
+    request: Value,
+    result: crate::lightroom_import::InspectionResult,
+    details: Option<std::sync::Arc<str>>,
+    /// The open catalog's revision the check read, for a merge. Another revision means photos were
+    /// added, removed or changed since, so the predicted additions and existing records may differ.
+    revision: u64,
+}
+
+/// What a check of `request` depends on in the open library: a merge reads its catalog, a new library starts empty.
+fn destination_revision(app: &LightcraftApp, request: &Value) -> u64 {
+    if request["into"] == "new" { 0 } else { app.session.catalog.revision }
+}
+
+impl MigrationCheck {
+    fn import_block(&self, request: &Value, revision: u64) -> Option<&'static str> {
+        if self.request != *request || self.revision != revision {
+            return None;
+        }
+        match self.result.get() {
+            None => Some("Wait for the check before import to finish, or cancel it."),
+            Some(result) if result["migrationPreview"]["blockingErrors"].as_array().is_some_and(|errors| !errors.is_empty()) => {
+                Some("Resolve the blocking errors and check again before importing.")
+            }
+            _ => None,
+        }
+    }
+
+    fn show(&mut self, app: &mut LightcraftApp, ui: &mut egui::Ui, request: Value, ready: bool) {
+        let tr = crate::i18n::tr;
+        let revision = destination_revision(app, &request);
+        if self.request != request || self.revision != revision {
+            // A check still running is dropped with its result and cancels itself.
+            *self = Self::default();
+        }
+        if !measuring(ui) && self.request == request && self.result.get().is_none() && app.lightroom.is_none() {
+            let _ = self.result.set(json!({"cancelled": true}));
+        }
+        let running = self.request == request && self.result.get().is_none();
+        let label = if running { tr("Cancel Check") } else { tr("Check before import") };
+        let button = Button::new(label.to_owned()).id_salt("lightroomCheck").enabled(running || (ready && app.lightroom.is_none())).show(ui);
+        register(ui, "button:lightroomCheck", &button.response);
+        if !measuring(ui) && ui.is_enabled() && button.clicked() {
+            if running {
+                crate::lightroom_import::cancel_dialog_inspection(app, &self.result);
+            } else {
+                let result =
+                    start_check(app, &request).unwrap_or_else(|error| std::sync::Arc::new(std::sync::OnceLock::from(json!({"error": error}))));
+                *self = Self { request, result, details: None, revision };
+            }
+        }
+        if self.request.is_null() {
+            return;
+        }
+        let Some(result) = self.result.get() else {
+            crate::widgets::announce_live(&ui.label(tr("Checking before import…")));
+            return;
+        };
+        if result["cancelled"] == true {
+            crate::widgets::announce_live(&ui.label(tr("Check before import cancelled.")));
+            return;
+        }
+        let report = &result["migrationPreview"];
+        let (Some(additions), Some(existing)) = (report["additions"].as_u64(), report["existing"].as_u64()) else {
+            let error = result["error"].as_str().unwrap_or_else(|| tr("The check before import did not return a report."));
+            crate::widgets::announce_live(&ui.add(egui::Label::new(error).wrap()));
+            return;
+        };
+        let warnings = report["warnings"].as_array().map_or(0, Vec::len);
+        let errors = report["blockingErrors"].as_array().map_or(0, Vec::len);
+        let summary = crate::i18n::tr_format!(
+            "Expected photo records: {additions} additions, {existing} already in the library. Warnings: {warnings}. Blocking errors: {errors}.",
+            additions = additions,
+            existing = existing,
+            warnings = warnings,
+            errors = errors
+        );
+        crate::widgets::announce_live(&ui.add(egui::Label::new(summary).wrap()));
+        let details = self.details.get_or_insert_with(|| report_details(report).into());
+        if !details.is_empty() {
+            let label = tr("Check details");
+            ui.label(label);
+            let mut text: &str = details;
+            let shown = ui.add(
+                egui::TextEdit::multiline(&mut text)
+                    .id_salt("lightroomCheckDetails")
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(1)
+                    .cursor_at_end(false),
+            );
+            let shown = crate::widgets::named(shown, label);
+            register(ui, "field:lightroomCheckDetails", &shown);
+        }
+    }
+}
+
+fn report_details(report: &Value) -> String {
+    let mut details = String::new();
+    for (key, title) in [("blockingErrors", "Blocking errors"), ("warnings", "Warnings")] {
+        let Some(messages) = report[key].as_array().filter(|messages| !messages.is_empty()) else { continue };
+        details.push_str(crate::i18n::tr(title));
+        details.push('\n');
+        for message in messages.iter().filter_map(Value::as_str) {
+            details.push_str(message);
+            details.push('\n');
+        }
+    }
+    details
+}
+
+fn start_check(app: &mut LightcraftApp, selection: &Value) -> Result<crate::lightroom_import::InspectionResult, String> {
+    let req = Request::parse(selection)?;
+    let path = selection["path"].as_str().ok_or("missing catalog path")?;
+    let mut params = req.import_params(path);
+    params["migrationPreview"] = json!(true);
+    if req.into == Some(Destination::New) {
+        let (location, name) = new_library_details(app, path, &req)?;
+        let destination = crate::panels::settings::new_library_target(&location, &name)?;
+        params["into"] = json!("new");
+        params["destination"] = json!(destination);
+    }
+    crate::lightroom_import::inspect_for_dialog(app, params)
+}
+
+pub(crate) fn check_blocks_confirm(app: &LightcraftApp, dialog: &Dialog) -> bool {
+    let Dialog::LightroomDestination { catalog, new_library, name, location, file_types, migration_check, then, .. } = dialog else { return false };
+    let request = selection(catalog, *new_library, name, location, file_types);
+    then.is_empty() && migration_check.import_block(&request, destination_revision(app, &request)).is_some()
 }
 
 /// The window's confirm button: import as chosen. "Don't ask again" is kept once a merge has
@@ -338,24 +481,27 @@ fn params(catalog: &str, new_library: bool, name: &str, location: &str) -> Value
 /// agent, the control channel) makes the window stale for both choices: nothing is merged into
 /// it, and no new library is made from defaults that described the library it replaced.
 pub fn confirm(app: &mut LightcraftApp, dialog: &Dialog) -> Result<Value, String> {
-    let Dialog::LightroomDestination { catalog, new_library, name, location, dont_ask, file_types, generation, then, .. } = dialog else {
+    let Dialog::LightroomDestination { catalog, new_library, name, location, dont_ask, file_types, migration_check, generation, then, .. } = dialog
+    else {
         return Err("not the Lightroom catalog destination window".into());
     };
     if *generation != app.session.library_generation() {
         return Err(crate::i18n::tr("Another library was opened since this window appeared: nothing was imported").to_string());
     }
-    let mut p = params(catalog, *new_library, name, location);
+    let mut p = selection(catalog, *new_library, name, location, file_types);
     if file_types.loading {
         return Err(crate::i18n::tr("Wait for the file types to load.").to_owned());
     }
     if let Some(why) = &file_types.error {
         return Err(why.clone());
     }
-    if let Some(types) = &file_types.selected {
-        if types.is_empty() {
-            return Err(crate::i18n::tr("Select at least one file type.").to_owned());
-        }
-        p["fileTypes"] = json!(types);
+    if file_types.selected.as_ref().is_some_and(FileTypes::is_empty) {
+        return Err(crate::i18n::tr("Select at least one file type.").to_owned());
+    }
+    if then.is_empty()
+        && let Some(reason) = migration_check.import_block(&p, destination_revision(app, &p))
+    {
+        return Err(crate::i18n::tr(reason).to_owned());
     }
     // several catalogs chosen: the others follow this one
     if !then.is_empty() {
@@ -406,7 +552,20 @@ fn text(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, width: f32
 /// The window's body: the two choices, the new library's name and location, and "Don't ask again".
 pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
-    let Dialog::LightroomDestination { catalog, library, photos, new_library, name, location, dont_ask, file_types, then, .. } = dialog else {
+    let Dialog::LightroomDestination {
+        catalog,
+        library,
+        photos,
+        new_library,
+        name,
+        location,
+        dont_ask,
+        file_types,
+        migration_check,
+        then,
+        generation,
+    } = dialog
+    else {
         return;
     };
     let t = crate::theme::Tokens::get(ui.ctx());
@@ -519,6 +678,17 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
             .font(Tokens::role(ui, TypeRole::Caption))
             .color(t.text_dim),
     );
+    ui.add_space(gap.row);
+    if then.is_empty() {
+        let request = selection(catalog, *new_library, name, location, file_types);
+        let ready = *generation == app.session.library_generation()
+            && !file_types.loading
+            && file_types.error.is_none()
+            && file_types.selected.as_ref().is_none_or(|types| !types.is_empty());
+        migration_check.show(app, ui, request, ready);
+    } else {
+        ui.label(tr("Choose one catalog at a time to check before importing."));
+    }
 }
 
 #[cfg(test)]
@@ -532,6 +702,17 @@ mod tests {
             let mut picker = FileTypePicker { selected: selected.clone(), ..Default::default() };
             picker.finish(Some(&cancelled), "Travel.lrcat").expect("cancelling the optional count must not block Import");
             assert_eq!(picker.selected, selected, "the current choice must not be widened");
+        }
+    }
+
+    #[test]
+    fn migration_details_include_every_affected_record() {
+        let warnings: Vec<_> = (1..=12).map(|id| format!("Image {id}: missing original")).collect();
+        let blocking = "Collection 13: missing parent";
+        let details = report_details(&json!({"warnings": warnings, "blockingErrors": [blocking]}));
+        assert!(details.lines().any(|line| line == blocking));
+        for warning in warnings {
+            assert!(details.lines().any(|line| line == warning));
         }
     }
 

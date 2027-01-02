@@ -327,6 +327,7 @@ impl LightcraftApp {
             trash_erase_later: Default::default(),
             lightroom: None,
             lightroom_last: None,
+            lightroom_checks: Default::default(),
             other_drives_waiting: Vec::new(),
             other_drives_waiting_in: 0,
             lightroom_waiting: Vec::new(),

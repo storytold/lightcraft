@@ -413,6 +413,19 @@ pub struct SkippedImage {
     pub reason: SkipReason,
 }
 
+impl SkippedImage {
+    pub(crate) fn migration_warning(&self) -> String {
+        let reason = match self.reason {
+            SkipReason::MissingFile => "its file record is missing",
+            SkipReason::MissingFolder => "its folder record is missing",
+            SkipReason::MissingRoot => "its root folder record is missing",
+            SkipReason::IncompletePath => "its original path is incomplete",
+            SkipReason::MasterSkipped => "its virtual copy master was skipped",
+        };
+        format!("image {}: skipped because {reason}", self.image)
+    }
+}
+
 /// Why a catalog image was not imported. Lightroom leaves such records behind and ignores them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -478,9 +491,11 @@ fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
 }
 
 fn validate(data: &CatalogImport) -> Result<(), String> {
-    let photos: HashMap<_, _> = data.photos.iter().map(|p| (p.source_id, p)).collect();
-    if photos.len() != data.photos.len() {
-        return Err("duplicate source photo ids".into());
+    let mut photos = HashMap::new();
+    for photo in &data.photos {
+        if photos.insert(photo.source_id, photo).is_some() {
+            return Err(format!("image {}: duplicate source photo id", photo.source_id));
+        }
     }
     for photo in &data.photos {
         let master = number(&photo.image, "masterImage");
@@ -498,7 +513,7 @@ fn validate(data: &CatalogImport) -> Result<(), String> {
         let mut at = *id;
         while let Some(r) = collections.get(&at) {
             if seen.len() >= 64 || !seen.insert(at) {
-                return Err("cyclic or overly deep collection hierarchy".into());
+                return Err(format!("collection “{}” ({at}): cyclic or overly deep collection hierarchy", text(r, "name")));
             }
             at = number(r, "parent");
             if at == 0 {
@@ -1472,6 +1487,23 @@ fn first_of_each_collection<'a>(data: &'a CatalogImport, mut warnings: Option<&m
     rows
 }
 
+impl CatalogImport {
+    /// Collection data the importer leaves out or keeps only in its recovery archive.
+    pub(crate) fn migration_collection_warnings(&self, warnings: &mut Vec<String>) {
+        for collection in first_of_each_collection(self, None) {
+            let kind = text(collection, "creationId");
+            let limit = if number(collection, "systemOnly") != 0 {
+                "system-only collection will be skipped"
+            } else if ["print", "book", "slideshow", "web"].iter().any(|kind_part| kind.split('.').any(|part| part == *kind_part)) {
+                "collection will migrate as an album without its layout or presentation settings"
+            } else {
+                continue;
+            };
+            warnings.push(format!("collection “{}” ({}): {limit}", text(collection, "name"), number(collection, "id_local")));
+        }
+    }
+}
+
 fn assign_collection_albums(
     catalog: &lightcraft_catalog::Catalog,
     data: &CatalogImport,
@@ -1500,9 +1532,11 @@ fn assign_collection_albums(
         if data.catalog_id.is_none()
             && [Some(&path_key), original_key.as_ref()].into_iter().flatten().any(|k| index.collection_owners.contains_key(k))
         {
-            return Err(error(
-                "the Lightroom catalog has no stable identity and its path was previously associated with a catalog; cannot safely match collections",
-            ));
+            return Err(error(format!(
+                "collection “{}” ({}): the Lightroom catalog has no stable identity and its path was previously associated with a catalog",
+                text(collection, "name"),
+                number(collection, "id_local")
+            )));
         }
         // a key recorded for another catalog (by its id) is not this one, whatever its path
         let mine = |k: &String| match (data.catalog_id.as_ref(), index.collection_owners.get(k)) {
@@ -1551,6 +1585,7 @@ fn stage_collections(
     rows: Vec<&Row>,
     albums: &HashMap<i64, lightcraft_catalog::AlbumId>,
     ids: &HashMap<i64, PhotoId>,
+    archived: bool,
     warnings: &mut Vec<String>,
 ) -> Vec<Op> {
     let mut ops = Vec::new();
@@ -1596,7 +1631,13 @@ fn stage_collections(
         let mut album = Album::new(id, text(collection, "name"));
         album.folder = text(collection, "creationId").contains("group");
         if text(collection, "creationId").contains("smart") {
-            warnings.push(format!("{}: smart rules preserved in archive; imported current membership", album.name));
+            // Only a saved archive keeps the rules; a preview or an import that saves none migrates the membership alone.
+            let rules = if archived {
+                "smart rules preserved in archive; imported current membership"
+            } else {
+                "imported current membership only; the smart rules are kept only if a recovery archive is saved"
+            };
+            warnings.push(format!("collection “{}” ({}): {rules}", album.name, number(collection, "id_local")));
         }
         if !album.folder {
             // (each photo once, in collection order: two catalogue rows of one file are one photo here, #6125)
@@ -2275,6 +2316,11 @@ impl LightroomApply {
         cloud_only: usize,
     ) -> crate::Result<()> {
         let mut warnings = Vec::new();
+        for warning in &files.warnings {
+            warnings.extend(
+                catalog_notes(std::slice::from_ref(warning)).into_iter().map(|note| format!("{}: unsupported develop setting {note}", warning.path)),
+            );
+        }
         let duplicates: HashMap<_, _> =
             files.duplicates.iter().filter_map(|d| d.existing.map(|id| (key(&d.path), (PhotoId(id), d.file.as_deref())))).collect();
         let mut by_path = HashMap::new();
@@ -2599,7 +2645,7 @@ impl LightroomApply {
             // Recheck allocation and ownership against the live catalog after the last batch.
             let albums = assign_collection_albums(&s.catalog, &self.data, &rows, &mut index)?;
             let live_ids = self.rows.ids.iter().filter(|(_, id)| s.catalog.photo(**id).is_some()).map(|(src, id)| (*src, *id)).collect();
-            let ops = stage_collections(&s.catalog, &self.data, rows, &albums, &live_ids, &mut warnings);
+            let ops = stage_collections(&s.catalog, &self.data, rows, &albums, &live_ids, archive_path.is_some(), &mut warnings);
             album_count = albums.len();
             if !ops.is_empty() {
                 s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;

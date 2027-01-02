@@ -22,6 +22,9 @@ use serde_json::Value;
 use crate::import::{ImportJob, ImportMode, ImportOptions, Prepared};
 use crate::lightroom_catalog::{self, CatalogImport, CatalogPhoto, ImportIndex, LightroomApply, MappedPhoto, Shape, catalog_photo, key};
 
+mod inspection;
+pub use inspection::LightroomInspection;
+
 const COMMAND: &str = "library.importLightroom";
 const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 /// Catalog photos per batch: each batch is added in one short owner-thread step.
@@ -172,7 +175,7 @@ pub struct LightroomBatch {
     photos: Vec<MappedPhoto>,
     normal: Prepared,
     missing_sources: HashSet<String>,
-    cloud_only: usize,
+    cloud_sources: HashSet<String>,
     token: LightroomLibraryToken,
 }
 
@@ -188,7 +191,7 @@ impl LightroomBatch {
 
     #[cfg(test)]
     pub(crate) fn cloud_only(&self) -> usize {
-        self.cloud_only
+        self.cloud_sources.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -368,17 +371,18 @@ pub struct LightroomJob {
 impl LightroomJob {
     /// Snapshot session state only.  This constructor performs no filesystem work.
     pub fn new(s: &mut crate::Session, path: PathBuf, update_existing: bool) -> crate::Result<Self> {
+        Self::new_with_progress(s, path, update_existing, LightroomProgress::default())
+    }
+
+    fn new_with_progress(s: &mut crate::Session, path: PathBuf, update_existing: bool, progress: LightroomProgress) -> crate::Result<Self> {
         let mut import = ImportJob::new(s, options())?;
         import.list_folders = true;
-        let progress = LightroomProgress {
-            read_done: Arc::clone(&import.read_done),
-            probe_total: Arc::clone(&import.read_total),
-            folder_total: Arc::clone(&import.folder_total),
-            folder_done: Arc::clone(&import.folder_done),
-            sidecar_total: Arc::clone(&import.sidecar_total),
-            sidecar_done: Arc::clone(&import.sidecar_done),
-            ..LightroomProgress::default()
-        };
+        import.read_done = Arc::clone(&progress.read_done);
+        import.read_total = Arc::clone(&progress.probe_total);
+        import.folder_total = Arc::clone(&progress.folder_total);
+        import.folder_done = Arc::clone(&progress.folder_done);
+        import.sidecar_total = Arc::clone(&progress.sidecar_total);
+        import.sidecar_done = Arc::clone(&progress.sidecar_done);
         let archive_dir = s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join("Interop"));
         let existing = s
             .catalog
@@ -567,7 +571,7 @@ impl LightroomJob {
         let before = self.progress.read_done.load(Ordering::Relaxed);
         // Each original is looked for once. A missing one is not read: its catalog record is
         // enough for a placeholder, and probing it would only add failed I/O and errors.
-        let (mut paths, mut missing_sources, mut cloud_only, mut masters) = (Vec::new(), HashSet::new(), 0, 0usize);
+        let (mut paths, mut missing_sources, mut cloud_sources, mut masters) = (Vec::new(), HashSet::new(), HashSet::new(), 0usize);
         for p in photos.iter().filter(|p| is_master(p)) {
             if cancel.load(Ordering::Relaxed) {
                 return Some(Err(cancelled()));
@@ -581,7 +585,7 @@ impl LightroomJob {
             if !p.original_is_file() {
                 missing_sources.insert(k);
             } else if (self.placeholder)(Path::new(&p.path)) {
-                cloud_only += 1;
+                cloud_sources.insert(k);
             } else {
                 paths.push(p.path.clone());
             }
@@ -635,7 +639,7 @@ impl LightroomJob {
         let probed = self.progress.read_done.load(Ordering::Relaxed) - before;
         self.progress.read_skipped.fetch_add(masters.saturating_sub(probed), Ordering::Relaxed);
         self.progress.prepared_masters.fetch_add(masters, Ordering::Relaxed);
-        Some(Ok(LightroomBatch { photos: mapped, normal, missing_sources, cloud_only, token: self.token.clone() }))
+        Some(Ok(LightroomBatch { photos: mapped, normal, missing_sources, cloud_sources, token: self.token.clone() }))
     }
 }
 
@@ -718,7 +722,7 @@ impl LightroomImport {
                 }
             };
             let file_step = s.committed_step(&before);
-            if let Err(e) = apply.batch(s, batch.photos, files, &batch.missing_sources, batch.cloud_only) {
+            if let Err(e) = apply.batch(s, batch.photos, files, &batch.missing_sources, batch.cloud_sources.len()) {
                 if let Some(step) = file_step {
                     if let Err(back) = s.take_back(step, before) {
                         return Err(crate::EngineError::Other(format!("{e}; the photos it added could not be taken back: {back}")));
@@ -752,7 +756,13 @@ impl LightroomImport {
     /// Finish the import: its collections become albums when `complete` (every batch was added;
     /// a cancelled import adds them when imported again), and the report. The archive-index write (the photos added, so importing again continues) is
     /// returned for a worker.
-    pub fn finish(mut self, s: &mut crate::Session, complete: bool) -> crate::Result<LightroomCompletion> {
+    pub fn finish(self, s: &mut crate::Session, complete: bool) -> crate::Result<LightroomCompletion> {
+        self.finish_measured(s, complete, false).map(|(completion, _)| completion)
+    }
+
+    /// [`finish`](Self::finish), also giving the serialized size of the import index the finished import holds when
+    /// `measure` (for a session that has no library to write it to).
+    fn finish_measured(mut self, s: &mut crate::Session, complete: bool, measure: bool) -> crate::Result<(LightroomCompletion, Option<usize>)> {
         // (another library's undo steps and albums are not this import's to touch)
         if !self.token.matches(s) {
             return Err(error("Lightroom import belongs to a different open library"));
@@ -772,7 +782,8 @@ impl LightroomImport {
             }
         })?;
         s.step_kept(before);
-        Ok(LightroomCompletion { report, finalization: self.index_write()? })
+        let index_bytes = if measure { Some(serde_json::to_vec(&self.apply.index).map_err(|e| error(e.to_string()))?.len()) } else { None };
+        Ok((LightroomCompletion { report, finalization: self.index_write()? }, index_bytes))
     }
 }
 
@@ -971,7 +982,13 @@ mod tests {
                 MappedPhoto::new(p, shape, s.xmp.region_frame)
             })
             .collect();
-        LightroomBatch { photos, normal: Prepared::default(), missing_sources, cloud_only: 0, token: LightroomLibraryToken::capture(s) }
+        LightroomBatch {
+            photos,
+            normal: Prepared::default(),
+            missing_sources,
+            cloud_sources: HashSet::new(),
+            token: LightroomLibraryToken::capture(s),
+        }
     }
 
     fn import_all(s: &mut crate::Session, batches: Vec<Vec<CatalogPhoto>>) -> LightroomCompletion {

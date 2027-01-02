@@ -25,6 +25,15 @@ unless Settings says to always merge (*Turning the question off*, below):
 The window opens on *Merge* when the open library has no photos (there is nothing to merge with) and on *Create a
 new library* when it has some.
 
+## Check before importing
+
+1. Choose the destination for a single catalog. If you want to import only some formats, use **Choose File Types…** and select those formats.
+2. Select **Check before import**. LightCraft reads the catalog and checks what would happen with your current choices. It leaves the catalog, originals and destination library unchanged.
+3. Review the expected new and existing photo counts. **Check details** lists warnings about affected photos, settings and collections, along with any errors that would block the import.
+4. Fix any blocking errors and check again. Changing the file types or destination clears the report so you can check your new choices. Select **Cancel Check** to stop the check and keep the import dialog open.
+
+The check estimates what the import will do with the files and library available at the time. An original can go offline or the library can change before you import.
+
 **Turning the question off.** Settings → General → Library → *When importing a Lightroom catalog*: *Ask where to
 import it* (the default) or *Always merge into the open library* (how imports always worked before). The window's
 *Don't ask again (always merge into the open library)* checkbox, offered with *Merge*, picks the second; the window
@@ -49,8 +58,11 @@ Equivalent commands:
 
 ```text
 lightcraft-cli run --library "LightCraft Library" library.inspectLightroom path="Lightroom Catalog.lrcat"
+lightcraft-cli run --library "LightCraft Library" library.inspectLightroom path="Lightroom Catalog.lrcat" migrationPreview=true
 lightcraft-cli run --library "LightCraft Library" library.importLightroom path="Lightroom Catalog.lrcat"
 ```
+
+Set `migrationPreview: true` in `library.inspectLightroom` to get `migrationPreview.additions` and `migrationPreview.existing` as counts, plus `migrationPreview.warnings` and `migrationPreview.blockingErrors` as lists of messages. Use the same `fileTypes` and `updateExisting` selection as the intended import. The default `into: "open"` checks the current library. Use `into: "new"` and `destination` with the absolute path of the proposed library folder to check against an empty library without creating it. [Connected automation and cancellation](control-protocol.md#import-lightroom-catalog-where-the-catalog-goes)
 
 The import itself (`library.importLightroom`, `lightcraft-cli run`) adds records to the currently open LightCraft
 library; only the desktop window above can make a new library for it first. The desktop result stays open until dismissed and

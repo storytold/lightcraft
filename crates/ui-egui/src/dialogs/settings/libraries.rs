@@ -278,7 +278,12 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
 /// a caller that has other work to do before it makes the library.
 pub(crate) fn check_new_library(app: &LightcraftApp, location: &std::path::Path, name: &str) -> Result<(), String> {
     can_switch_library(app)?;
-    check_library_folder(&location.join(valid_library_name(name)?))
+    check_library_folder(&new_library_target(location, name)?)
+}
+
+/// Resolve the final folder with the desktop library name rules, without reading or creating it.
+pub(crate) fn new_library_target(location: &std::path::Path, name: &str) -> Result<std::path::PathBuf, String> {
+    Ok(location.join(valid_library_name(name)?))
 }
 
 /// A new library's folder must not hold a library already, nor anything else.

@@ -321,6 +321,65 @@ fn an_optional_type_count_preserves_the_previous_import_result_and_can_be_dismis
     assert_eq!(open_dir(&h), Some(f.lib.clone()));
 }
 
+#[test]
+fn keyboard_check_keeps_the_destination_and_announces_blocking_details() {
+    use egui::accesskit::{Live, Role};
+
+    let f = Fixture::new("migration-check");
+    let mut h = f.app(false);
+    h.view.ctx.enable_accesskit();
+    let revision = h.app.session.catalog.revision;
+    h.app.run("file.importLightroom", json!({"path": f.lrcat()})).unwrap();
+    h.step();
+    h.step();
+    let check = crate::control::widget_hit(&h.app, "button:lightroomCheck").unwrap().id;
+    h.view.ctx.memory_mut(|mem| mem.request_focus(check));
+    h.step();
+    assert_eq!(h.view.accesskit.as_ref().unwrap().focus, check.accesskit_id());
+    assert_eq!(h.request("ui.key", json!({"key": "Space"}), T)["ok"], true);
+    let report = import_ends(&mut h, &f.lrcat);
+    assert!(report["migrationPreview"]["blockingErrors"][0].as_str().unwrap().contains(&f.lrcat()));
+    h.step();
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert_eq!(tree.focus, check.accesskit_id());
+    assert!(
+        tree.nodes.iter().any(|(_, node)| node.live() == Some(Live::Polite) && node.value().is_some_and(|value| value.contains("Blocking errors:")))
+    );
+    assert!(
+        tree.nodes.iter().any(|(_, node)| node.role() == Role::MultilineTextInput && node.label() == Some("Check details") && node.is_read_only())
+    );
+    let response = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(destination(&h).map(|draft| draft.0), Some(true));
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+    assert_eq!(h.app.session.catalog.revision, revision);
+    assert!(!f.root.join("Travel").exists());
+    click(&mut h, "radio:lightroomDestination-open");
+    assert!(!has(&h, "field:lightroomCheckDetails"), "the report describes the previous destination");
+}
+
+#[test]
+fn connected_migration_inspection_reaches_the_engine() {
+    let f = Fixture::new("migration-control");
+    let mut h = f.app(true);
+    let request = json!({"command":"library.inspectLightroom", "params":{"path":f.lrcat(),"fileTypes":["arw"],"migrationPreview":true,"wait":true}});
+    let reply = h.request("engine.executeWithMigrationPreview", request, T);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["migrationPreview"]["additions"], 0);
+    assert!(reply["result"]["migrationPreview"]["blockingErrors"][0].is_string());
+    let first = reply["result"]["checkId"].as_u64().unwrap();
+    let mut another = f.root.join("other");
+    another.set_extension("lrcat");
+    std::fs::write(&another, b"not a catalog").unwrap();
+    let request = json!({"command":"library.inspectLightroom", "params":{"path":another,"migrationPreview":true,"wait":true}});
+    let second = h.request("engine.executeWithMigrationPreview", request, T);
+    assert_ne!(second["result"]["checkId"], first);
+    let status = json!({"command":"library.inspectLightroom", "params":{"status":true,"checkId":first,"cancel":true,"wait":true}});
+    let polled = h.request("engine.executeWithMigrationPreview", status, T);
+    assert_eq!(polled["result"], reply["result"], "{polled}");
+    assert!(h.app.ui.dialog.is_none());
+}
+
 /// An empty library has nothing to merge with: the window opens on Merge.
 #[test]
 fn an_empty_library_opens_the_window_on_merge() {
@@ -749,6 +808,7 @@ fn the_destination_window_keeps_the_other_catalogs_only_when_it_starts_an_import
         generation,
         then,
         file_types: Default::default(),
+        migration_check: Default::default(),
     };
     crate::lightroom_destination::confirm(&mut h.app, &merge).unwrap();
     assert!(h.app.lightroom.is_some(), "the first catalog is importing");

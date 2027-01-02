@@ -570,6 +570,12 @@ the terminal running `lightcraft-cli`) to control Photos. After that, any client
 read to the user's Photos library (and so to iCloud Photos when that is on), not only exported ones: see [Who
 can add what](apple-photos.md#how-it-works).
 
+## Check a catalog before importing
+
+Call `command_run` with `id: "library.inspectLightroom"` and `params` containing `path` and `migrationPreview: true`. Pass `fileTypes` to check a selection of formats. To check a new library, pass `into: "new"` and `destination` with the absolute path of the proposed library folder. Otherwise the check uses the open library. The `migrationPreview` report gives the expected additions, existing photo records, warnings and blocking errors. [Catalog import guide](lightroom-catalog-import.md#check-before-importing)
+
+An MCP server running without a window returns the completed report. Send `notifications/cancelled` with `params.requestId` set to the request ID to stop an in-flight `command_run` or `cmd_library_inspectLightroom` check. When connected to the desktop, start the check without `wait: true` and use the returned `checkId` with `library.inspectLightroom {status: true, checkId}` to get the result or add `cancel: true` to stop that check.
+
 ## Export progress and cancellation
 
 A successful photo file write through `app.export`, `export.contactSheet` or Edit In (`photo.editExternal`) records a
