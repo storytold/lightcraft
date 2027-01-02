@@ -73,6 +73,12 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
+### Monochrome raw photos keep the camera's contrast
+- A raw shot in a camera's black-and-white mode (for example a Nikon Z 5 NEF) could still open flat and hazy when
+  small 8-bit JPEG rounding errors in bright tones pushed its embedded preview past the grey check. LightCraft now
+  checks channel spread in display values, so standard photos with those previews can keep the camera's tone curve
+  and retain their colour (#4978).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
