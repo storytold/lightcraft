@@ -283,3 +283,53 @@ fn an_upgrade_during_an_import_does_not_make_it_import_a_photo_twice() {
     assert_eq!(probed.content_hash, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A library photo known by `hashes` (older hash, SHA-256) of its file, and a copy of that file which was only
+/// browsed, its record knowing it by `browsed`. Returns the session and the copy's path.
+fn library_with_a_browsed_copy(
+    tag: &str,
+    photo: fn(&Path) -> (Option<String>, Option<String>),
+    browsed: fn(&Path) -> (Option<String>, Option<String>),
+) -> (Session, PathBuf, String) {
+    let dir = temp_dir(tag);
+    let original = dir.join("original").join("a.png");
+    write_png(&original, 5);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let copy = dir.join("incoming").join("copy.png");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(&original, &copy).unwrap();
+    let copy = copy.to_string_lossy().to_string();
+    let r = s.execute("library.import", &json!({"paths": [copy], "local": true})).unwrap();
+    let local = PhotoId(r["imported"][0].as_u64().unwrap());
+    let set = |id, (content_hash, sha256)| Op::SetHashes { id, content_hash, sha256 };
+    s.apply_digests(vec![set(id, photo(&original)), set(local, browsed(&original))]);
+    (s, dir, copy)
+}
+
+fn by_older_hash(file: &Path) -> (Option<String>, Option<String>) {
+    (older(&content(file)), None)
+}
+
+fn by_sha256(file: &Path) -> (Option<String>, Option<String>) {
+    (None, Some(content(file).sha256))
+}
+
+/// Given a copy of a library photo's file that was only browsed, its record and the photo known by different
+/// hashes (the photo still by the older one and the record by the SHA-256, or the record kept from before SHA-256s
+/// and the photo upgraded since), when the copy is imported, then it is offered as, and found to be, the photo's
+/// duplicate: the library gets no second photo of it.
+#[test]
+fn a_browsed_copy_known_by_another_hash_than_its_photo_is_still_its_duplicate() {
+    for (tag, photo, browsed) in
+        [("browsed-sha256", by_older_hash as fn(&Path) -> _, by_sha256 as fn(&Path) -> _), ("browsed-older", by_sha256, by_older_hash)]
+    {
+        let (mut s, dir, copy) = library_with_a_browsed_copy(tag, photo, browsed);
+        let scan = s.execute("library.importPreview", &json!({"paths": [copy]})).unwrap();
+        assert_eq!(scan["candidates"][0]["duplicate"], "content", "{tag}: {scan}");
+        let r = s.execute("library.import", &json!({"paths": [copy]})).unwrap();
+        assert_eq!(s.catalog.photos().filter(|p| !p.local).count(), 1, "{tag}: {r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

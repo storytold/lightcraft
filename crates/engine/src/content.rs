@@ -31,6 +31,14 @@ pub(crate) fn indexed(p: &lightcraft_catalog::Photo) -> Option<&str> {
     p.sha256.as_deref().or(p.content_hash.as_deref())
 }
 
+/// Whether a content recorded as `key` can be compared with whatever a library has: the older hash can't with the
+/// photos known by their SHA-256 alone (every one catalogued since, at least), and a SHA-256 can't with photos still
+/// known by the older hash alone (`on_older`: the library has such photos). A browsed file whose record can't is
+/// read again when it is imported, which takes what it is compared by.
+pub(crate) fn compares_with_library(key: &str, on_older: bool) -> bool {
+    is_sha256(key) && !on_older
+}
+
 /// The one string to record for a file just read.
 pub(crate) fn key_of(info: &crate::media::ProbeInfo) -> Option<&str> {
     info.sha256.as_deref().or(info.content_hash.as_deref())

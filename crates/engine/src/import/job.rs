@@ -1130,6 +1130,9 @@ impl ImportJob {
         let verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
         let mut todo = Vec::new();
         let mut changed = HashMap::new();
+        let on_older = self._older_hash.is_some();
+        // (a record kept from a browse may say what its file is by another hash than the library's photos are known by)
+        let read_again = |hash: &Option<String>| hash.as_deref().is_some_and(|h| !crate::content::compares_with_library(h, on_older));
         for (f, verdict) in files.into_iter().zip(verdicts) {
             match self.by_path.get(f.as_str()).cloned() {
                 // A known deleted path is only a candidate. Its bytes might belong to another photo now.
@@ -1147,6 +1150,10 @@ impl ImportJob {
                         todo.push(f);
                     }
                     Some(BrowsedFile::Changed) => {
+                        changed.insert(f.clone(), id);
+                        todo.push(f);
+                    }
+                    Some(BrowsedFile::Unchanged) | None if read_again(&hash) => {
                         changed.insert(f.clone(), id);
                         todo.push(f);
                     }

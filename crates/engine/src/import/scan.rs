@@ -385,9 +385,18 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     let mut replaced: HashMap<PathBuf, PhotoId> = HashMap::new();
     let browsed: Vec<(&str, u64)> =
         files.iter().filter_map(|f| by_path.get(Path::new(f)).filter(|(_, c, _)| c.local).map(|(_, c, _)| (f.as_str(), c.file_size))).collect();
+    let on_older = input._older_hash.is_some();
     for ((f, _), checked) in browsed.iter().zip(browsed_files_changed(&browsed, &progress.cancel)) {
         match checked {
-            BrowsedFile::Unchanged => {}
+            // (so is one whose record says what it is by another hash than the library's photos are known by)
+            BrowsedFile::Unchanged => {
+                let read_again = by_path
+                    .get(Path::new(f))
+                    .is_some_and(|(_, _, h)| h.as_deref().is_some_and(|h| !crate::content::compares_with_library(h, on_older)));
+                if read_again && let Some((id, ..)) = by_path.remove(Path::new(f)) {
+                    replaced.insert(PathBuf::from(f), id);
+                }
+            }
             BrowsedFile::Changed => {
                 if let Some((id, ..)) = by_path.remove(Path::new(f)) {
                     replaced.insert(PathBuf::from(f), id);
