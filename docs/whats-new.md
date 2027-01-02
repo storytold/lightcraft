@@ -51,6 +51,10 @@
   tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
   opens as before, and so do photos that already got their look from the JPEG (issue #7557).
 
+### Exported photos keep their color label
+- A photo exported with its metadata now carries its color label as well as its stars, so other apps and a later import
+  show both. Before, the label was left out (#7714). AVIF files still carry only the stars.
+
 ### Exporting again with Skip is quick
 - With "If file exists" set to Skip, a photo whose file is already in the folder is now skipped at once. Before,
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
@@ -112,6 +116,7 @@
   instead of "NIKON CORPORATION NIKON Z 8", "Canon EOS R5" instead of "Canon Canon EOS R5". Existing files keep their
   names. If your import folders contain `{camera}`, new imports go into a folder with the new name.
 - The filter bar's Camera list shows the plain names too, so its button no longer reads "NIKON CORPORATION NIK…".
+- The camera lines of the info overlay on the open photo (Loupe Overlay) show the same plain name.
 
 ### Set as Before uses the version you picked
 - With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
