@@ -546,6 +546,8 @@ impl LightcraftApp {
             self.ui.second_compare = None;
             self.cancel_stale_second_photo(generation);
         }
+        self.ui.crop_reset_photos.retain(|&(library, _)| library == generation);
+        self.pending_crop_reset = self.live_crop_reset();
         self.shown_library = Some(generation);
         // an edit still recorded names photos of the library that was left (their ids are local to
         // it): it is dropped, never run against this one

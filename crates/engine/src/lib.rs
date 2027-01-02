@@ -765,7 +765,7 @@ impl Interaction {
     }
 
     /// What the interaction's step goes back to: the settings it started from, or the edit committed over it since.
-    fn base(&self) -> &Arc<DevelopSettings> {
+    pub fn base(&self) -> &Arc<DevelopSettings> {
         self.superseded.as_ref().map_or(&self.original, |(settings, _)| settings)
     }
 

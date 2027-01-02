@@ -649,6 +649,10 @@ pub struct UiState {
     /// Last explicitly chosen aspect, retained across photos and app launches; `None` (nothing
     /// chosen yet) crops locked to the photo's own shape, as Lightroom starts (#991).
     pub crop_default_aspect: Option<serde_json::Value>,
+    /// Photos reset since the last aspect choice, keyed by library generation and photo id.
+    /// A remembered ratio may only offer a full-frame crop on them.
+    #[serde(skip)]
+    pub crop_reset_photos: HashSet<(u64, lightcraft_catalog::PhotoId)>,
     /// The saved or built-in aspect ratio picked in the aspect menu, for each photo it was picked on: a saved ratio and
     /// another saved one or a built-in can be the same shape (or the photo's own), and the menu shows the one picked
     /// while that photo's crop is locked to its shape (review of #3762). Another photo's crop of the same shape is not
@@ -1325,6 +1329,7 @@ impl Default for UiState {
             mask_overlay_all: false,
             crop_overlay: CropOverlay::Thirds,
             crop_default_aspect: None,
+            crop_reset_photos: Default::default(),
             crop_aspect_picked: Default::default(),
             crop_aspect_picked_last: None,
             crop_overlay_orient: 0,
@@ -1672,14 +1677,21 @@ impl UiState {
             self.language = crate::i18n::default_language();
         }
     }
-    /// Carry over from `now`, the state a `ui.set` replaces, the saved or built-in ratio picked by name in the aspect
-    /// menu (runtime only): two ratios of one shape are told apart only by it. The one picked with the remembered
-    /// ratio goes with that ratio, so it stays only while the call leaves the remembered ratio as it is.
-    pub(crate) fn keep_picked_aspect(&mut self, now: &Self) {
+    /// Carry the runtime crop aspect state across `ui.set`. The last picked name goes with the remembered ratio.
+    /// A ratio sent as `[3, 2]` is the one stored as `[3.0, 2.0]`. Says whether the remembered ratio was left as it is.
+    pub(crate) fn keep_crop_aspect_state(&mut self, now: &Self) -> bool {
         self.crop_aspect_picked = now.crop_aspect_picked.clone();
-        if self.crop_default_aspect == now.crop_default_aspect {
+        let same_ratio = match (&self.crop_default_aspect, &now.crop_default_aspect) {
+            (Some(serde_json::Value::Array(a)), Some(serde_json::Value::Array(b))) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || x.as_f64().is_some_and(|x| y.as_f64() == Some(x)))
+            }
+            (a, b) => a == b,
+        };
+        if same_ratio {
+            self.crop_reset_photos.clone_from(&now.crop_reset_photos);
             self.crop_aspect_picked_last = now.crop_aspect_picked_last.clone();
         }
+        same_ratio
     }
 
     /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
@@ -1782,6 +1794,16 @@ fn lenient_generation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::
 fn lenient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingCropReset {
+    pub(crate) library: u64,
+    pub(crate) interaction: u64,
+    pub(crate) photo: lightcraft_catalog::PhotoId,
+    /// The interaction's cancel comes back to a cropped photo: a cancel that finds it uncropped was restored from a
+    /// commit made after the Reset.
+    pub(crate) restores_crop: bool,
 }
 
 /// The engine interaction a UI gesture began, so the gesture cancels only that one. An automation client can

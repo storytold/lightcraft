@@ -936,7 +936,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.dragging_control = app.ui.dragging_control.take();
                     u.dragging_interaction = app.ui.dragging_interaction.take();
                     u.mask_curve_drag = app.ui.mask_curve_drag.take();
-                    u.keep_picked_aspect(&app.ui);
+                    if !u.keep_crop_aspect_state(&app.ui) {
+                        // a Reset being previewed goes with the ratio it was made under
+                        app.pending_crop_reset = None;
+                    }
                     u.scope_region = app.ui.scope_region;
                     u.pixel_pins = std::mem::take(&mut app.ui.pixel_pins);
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
