@@ -117,6 +117,9 @@ pub struct SyncInput {
     /// The photos with an automatic sidecar write waiting ([`Session::unsaved_sidecars`]): the library is ahead of their
     /// sidecars, so those aren't offered as news.
     waiting: std::collections::BTreeSet<PhotoId>,
+    /// Whether changes are written to sidecars automatically: then a photo whose regions no save has written waits for one
+    /// too, also after its library was closed ([`crate::sidecar::SidecarData::beside_unsaved_regions`]).
+    auto_write: bool,
 }
 
 /// What changed in a folder since it came into the library.
@@ -238,6 +241,7 @@ impl SyncInput {
         let detector_edits = ids.iter().filter_map(|id| s.detector_region_edits.get(id).map(|n| (*id, *n))).collect();
         let luts = s.lut_profiles.clone().into();
         let waiting = s.unsaved_sidecars.clone();
+        let auto_write = s.xmp.auto_write;
         Ok(SyncInput {
             folder: path.to_string(),
             scan,
@@ -248,6 +252,7 @@ impl SyncInput {
             luts,
             detector_edits,
             waiting,
+            auto_write,
         })
     }
 }
@@ -264,7 +269,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
 
 /// Like [`scan_with`], with an explicit choice of checks for known photos.
 pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode) -> FolderChanges {
-    let SyncInput { folder, scan, ids, naming, region_frame, labels, luts, detector_edits, waiting } = input;
+    let SyncInput { folder, scan, ids, naming, region_frame, labels, luts, detector_edits, waiting, auto_write } = input;
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
@@ -282,7 +287,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     // (how many photos there are to check is known before the walk; while the walk runs, the
     // folders and files it listed tell how far it is)
     progress.to_check.store(photos.len(), std::sync::atomic::Ordering::Relaxed);
-    let mut listing = Listing { mode, waiting, ..Default::default() };
+    let mut listing = Listing { mode, waiting, auto_write, ..Default::default() };
     let known = (mode == SyncMode::Fast).then(|| seen.iter().filter_map(|p| p.library_file().map(Path::new)).collect());
     let (files, _) = crate::import::expand_noting(
         std::slice::from_ref(&folder),
@@ -482,6 +487,8 @@ pub(crate) struct Listing {
     folders: HashMap<PathBuf, Listed>,
     /// [`SyncInput::waiting`].
     waiting: std::collections::BTreeSet<PhotoId>,
+    /// [`SyncInput::auto_write`].
+    auto_write: bool,
     /// How often the disk was asked after all (for the tests, and the log).
     pub(crate) asked: std::sync::atomic::AtomicUsize,
 }
@@ -752,7 +759,7 @@ fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLooku
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
     let Ok(sc) = crate::sidecar::parse_sidecar_with(&text, crate::crs::Target::for_photo(p), naming.region_frame) else { return false };
-    let sc = sc.with_orientation_known(p.meta.file_orientation, path).resolve_label(labels);
+    let sc = sc.beside_unsaved_regions(p, listing.auto_write).with_orientation_known(p.meta.file_orientation, path).resolve_label(labels);
     let mut q = p.clone();
     // (read as Read Metadata from File reads it: the same profiles, the same camera rule; else a sidecar the read
     // changes nothing from would be news at every synchronize)
@@ -1013,6 +1020,11 @@ impl SyncCommit {
                 let before = s.take_kept_own_profile();
                 let mut ops = Vec::new();
                 for (id, path, sc) in read {
+                    // (as the scan compared it; the photo may have been edited since)
+                    let sc = match s.catalog.photo(id) {
+                        Some(p) => sc.map(|sc| sc.beside_unsaved_regions(p, s.xmp.auto_write)),
+                        None => sc,
+                    };
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
                         Ok(op) => ops.push(op),
                         Err(e) => report.failed.push((path, e.to_string())),

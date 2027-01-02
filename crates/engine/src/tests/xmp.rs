@@ -4089,6 +4089,26 @@ fn the_orientation_is_read_only_for_a_photo_with_faces() {
     let p = s.catalog.photo(id).unwrap();
     assert_eq!((p.meta.file_orientation, p.meta.regions.len()), (Some(Orientation::Rotate270), 1));
     let _ = std::fs::remove_dir_all(&src);
+
+    // an upright one, whose boxes were drawn on a stated size: the packet, the orientation kept and the one the boxes are
+    // read by all come from one read, whether or not the catalog knows the orientation
+    let src = temp_dir("orientation-only-with-faces-upright-raw");
+    let file = src.join("u.dng");
+    std::fs::write(&file, turned_dng(Orientation::Normal, Some(STORED_FRAME_REGIONS))).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    for known in [None, Some(Orientation::Normal)] {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.file_orientation = known;
+        s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        crate::read_file::OPENED.take();
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        let opened = crate::read_file::OPENED.take();
+        assert_eq!(opened.iter().filter(|f| **f == file).count(), 1, "known {known:?}: {opened:?}");
+        assert_eq!(s.catalog.photo(id).unwrap().meta.file_orientation, Some(Orientation::Normal));
+    }
+    let _ = std::fs::remove_dir_all(&src);
 }
 
 /// A synthetic DNG stored turned by `o` (its own Orientation tag, what the raw decoder reads), with `xmp` embedded.
@@ -4144,6 +4164,24 @@ fn synchronize_reads_boxes_by_the_imports_orientation_as_read_metadata_does() {
     assert_eq!(sc.clone().with_orientation_known(None, &path).orientation, want);
     // and the catalog's own wins without the file being read
     assert_eq!(sc.with_orientation_known(Some(Orientation::Rotate180), "/no/such/file").orientation, Some(Orientation::Rotate180));
+
+    // through Synchronize Folder itself: what its scan offers is read as drawn, and is no news after that
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let id = only(&s);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    (meta.file_orientation, meta.regions) = (None, Vec::new());
+    s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let sidecar = src.join("x.xmp");
+    std::fs::write(&sidecar, STORED_FRAME_REGIONS).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&sidecar).unwrap().set_modified(later).unwrap();
+    let found = crate::sync::scan(&mut s, &src.to_string_lossy(), false).unwrap();
+    assert_eq!(found.metadata.len(), 1);
+    crate::sync::synchronize(&mut s, found, crate::sync::SyncChoice { read_metadata: true, ..Default::default() }).unwrap();
+    let r = s.catalog.photo(id).unwrap().meta.regions[0].rect;
+    assert!([r.x0, r.y0, r.x1, r.y1].iter().zip([0.2, 0.325, 0.3, 0.475]).all(|(g, w)| (g - w).abs() < 1e-9), "{r:?}");
+    assert!(crate::sync::scan(&mut s, &src.to_string_lossy(), false).unwrap().metadata.is_empty());
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -4612,6 +4650,98 @@ fn a_save_keeps_the_faces_another_application_added() {
     }
     assert_eq!(names_in(&sidecar), (vec![], vec![]));
     let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+}
+
+/// wanikhawar on #4973: a box another application put elsewhere under the name of a face removed, renamed or moved here
+/// can be another face: a save keeps it, with its ID and its name. One of a face nothing was done to here is that face,
+/// moved there.
+#[test]
+fn a_face_put_elsewhere_under_the_name_of_one_changed_here_is_kept() {
+    for (change, faces, people) in [
+        ("remove", vec![("Ann", "Ann-2")], vec!["Ann"]),
+        ("rename", vec![("Ann", "Ann-2"), ("Bea", "")], vec!["Ann", "Bea"]),
+        ("move", vec![("Ann", ""), ("Ann", "Ann-2")], vec!["Ann"]),
+        ("rate", vec![("Ann", "Ann-2")], vec!["Ann"]),
+    ] {
+        let (mut s, id, sidecar) = photo_written_automatically(&format!("faces-same-name-{change}"));
+        write_faces_elsewhere(&sidecar, &[("Ann", 0.1)]);
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+        match change {
+            "remove" => s.execute("photo.removeRegion", &json!({"id": id.0, "index": 0})),
+            "rename" => s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Bea"})),
+            "move" => s.execute("photo.setRegion", &json!({"id": id.0, "index": 0, "rect": {"x0": 0.1, "y0": 0.6, "x1": 0.3, "y1": 0.8}})),
+            _ => s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})),
+        }
+        .unwrap();
+        write_faces_elsewhere(&sidecar, &[("Ann", 0.7)]);
+        std::fs::write(&sidecar, std::fs::read_to_string(&sidecar).unwrap().replace("Ann-1", "Ann-2")).unwrap();
+        s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+        let want: Vec<_> = faces.iter().map(|(name, other)| (name.to_string(), other.to_string())).collect();
+        assert_eq!(others_in(&sidecar), want, "{change}");
+        assert_eq!(names_in(&sidecar).1, people, "{change}");
+        let x = std::fs::read_to_string(&sidecar).unwrap();
+        let boxes = crate::sidecar::parse_sidecar(&x, crate::crs::Target::Rendered).unwrap().regions.unwrap();
+        let there =
+            |r: &lightcraft_meta::Region| r.name.as_deref() == Some("Ann") && (r.rect.x0 - 0.7).abs() < 1e-5 && (r.rect.y0 - 0.1).abs() < 1e-5;
+        assert!(boxes.iter().any(there), "{change}: {boxes:?}");
+        let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+    }
+}
+
+/// wanikhawar on #4973: an automatic save that couldn't write a photo's faces leaves the old ones in a sidecar newer than
+/// the edit. Synchronize Folder doesn't take them back after the library was closed and opened, while the rest of the
+/// sidecar is read, and the next save writes the faces.
+#[test]
+fn synchronize_keeps_faces_no_save_has_written_after_the_library_is_reopened() {
+    let root = temp_dir("faces-unsaved-reopen");
+    let (src, lib) = (root.join("photos"), root.join("library"));
+    std::fs::create_dir_all(&src).unwrap();
+    let (photo, sidecar) = (src.join("t.jpg"), src.join("t.xmp"));
+    write_turned_jpeg(&photo, None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.file_orientation = None;
+    let rect = lightcraft_meta::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 };
+    meta.regions = vec![lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Ann".into()), description: None }];
+    s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    // the photo's orientation can't be read now, so the save of the new name leaves the sidecar's faces
+    std::fs::write(&photo, b"not a photo any more").unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Bea"})).unwrap();
+    assert_eq!((s.unsaved_sidecars(), names_in(&sidecar).0), (1, vec!["Ann".to_string()]));
+    s.close_library().unwrap();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 0, "the queue isn't kept");
+    write_turned_jpeg(&photo, None);
+
+    let name = |s: &Session| s.catalog.photo(id).unwrap().meta.regions[0].name.clone();
+    let saved_later = |x: &str| {
+        std::fs::write(&sidecar, x).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&sidecar).unwrap().set_modified(later).unwrap();
+    };
+    let x = std::fs::read_to_string(&sidecar).unwrap();
+    saved_later(&x);
+    let found = crate::sync::scan(&mut s, &src.to_string_lossy(), false).unwrap();
+    assert!(found.metadata.is_empty(), "the old name isn't news");
+    let rated = x.replace("<xmp:Rating>3<", "<xmp:Rating>5<");
+    assert_ne!(rated, x);
+    saved_later(&rated);
+    let found = crate::sync::scan(&mut s, &src.to_string_lossy(), false).unwrap();
+    assert_eq!(found.metadata.len(), 1, "the rating is");
+    let read = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    assert_eq!(crate::sync::synchronize(&mut s, found, read).unwrap().read, 1);
+    assert_eq!((s.catalog.photo(id).unwrap().rating, name(&s).as_deref()), (5, Some("Bea")));
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(names_in(&sidecar), (vec!["Bea".to_string()], vec!["Bea".to_string()]), "still known as changed here");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A face another application removed after LightCraft read or wrote it there is not put back by a save, unless it was

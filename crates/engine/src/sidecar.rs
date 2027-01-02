@@ -738,6 +738,12 @@ impl SidecarData {
     /// [`SidecarData::with_file_orientation`], taking the orientation the catalog keeps for the photo
     /// (`Meta::file_orientation`, the import's) when it says how the photo was turned, so the file isn't read for it.
     pub fn with_orientation_known(self, known: Option<lightcraft_meta::Orientation>, original: &str) -> Self {
+        self.with_orientation_read(known, original, None)
+    }
+
+    /// [`SidecarData::with_orientation_known`], from the file's `bytes` when they were read already: another read could
+    /// find another file there, whose orientation isn't the one of the packet's.
+    fn with_orientation_read(self, known: Option<lightcraft_meta::Orientation>, original: &str, bytes: Option<&[u8]>) -> Self {
         if self.regions_drawn_on.is_none() && !self.stored_regions {
             return self;
         }
@@ -746,12 +752,14 @@ impl SidecarData {
         }
         // Read as drawn on the photo as stored, the boxes turn only by an orientation the photo is shown by: the
         // file's Exif (a raw's decoder), not one only an XMP packet states, and normal when it states none.
-        let stated = file_orientation_in(original, false);
+        let stated = bytes.map_or_else(|| file_orientation_in(original, false), |b| orientation_in(b, false));
         if self.stored_regions {
             return SidecarData { orientation: stated, ..self };
         }
         // (as the import: what its size was turned by, else what its metadata states)
-        let kept = || known.or_else(|| upright_orientation(original, crate::read_file::MAX_MEDIA_BYTES).kept).or_else(|| file_orientation(original));
+        let upright_by = || bytes.map_or_else(|| upright_orientation(original, crate::read_file::MAX_MEDIA_BYTES), crate::files::orientations);
+        let other = || bytes.map_or_else(|| file_orientation(original), |b| orientation_in(b, true));
+        let kept = || known.or_else(|| upright_by().kept).or_else(other);
         SidecarData { orientation: regions_orientation(None, stated, kept).or(self.orientation), ..self }
     }
 }
@@ -802,15 +810,10 @@ fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orienta
             file.rewind().ok()?;
             crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES).ok()?
         };
-        return match lightcraft_raw::probe_info(&bytes) {
-            Ok(raw) => Some(raw.orientation),
-            // unsupported / preview-only: same fallback the import uses (`ProbeInfo::orientation` from meta)
-            Err(_) if xmp => lightcraft_meta::extract(&bytes).orientation,
-            Err(_) => lightcraft_meta::exif_orientation(&bytes),
-        };
+        return orientation_in(&bytes, xmp);
     }
     if (head.len() as u64) < ORIENTATION_SPAN {
-        return if xmp { lightcraft_meta::extract(&head).orientation } else { lightcraft_meta::exif_orientation(&head) };
+        return orientation_in(&head, xmp);
     }
     if head.get(..4) == Some(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
         return webp_orientation(&mut file, xmp);
@@ -822,6 +825,17 @@ fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orienta
         return Some(o);
     }
     late_orientation(&mut file, &head, xmp).or_else(|| xmp.then(|| lightcraft_meta::extract(&head).orientation).flatten())
+}
+
+/// [`file_orientation_in`] of a whole file's bytes.
+fn orientation_in(bytes: &[u8], xmp: bool) -> Option<lightcraft_meta::Orientation> {
+    if lightcraft_raw::probe(bytes).is_some()
+        && let Ok(raw) = lightcraft_raw::probe_info(bytes)
+    {
+        return Some(raw.orientation);
+    }
+    // not a raw, or one unsupported / preview-only: what the import uses (`ProbeInfo::orientation` from meta)
+    if xmp { lightcraft_meta::extract(bytes).orientation } else { lightcraft_meta::exif_orientation(bytes) }
 }
 
 /// The orientation the Exif in `bytes` (a file, or the start of one) states, leaving out a separate XMP packet. With
@@ -1232,11 +1246,17 @@ fn name_key(r: &lightcraft_meta::Region) -> Option<String> {
 /// For each region of `file`, the one of `known` that is the same face (or pet…): of its kind and on the same place
 /// ([`SAME_PLACE`]), else, among those left over, of its kind and with its name (a box moved). Each is used once.
 fn paired(file: &[lightcraft_meta::Region], known: &[lightcraft_meta::Region]) -> Vec<Option<usize>> {
-    paired_beyond(vec![None; file.len()], file, known)
+    paired_beyond(vec![None; file.len()], file, known, |_| true)
 }
 
-/// [`paired`], with the pairs in `pairs` (one for each region of `file`) known already.
-fn paired_beyond(mut pairs: Vec<Option<usize>>, file: &[lightcraft_meta::Region], known: &[lightcraft_meta::Region]) -> Vec<Option<usize>> {
+/// [`paired`], with the pairs in `pairs` (one for each region of `file`) known already, and a name alone pairing only
+/// the regions of `known` that `by_name` takes.
+fn paired_beyond(
+    mut pairs: Vec<Option<usize>>,
+    file: &[lightcraft_meta::Region],
+    known: &[lightcraft_meta::Region],
+    by_name: impl Fn(&lightcraft_meta::Region) -> bool,
+) -> Vec<Option<usize>> {
     let mut free = vec![true; known.len()];
     for pair in &mut pairs {
         *pair = pair.filter(|j| free.get_mut(*j).is_some_and(std::mem::take));
@@ -1252,7 +1272,7 @@ fn paired_beyond(mut pairs: Vec<Option<usize>>, file: &[lightcraft_meta::Region]
                     .map(|(j, _)| j)
             } else {
                 let name = name_key(f);
-                candidates.filter(|(_, k)| name.is_some() && name_key(k) == name).map(|(j, _)| j).next()
+                candidates.filter(|(_, k)| name.is_some() && name_key(k) == name && by_name(k)).map(|(j, _)| j).next()
             };
             if let Some(slot) = pair.and_then(|j| free.get_mut(j)) {
                 *slot = false;
@@ -1271,6 +1291,10 @@ fn paired_beyond(mut pairs: Vec<Option<usize>>, file: &[lightcraft_meta::Region]
 /// - one that differs is the file's when it wasn't edited here, and the photo's when it was. A name is never given up
 ///   for a missing one, except one that was cleared here.
 ///
+/// A box of the file's that only has the name of one removed, renamed or moved here can be another face, put there by
+/// the other application, so it is kept: both are written. A name alone tells a box only of a face nothing was done to
+/// here (then the other application moved it).
+///
 /// A region moved here is the file's still, wherever it went ([`lightcraft_catalog::Meta::regions_moved`]). Each is
 /// returned with the index of the one in `file` it is, `None` for one the file doesn't have.
 fn regions_to_write(p: &Photo, file: &[lightcraft_meta::Region]) -> Vec<(lightcraft_meta::Region, Option<usize>)> {
@@ -1279,13 +1303,13 @@ fn regions_to_write(p: &Photo, file: &[lightcraft_meta::Region]) -> Vec<(lightcr
     // (one moved onto the place another left can be equal to that one as it was)
     let moved_to = |r: &lightcraft_meta::Region| p.meta.regions_moved.iter().any(|(_, to)| *to == r.rect);
     let edited = |r: &lightcraft_meta::Region| before.is_some_and(|b| !b.contains(r)) || moved_to(r);
-    let was = paired(file, before.unwrap_or_default());
+    let was = paired_beyond(vec![None; file.len()], file, before.unwrap_or_default(), |_| false);
     let was: Vec<_> = was.into_iter().map(|j| j.and_then(|j| before.and_then(|b| b.get(j)))).collect();
     let moved = |was: &lightcraft_meta::Region| {
         let (_, to) = p.meta.regions_moved.iter().find(|(from, _)| *from == was.rect)?;
         own.iter().position(|r| r.rect == *to && r.kind == was.kind)
     };
-    let now = paired_beyond(was.iter().map(|w| w.and_then(moved)).collect(), file, &own);
+    let now = paired_beyond(was.iter().map(|w| w.and_then(moved)).collect(), file, &own, |r| !edited(r));
     let mut out: Vec<_> = own.iter().map(|r| (r.clone(), None)).collect();
     let mut added = Vec::new();
     for (i, ((f, now), was)) in file.iter().zip(&now).zip(was).enumerate() {
@@ -1307,6 +1331,22 @@ fn regions_to_write(p: &Photo, file: &[lightcraft_meta::Region]) -> Vec<(lightcr
     let removed_there = |i: usize, r: &lightcraft_meta::Region| p.meta.regions_in_sidecar && !now.contains(&Some(i)) && !edited(r);
     let kept = out.into_iter().zip(&own).enumerate().filter(|(i, (_, ours))| !removed_there(*i, ours)).map(|(_, (r, _))| r);
     kept.chain(added).collect()
+}
+
+impl SidecarData {
+    /// What Synchronize Folder takes from `p`'s sidecar. With `auto_write` (changes are written to sidecars automatically),
+    /// not its regions while `p`'s have changes made here that no save has written: such a save failed, and the library is
+    /// ahead. [`lightcraft_catalog::Meta::regions_before_edit`] tells it, kept with the library, so also after it was
+    /// closed. The next save puts both together ([`regions_to_write`]). Without `auto_write`, unsaved changes are the
+    /// person's to give up, as with the other metadata.
+    pub(crate) fn beside_unsaved_regions(self, p: &Photo, auto_write: bool) -> Self {
+        let unsaved = |before: &[lightcraft_meta::Region]| !before.iter().eq(file_regions(p));
+        if auto_write && p.meta.regions_before_edit.as_deref().is_some_and(unsaved) {
+            SidecarData { regions: None, regions_drawn_on: None, stored_regions: false, ..self }
+        } else {
+            self
+        }
+    }
 }
 
 /// The photos whose regions `op` ([`Session::sidecar_op`]) took from a sidecar, or that had none to settle.
@@ -2921,8 +2961,8 @@ impl Session {
         // frame the file is stored in from then on. Only a photo with boxes to write needs it: the file isn't read for
         // one without. It is probed by the import's rule, within the media limit.
         let unknown = p.meta.file_orientation.is_none();
-        // a raw with no sidecar is read whole for its embedded XMP anyway: the orientation comes from the same bytes
-        let raw_bytes = (unknown && p.kind == MediaKind::Raw && lookup.find(orig).is_none())
+        // a raw with no sidecar is read whole for its embedded XMP: every orientation comes from the same bytes
+        let raw_bytes = (p.kind == MediaKind::Raw && lookup.find(orig).is_none())
             .then(|| crate::read_file::read_regular(orig, crate::read_file::MAX_MEDIA_BYTES))
             .transpose()
             .map_err(|e| EngineError::Other(format!("{orig}: {e}")))?;
@@ -2949,7 +2989,9 @@ impl Session {
         let boxes = !file_regions(p).is_empty() || sc.regions.as_ref().is_some_and(|r| !r.is_empty());
         let backfill = (unknown && boxes).then(kept).flatten();
         // the boxes are read by the orientation the import reads them by; only the one it keeps is stored
-        let sc = SidecarData { file_orientation: backfill, ..sc.with_orientation_known(p.meta.file_orientation.or(backfill), orig) };
+        let known = p.meta.file_orientation.or(backfill);
+        // (`raw_bytes` are the packet's own: with a sidecar there are none)
+        let sc = SidecarData { file_orientation: backfill, ..sc.with_orientation_read(known, orig, raw_bytes.as_deref()) };
         let mut warnings = sc.warnings.clone();
         for warning in &mut warnings {
             warning.path = orig.to_string();

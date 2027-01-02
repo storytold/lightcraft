@@ -38,9 +38,17 @@ const O_NONBLOCK: i32 = if cfg!(all(
     0
 };
 
+#[cfg(test)]
+thread_local! {
+    /// The files this thread opened with [`open_for_read`], for a test that counts them.
+    pub(crate) static OPENED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Opens `path` for reading without waiting for a FIFO's writer (a FIFO is refused by [`read_open`], not waited on). A
 /// regular file is unaffected by the flag.
 pub(crate) fn open_for_read(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+    #[cfg(test)]
+    OPENED.with_borrow_mut(|opened| opened.push(path.as_ref().to_path_buf()));
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
