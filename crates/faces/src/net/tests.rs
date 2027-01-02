@@ -141,35 +141,35 @@ impl Accelerator for Fake {
 }
 
 /// Wraps [`Fake`]: reports whether the net had published an accelerator at each convolution (what a scan running at
-/// that moment would find), and can make the user choose the CPU (`Net::detach`) at the first one.
+/// that moment would find), and can make the user choose the CPU (`Net::detach`) at a chosen call.
 struct Spy {
     inner: Fake,
     net: std::sync::OnceLock<std::sync::Weak<Net>>,
     published_during: std::sync::Mutex<Vec<bool>>,
-    detach_at_first: bool,
+    detach_at: Option<usize>,
 }
 impl Accelerator for Spy {
     fn device(&self) -> String {
         "spy".into()
     }
     fn conv(&self, j: &ConvJob) -> std::result::Result<Option<Vec<f32>>, String> {
+        let out = self.inner.conv(j)?;
         let net = self.net.get().and_then(std::sync::Weak::upgrade).unwrap();
         let mut seen = self.published_during.lock().unwrap();
-        if self.detach_at_first && seen.is_empty() {
+        if self.detach_at == Some(seen.len()) {
             net.detach();
         }
         seen.push(net.accelerator().is_some());
-        drop(seen);
-        self.inner.conv(j)
+        Ok(out)
     }
 }
 
-fn new_spy(net: &Arc<Net>, detach_at_first: bool) -> Arc<Spy> {
+fn new_spy(net: &Arc<Net>, detach_at: Option<usize>) -> Arc<Spy> {
     let spy = Arc::new(Spy {
         inner: Fake { skew: 0.0, fail_after: usize::MAX.into() },
         net: std::sync::OnceLock::new(),
         published_during: std::sync::Mutex::new(Vec::new()),
-        detach_at_first,
+        detach_at,
     });
     spy.net.set(Arc::downgrade(net)).unwrap();
     spy
@@ -187,7 +187,7 @@ fn dynamic_two_convs() -> (Graph, Tensor, Tensor) {
 fn the_accelerator_is_not_published_until_every_probe_agreed() {
     let (g, landscape, portrait) = dynamic_two_convs();
     let net = Arc::new(Net::new(g).unwrap());
-    let spy = new_spy(&net, false);
+    let spy = new_spy(&net, None);
     net.attach_checked(spy.clone(), &[landscape, portrait], 1e-4, false).unwrap();
     let seen = spy.published_during.lock().unwrap().clone();
     assert!(seen.len() >= 4, "the device ran both probes: {seen:?}");
@@ -221,13 +221,13 @@ fn choosing_the_cpu_while_the_device_is_checked_wins_over_a_passing_check() {
     let net = Arc::new(Net::new(g).unwrap());
     let cpu = net.run(portrait.clone()).unwrap();
     // the user switches to the CPU only during the first convolution of the check; the device agrees everywhere
-    let spy = new_spy(&net, true);
+    let spy = new_spy(&net, Some(0));
     let why = net.attach_checked(spy.clone(), &[landscape, portrait.clone()], 1e-4, false).unwrap_err();
     assert!(why.contains("CPU was chosen"), "{why}");
     assert!(net.accelerator().is_none(), "the passing check re-attached the device");
     assert_eq!(net.run(portrait).unwrap(), cpu);
     // a later check, started after the switch, is a new decision
-    net.attach_checked(new_spy(&net, false), &[input(3, 8, 9, |i| i as f32 * 0.01)], 1e-4, false).unwrap();
+    net.attach_checked(new_spy(&net, None), &[input(3, 8, 9, |i| i as f32 * 0.01)], 1e-4, false).unwrap();
     assert!(net.accelerator().is_some());
 }
 
@@ -268,9 +268,8 @@ fn a_failing_accelerator_falls_back_to_the_cpu_mid_run() {
     let (g, x) = two_convs();
     let net = Net::new(g).unwrap();
     let cpu = net.run(x.clone()).unwrap();
-    // agrees on the probe (two convs), then fails on the first conv of the next run, so the second is left to the CPU
-    // (`a_device_that_failed_is_not_asked_again_in_the_run` counts the calls it must not get)
-    net.attach_checked(Arc::new(Fake { skew: 0.0, fail_after: 2.into() }), std::slice::from_ref(&x), 1e-4, false).unwrap();
+    // Agrees on both probe convolutions and the first convolution of the run, then fails on the second.
+    net.attach_checked(Arc::new(Fake { skew: 0.0, fail_after: 3.into() }), std::slice::from_ref(&x), 1e-4, false).unwrap();
     assert_eq!(net.dropped(), None);
     let out = net.run(x.clone()).unwrap();
     assert!(net.accelerator().is_none());
@@ -287,13 +286,29 @@ fn a_late_failure_of_a_replaced_accelerator_leaves_the_new_one() {
     let (g, x) = two_convs();
     let net = Net::new(g).unwrap();
     let attach = || {
-        net.attach_checked(Arc::new(Fake { skew: 0.0, fail_after: usize::MAX.into() }), std::slice::from_ref(&x), 1e-4, false).unwrap();
-        net.accelerator().unwrap()
+        net.attach_checked(good_fake(), std::slice::from_ref(&x), 1e-4, false).unwrap();
+        net.accelerator.read().unwrap().attached.clone().unwrap()
     };
     let old = attach();
     let new = attach();
     net.give_up(&old, "device lost");
-    assert!(net.accelerator().is_some_and(|a| Arc::ptr_eq(&a, &new)));
+    assert!(net.accelerator().is_some_and(|a| Arc::ptr_eq(&a, &new.device)));
+    assert_eq!(net.dropped(), None);
+}
+
+#[test]
+fn reattaching_the_same_device_does_not_restore_an_old_lanes_access() {
+    let (g, x) = two_convs();
+    let net = Net::new(g).unwrap();
+    let device: Arc<dyn Accelerator> = good_fake();
+    let attach = || net.attach_checked(device.clone(), std::slice::from_ref(&x), 1e-4, false).unwrap();
+    attach();
+    let old_scan = net.published_lane();
+    net.detach();
+    attach();
+    assert!(old_scan.device(&net).is_none());
+    old_scan.fail(&net, "device lost");
+    assert!(net.accelerator().is_some_and(|a| Arc::ptr_eq(&a, &device)));
     assert_eq!(net.dropped(), None);
 }
 
@@ -339,6 +354,23 @@ impl Accelerator for Counting {
 
 fn two_convs_inputs(n: usize) -> Vec<Tensor> {
     (0..n).map(|s| input(3, 9, 8, |i| (((i * 13 + s * 5) % 17) as f32 - 8.0) * 0.1)).collect()
+}
+
+#[test]
+fn detaching_during_a_convolution_leaves_the_rest_of_the_batch_to_the_cpu() {
+    let (g, x) = two_convs();
+    let net = Arc::new(Net::new(g).unwrap());
+    let inputs = two_convs_inputs(3);
+    let cpu = net.run_batch(inputs.clone()).unwrap();
+    let spy = new_spy(&net, Some(2));
+    net.attach_checked(spy.clone(), &[x], 1e-4, false).unwrap();
+    let out = net.run_batch(inputs).unwrap();
+    assert_eq!(spy.published_during.lock().unwrap().len(), 3, "two probe convolutions and one batch convolution");
+    assert!(net.accelerator().is_none());
+    assert_eq!(cpu.len(), out.len());
+    for (want, got) in cpu.iter().zip(&out) {
+        agree(want, got, 1e-4).unwrap();
+    }
 }
 
 #[test]
@@ -388,16 +420,16 @@ fn good_fake() -> Arc<Fake> {
     Arc::new(Fake { skew: 0.0, fail_after: usize::MAX.into() })
 }
 
-/// A scan keeps the device it started with. When that device fails after a re-check has published another one, only
-/// the scan's own device goes: the new one stays.
+/// A scan can report a failure from an in-flight operation after another device is published. The new device stays.
 #[test]
 fn an_old_scans_failing_device_leaves_a_newer_device_published() {
     let (g, x) = two_convs();
     let net = Net::new(g).unwrap();
     net.attach_checked(good_fake(), std::slice::from_ref(&x), 1e-4, false).unwrap();
-    let old_scan = Lane::new(net.accelerator(), true);
+    let old_scan = net.published_lane();
     let newer: Arc<dyn Accelerator> = good_fake();
     net.attach_checked(newer.clone(), std::slice::from_ref(&x), 1e-4, false).unwrap();
+    assert!(old_scan.device(&net).is_none());
     old_scan.fail(&net, "the old scan's device failed");
     assert!(net.accelerator().is_some_and(|now| Arc::ptr_eq(&now, &newer)), "the old scan's failure dropped the newer device");
 }
@@ -409,7 +441,7 @@ fn an_old_scans_failing_device_during_a_check_does_not_refuse_the_checked_device
     let (g, x) = two_convs();
     let net = Arc::new(Net::new(g).unwrap());
     net.attach_checked(good_fake(), std::slice::from_ref(&x), 1e-4, false).unwrap();
-    let old_scan = Arc::new(Lane::new(net.accelerator(), true));
+    let old_scan = Arc::new(net.published_lane());
     // a device that agrees everywhere; at its first convolution the old scan's device fails
     struct FailsOldScanFirst {
         inner: Fake,
@@ -446,6 +478,7 @@ fn a_device_that_answers_with_values_that_are_not_finite_mid_run_gives_the_cpu_r
     let out = net.run(x).unwrap();
     assert_eq!(device.calls_after_the_first_bad_one(), 0);
     assert!(net.accelerator().is_none());
+    assert!(net.dropped().unwrap().contains("non-finite"));
     agree(&cpu, &out, 1e-4).unwrap();
 }
 

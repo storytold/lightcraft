@@ -106,9 +106,8 @@ impl ConvJob<'_> {
 
 /// Something that can run a network's convolutions faster than the CPU kernels (the GPU, in `lightcraft-gpu`).
 ///
-/// The CPU interpreter stays the reference: a net only uses an accelerator that agreed with it on a test input
-/// at every input shape a scan feeds it ([`Net::attach_checked`]; nothing else sees it until then), and the first
-/// error makes the net drop it and run on the CPU again.
+/// The CPU interpreter stays the reference. [`Net::attach_checked`] publishes the accelerator after agreement on
+/// every supplied probe. Other input shapes can then use the device. The first device error returns the run to the CPU.
 pub trait Accelerator: Send + Sync {
     /// What it runs on, for the user ("AMD Radeon RX 7900 (Vulkan)").
     fn device(&self) -> String;
@@ -133,29 +132,46 @@ pub struct Net {
 /// The accelerator a net uses, or why it stopped using the last one.
 #[derive(Default)]
 struct Slot {
-    attached: Option<Arc<dyn Accelerator>>,
+    attached: Option<Arc<Attachment>>,
     dropped: Option<String>,
+}
+
+/// Each publication has its own identity, even when a previously attached device is published again.
+struct Attachment {
+    device: Arc<dyn Accelerator>,
+}
+
+enum LaneDevice {
+    Published(Arc<Attachment>),
+    Candidate(Arc<dyn Accelerator>),
 }
 
 /// The device one run uses: the published accelerator (or none), or a candidate being checked that no other run can
 /// see yet.
 struct Lane {
-    device: Option<Arc<dyn Accelerator>>,
-    /// The device is the net's own, so its failing drops it from the net.
-    published: bool,
+    device: Option<LaneDevice>,
     /// The device failed or misbehaved during this lane's runs.
     failed: AtomicBool,
 }
 
 impl Lane {
-    fn new(device: Option<Arc<dyn Accelerator>>, published: bool) -> Lane {
-        Lane { device, published, failed: AtomicBool::new(false) }
+    fn new(device: Option<LaneDevice>) -> Lane {
+        Lane { device, failed: AtomicBool::new(false) }
     }
 
-    /// The device this lane may call: none once it has failed, so nothing on the lane (the rest of the run, the other
-    /// inputs of a batch, the CPU fallback) asks it again. Every reader of the device goes through here.
-    fn device(&self) -> Option<&Arc<dyn Accelerator>> {
-        self.device.as_ref().filter(|_| !self.has_failed())
+    /// Check permission to dispatch before each operation. A published lane may use only its original attachment.
+    /// The slot lock is released before calling the device, so a detach can proceed during an in-flight operation.
+    fn device(&self, net: &Net) -> Option<&dyn Accelerator> {
+        if self.has_failed() {
+            return None;
+        }
+        match self.device.as_ref()? {
+            LaneDevice::Published(attachment) => {
+                let slot = net.accelerator.read().unwrap_or_else(PoisonError::into_inner);
+                slot.attached.as_ref().filter(|current| Arc::ptr_eq(current, attachment)).map(|_| attachment.device.as_ref())
+            }
+            LaneDevice::Candidate(device) => Some(device.as_ref()),
+        }
     }
 
     /// The device failed: stop using it, and take it off the net, with `why`, while the net still uses this very
@@ -163,8 +179,8 @@ impl Lane {
     /// that is running meanwhile, or a device published since this lane started, is left alone.
     fn fail(&self, net: &Net, why: &str) {
         let first = !self.failed.swap(true, Ordering::SeqCst);
-        if let (true, true, Some(device)) = (first, self.published, self.device.as_ref()) {
-            net.give_up(device, why);
+        if let (true, Some(LaneDevice::Published(attachment))) = (first, self.device.as_ref()) {
+            net.give_up(attachment, why);
         }
     }
 
@@ -189,7 +205,11 @@ impl Net {
 
     /// The accelerator in use, if any.
     pub fn accelerator(&self) -> Option<Arc<dyn Accelerator>> {
-        self.accelerator.read().unwrap_or_else(PoisonError::into_inner).attached.clone()
+        self.accelerator.read().unwrap_or_else(PoisonError::into_inner).attached.as_ref().map(|attachment| attachment.device.clone())
+    }
+
+    fn published_lane(&self) -> Lane {
+        Lane::new(self.accelerator.read().unwrap_or_else(PoisonError::into_inner).attached.clone().map(LaneDevice::Published))
     }
 
     /// Why the net runs on the CPU although an accelerator was attached: it failed or gave bad values later on.
@@ -203,9 +223,9 @@ impl Net {
     /// small model's layers). Returns why it was not used, so the caller can say so; the net then stays on the CPU.
     ///
     /// The CPU's outputs for all the probes come first; the candidate then runs on its own, where no other run of the
-    /// net can see it, and is published (made the net's accelerator) in one step once every probe agreed. Until then
-    /// the net runs on the CPU, so a scan never meets a shape the device was not checked at. A [`Net::detach`] while
-    /// the check runs (the user chose the CPU only) wins: the device is not published.
+    /// net can see it, and is published in one step once every supplied probe agrees. Scans can then use the device
+    /// at other input shapes. A [`Net::detach`] while the check runs (the user chose the CPU only) wins: the device
+    /// is not published.
     pub fn attach_checked(
         &self,
         accelerator: Arc<dyn Accelerator>,
@@ -233,7 +253,7 @@ impl Net {
         if probes.is_empty() {
             return Err("there is no test input to check the device with".into());
         }
-        let cpu_lane = Lane::new(None, false);
+        let cpu_lane = Lane::new(None);
         let mut cpu = Vec::with_capacity(probes.len());
         let mut cpu_time = web_time::Duration::ZERO;
         for (n, probe) in probes.iter().enumerate() {
@@ -243,7 +263,7 @@ impl Net {
                 cpu_time = started.elapsed();
             }
         }
-        let candidate = Lane::new(Some(accelerator.clone()), false);
+        let candidate = Lane::new(Some(LaneDevice::Candidate(accelerator.clone())));
         let failed = || "the device failed on the test input".to_string();
         for (n, (probe, want)) in probes.iter().zip(&cpu).enumerate() {
             // the first run also uploads the weights and builds the kernels: time a second one
@@ -273,7 +293,7 @@ impl Net {
             *slot = Slot::default();
             return Err("the CPU was chosen while the device was being checked".into());
         }
-        *slot = Slot { attached: Some(accelerator), dropped: None };
+        *slot = Slot { attached: Some(Arc::new(Attachment { device: accelerator })), dropped: None };
         Ok(())
     }
 
@@ -291,7 +311,7 @@ impl Net {
 
     /// Run on the CPU from now on because `failed` did: `why` is kept for [`Self::dropped`]. A run that started on an
     /// accelerator replaced since then says nothing about the one in use, which stays.
-    fn give_up(&self, failed: &Arc<dyn Accelerator>, why: &str) {
+    fn give_up(&self, failed: &Arc<Attachment>, why: &str) {
         let mut slot = self.accelerator.write().unwrap_or_else(PoisonError::into_inner);
         if slot.attached.as_ref().is_some_and(|a| Arc::ptr_eq(a, failed)) {
             *slot = Slot { attached: None, dropped: Some(why.to_string()) };
@@ -306,15 +326,18 @@ impl Net {
     /// A convolution on the accelerator, if one is attached and takes it. A failing accelerator (an error, or an answer of
     /// the wrong size or with values that are not finite) is dropped, and the lane runs on the CPU from then on.
     fn accelerated_conv(&self, lane: &Lane, layer: usize, node: &Node, x: &Tensor) -> Result<Option<Tensor>> {
-        let Some(accelerator) = lane.device() else { return Ok(None) };
+        if lane.device.is_none() || lane.has_failed() {
+            return Ok(None);
+        }
         let job = kernels::conv_job(layer, node, &x.shape, &x.data, &self.graph)?;
+        let Some(accelerator) = lane.device(self) else { return Ok(None) };
         match accelerator.conv(&job) {
             Ok(Some(out)) if out.len() == job.cout * job.oh * job.ow && out.iter().all(|v| v.is_finite()) => {
                 Ok(Some(Tensor::new(vec![1, job.cout, job.oh, job.ow], out)?))
             }
             Ok(None) => Ok(None),
             Ok(Some(_)) => {
-                lane.fail(self, "a layer's result had the wrong size");
+                lane.fail(self, "a layer's result had the wrong size or non-finite values");
                 Ok(None)
             }
             Err(why) => {
@@ -327,6 +350,10 @@ impl Net {
     /// The shape the model declares for its input (0 for a dynamic size).
     pub fn input_shape(&self) -> Option<&[usize]> {
         self.graph.inputs.first().map(|(_, s)| s.as_slice())
+    }
+
+    pub(crate) fn output_names(&self) -> &[String] {
+        &self.graph.outputs
     }
 
     /// Infer and check every intermediate without allocating its pixel data.
@@ -343,7 +370,7 @@ impl Net {
     /// Run the network on each of `inputs`; an accelerator that keeps the values on its device runs inputs of one shape
     /// together (one upload and one read-back for all of them).
     pub fn run_batch(&self, inputs: Vec<Tensor>) -> Result<Vec<Vec<(String, Tensor)>>> {
-        self.run_batch_in(&Lane::new(self.accelerator(), true), inputs)
+        self.run_batch_in(&self.published_lane(), inputs)
     }
 
     fn run_batch_in(&self, lane: &Lane, inputs: Vec<Tensor>) -> Result<Vec<Vec<(String, Tensor)>>> {
@@ -359,12 +386,13 @@ impl Net {
     /// The whole batch on the attached accelerator, or `None` to run it on the CPU path. A failing or misbehaving
     /// accelerator is dropped.
     fn run_on_device(&self, lane: &Lane, inputs: &[Tensor]) -> Result<Option<Vec<Vec<(String, Tensor)>>>> {
-        let (Some(accelerator), Some(first)) = (lane.device(), inputs.first()) else { return Ok(None) };
-        if inputs.iter().any(|t| t.shape != first.shape) {
+        let Some(first) = inputs.first() else { return Ok(None) };
+        if lane.device(self).is_none() || inputs.iter().any(|t| t.shape != first.shape) {
             return Ok(None);
         }
         let Some(program) = self.program(&first.shape)? else { return Ok(None) };
         let slices: Vec<&[f32]> = inputs.iter().map(|t| t.data.as_slice()).collect();
+        let Some(accelerator) = lane.device(self) else { return Ok(None) };
         let started = web_time::Instant::now();
         let outs = match accelerator.run_program(&program, &slices) {
             Ok(Some(outs)) => outs,
@@ -396,7 +424,7 @@ impl Net {
         }
         if gathered.is_none() {
             // the device is not trusted any more
-            lane.fail(self, "the results had the wrong size or values that are not numbers");
+            lane.fail(self, "the results had the wrong size or non-finite values");
         }
         Ok(gathered)
     }

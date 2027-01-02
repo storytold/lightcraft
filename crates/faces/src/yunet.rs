@@ -4,9 +4,9 @@
 //! A photo is shrunk (never enlarged) until its long edge fits [`Options::long_edge`], padded at the right and bottom
 //! to a multiple of 32 (the network is fully convolutional, so the input needn't be its file's 640 × 640 square: this
 //! is how OpenCV's `FaceDetectorYN` and the published WIDER FACE figures run it). A model is trusted to do that only
-//! after it has run at non-square inputs at load time ([`Detector::new`]); one that has not (a shape-fixed operator
-//! in a retrained model) is run in its declared square instead, the photo fitted into it, and says so in
-//! [`Detector::input_mode`]. The network gives a score, a box
+//! after it passes input shape checks at load time ([`Detector::new`]). A model that fails those checks is run in its
+//! declared square, the photo fitted into it, and says so in [`Detector::input_mode`]. A particular padded input that
+//! fails shape validation also uses the declared square. The network gives a score, a box
 //! and five landmarks for every cell of three grids (strides 8, 16 and 32), and the cells above the score threshold
 //! are decoded, de-duplicated by non-maximum suppression and mapped back to the photo as fractions of its width and
 //! height.
@@ -23,12 +23,11 @@ const MAX_SIDE: usize = 65_536;
 /// `top_k` default ("keep top K bboxes before NMS") in `FaceDetectorYN::create` and in the opencv_zoo YuNet demo
 /// (`--top_k`, default 5000), so the decoder keeps what the reference keeps.
 const MAX_CANDIDATES: usize = 5000;
-/// The non-square shapes (height, width) a model must run at, besides its declared square, to be fed photos in their
-/// own shape: checked by shape inference at a size scans reach, and by running at small ones.
-const PROBE_SHAPES: [(usize, usize); 5] = [(704, 1024), (1024, 704), (32, 1024), (1024, 32), (32, 32)];
+/// The representative and extreme scan shapes (height, width) checked by shape inference at load time.
+const PROBE_SHAPES: [(usize, usize); 6] = [(704, 1024), (1024, 704), (32, 1024), (1024, 32), (32, 32), (SCAN_LONG_EDGE, SCAN_LONG_EDGE)];
 /// The (height, width) inputs an accelerator is compared with the CPU at when photos keep their shape: a 3:2
 /// landscape (1024 wide, 704 high) and portrait, so a height/width mix-up on the device shows, and a one-row grid for
-/// a panorama (1024 wide, 32 high, a shape the CPU is also run at on load). They are representative shapes, not every
+/// a panorama (1024 wide, 32 high, also checked by shape inference at load). They are representative shapes, not every
 /// shape a scan runs: a scan's shapes come from each photo. The device goes live only after it agreed at every one
 /// of them.
 const ACCELERATOR_PROBES: [(usize, usize); 3] = [(704, 1024), (1024, 704), (32, 1024)];
@@ -86,19 +85,19 @@ pub struct Face {
     pub landmarks: [(f32, f32); 5],
 }
 
-/// How far an accelerator's outputs may stray from the CPU's on the test input, relative to each output's largest value.
+/// How far an accelerator's outputs may stray from the CPU's on a probe, relative to each output's largest magnitude.
 pub const ACCELERATOR_TOLERANCE: f32 = 1e-3;
 
 /// A deterministic, photo-like test input (smooth gradients plus texture, in 0..255).
 pub fn probe_pixels(n: usize) -> Vec<f32> {
-    (0..n).map(|i| ((i % 640) as f32 * 0.3 + ((i * 7919) % 97) as f32 + (i / 640 % 480) as f32 * 0.2) % 255.0).collect()
+    (0..n).map(|i| ((i % 640) as f32 * 0.3 + (i % 97 * 7919 % 97) as f32 + (i / 640 % 480) as f32 * 0.2) % 255.0).collect()
 }
 
 pub struct Detector {
     net: Net,
     /// Side of the square network input the model declares.
     side: usize,
-    /// Why the model could not be run at non-square inputs; `None` when it can, and photos keep their shape.
+    /// Why the model failed the load-time scan shape checks, if it did.
     fixed_because: Option<String>,
 }
 
@@ -117,10 +116,14 @@ fn check_outputs(shapes: &[Vec<usize>], outputs: &[String], h: usize, w: usize) 
     Ok(())
 }
 
-/// Whether `net` gives YuNet's outputs for non-square inputs: by shape inference, then by running it.
-fn probe_non_square(net: &Net, outputs: &[String]) -> Result<(), DetectError> {
+fn validate_shape(net: &Net, h: usize, w: usize) -> Result<(), DetectError> {
+    check_outputs(&net.validate_input(&[1, 3, h, w])?, net.output_names(), h, w)
+}
+
+/// Check the scan shapes by inference, then run the model on small inputs.
+fn probe_scan_shapes(net: &Net) -> Result<(), DetectError> {
     for (h, w) in PROBE_SHAPES {
-        check_outputs(&net.validate_input(&[1, 3, h, w])?, outputs, h, w)?;
+        validate_shape(net, h, w)?;
     }
     for (h, w) in PROBE_RUNS {
         let input = Tensor::new(vec![1, 3, h, w], probe_pixels(3 * h * w))?;
@@ -142,7 +145,6 @@ impl Detector {
     /// A detector from YuNet-architecture ONNX bytes (a retrained model of the same shape works too).
     pub fn new(onnx: &[u8]) -> Result<Detector, DetectError> {
         let g = graph::load(onnx).map_err(|e| DetectError::Model(e.to_string()))?;
-        let outputs = g.outputs.clone();
         let net = Net::new(g)?;
         let side = match net.input_shape() {
             Some(&[1, 3, h, w]) if h == w && (64..=4096).contains(&h) && h % 32 == 0 => h,
@@ -152,23 +154,24 @@ impl Detector {
                 )));
             }
         };
-        check_outputs(&net.validate_input(&[1, 3, side, side])?, &outputs, side, side)?;
-        // A square that works says nothing about other shapes: a literal Reshape target or another shape-fixed operator
-        // would fail every photo that is not square. Such a model is run in its declared square instead.
-        let fixed_because = probe_non_square(&net, &outputs).err().map(|e| e.to_string());
+        validate_shape(&net, side, side)?;
+        // A model may work at its declared square and fail at a different shape or a larger size.
+        let fixed_because = probe_scan_shapes(&net).err().map(|e| e.to_string());
         Ok(Detector { net, side, fixed_because })
     }
 
-    /// How photos reach the network: in their own shape (the model ran at the non-square probes at load time), or
-    /// fitted into the model's declared square (it did not, and why).
+    /// The model's input mode after the load-time checks. Individual photos use the declared square if their padded
+    /// input fails shape validation.
     pub fn input_mode(&self) -> String {
         match &self.fixed_because {
-            None => "in the photo's own shape, up to 1024 px (the model also ran at non-square inputs at load)".into(),
-            Some(why) => format!("fitted into the model's {0} × {0} square (it failed the non-square check at load: {why})", self.side),
+            None => format!(
+                "in the photo's own shape where supported, up to {SCAN_LONG_EDGE} px for scans (the model passed the scan shape check at load)"
+            ),
+            Some(why) => format!("fitted into the model's {0} × {0} square (it failed the scan shape check at load: {why})", self.side),
         }
     }
 
-    /// Whether photos are looked at in their own shape (see [`Detector::input_mode`]).
+    /// Whether the load-time checks allow photos to keep their own shape (see [`Detector::input_mode`]).
     pub fn keeps_photo_shape(&self) -> bool {
         self.fixed_because.is_none()
     }
@@ -178,9 +181,9 @@ impl Detector {
         &self.net
     }
 
-    /// Run the network's convolutions on `accelerator` if it gives the CPU's outputs on a test picture (and, with `require_faster`,
-    /// runs it faster than the CPU); otherwise
-    /// (or on its first error) detection stays on the CPU. Returns why it was not used.
+    /// Publish `accelerator` after it agrees with the CPU on every representative probe and, with `require_faster`,
+    /// runs the first probe faster than the CPU. Other scan shapes can then use the device. A failed check returns
+    /// the reason, and a device error during detection returns the run to the CPU.
     pub fn accelerate(&self, accelerator: std::sync::Arc<dyn crate::net::Accelerator>, require_faster: bool) -> Result<(), String> {
         // The shapes detection feeds the network: a landscape, a portrait and a one-row scan input when photos keep
         // their shape (the first also decides "faster than the CPU", as a scan runs it), else the declared square.
@@ -199,10 +202,13 @@ impl Detector {
         self.side
     }
 
-    /// [`Detector::input_size`] for this model: its own square when it cannot take other shapes.
+    /// [`Detector::input_size`] for this model, with the declared square as a fallback.
     fn plan(&self, width: usize, height: usize, long_edge: usize) -> ((usize, usize), (usize, usize)) {
-        if self.fixed_because.is_none() {
-            return Self::input_size(width, height, long_edge);
+        if self.keeps_photo_shape() {
+            let (fitted, (iw, ih)) = Self::input_size(width, height, long_edge);
+            if validate_shape(&self.net, ih, iw).is_ok() {
+                return (fitted, (iw, ih));
+            }
         }
         let (fitted, _) = Self::input_size(width, height, long_edge.min(self.side));
         (fitted, (self.side, self.side))
@@ -461,7 +467,7 @@ mod tests {
         let floats =
             |name: &str| -> Vec<f32> { std::fs::read(dir.join(name)).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect() };
         let Some(d) = detector() else { return };
-        assert!(d.keeps_photo_shape(), "the real YuNet must pass the non-square check at load: {}", d.input_mode());
+        assert!(d.keeps_photo_shape(), "the real YuNet must pass the scan shape check at load: {}", d.input_mode());
         for (suffix, h, w) in [("", 640, 640), ("_704x1024", 704, 1024), ("_32x1024", 32, 1024), ("_1024x32", 1024, 32), ("_32x32", 32, 32)] {
             let started = std::time::Instant::now();
             let outs = d.net.run(Tensor::new(vec![1, 3, h, w], floats(&format!("input{suffix}.bin"))).unwrap()).unwrap();
@@ -563,6 +569,32 @@ mod tests {
         for (w, h) in [(1500, 700), (700, 1500), (64, 64), (5, 9)] {
             assert!(fixed.detect(&vec![0u8; w * h * 3], w, h, &Options::default()).unwrap().is_empty(), "{w} × {h}");
         }
+    }
+
+    #[test]
+    fn a_model_that_exceeds_the_tensor_limit_at_the_largest_scan_square_uses_its_declared_square() {
+        let d = Detector::new(&crate::synthetic::wide_intermediate_detector_model(80)).unwrap();
+        for (h, w) in PROBE_SHAPES.into_iter().filter(|&(h, w)| (h, w) != (SCAN_LONG_EDGE, SCAN_LONG_EDGE)) {
+            validate_shape(&d.net, h, w).unwrap();
+        }
+        assert!(validate_shape(&d.net, SCAN_LONG_EDGE, SCAN_LONG_EDGE).is_err());
+        assert!(!d.keeps_photo_shape(), "{}", d.input_mode());
+        let side = SCAN_LONG_EDGE;
+        assert!(d.detect(&vec![0; side * side * 3], side, side, &Options::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unsupported_requested_input_uses_the_declared_square_for_that_photo() {
+        // A 64-channel intermediate at the largest scan square is exactly at the tensor limit.
+        let d = Detector::new(&crate::synthetic::wide_intermediate_detector_model(64)).unwrap();
+        assert!(d.keeps_photo_shape(), "{}", d.input_mode());
+        let side = SCAN_LONG_EDGE;
+        let larger = side + 32;
+        assert_eq!(d.plan(larger, larger, side), ((side, side), (side, side)));
+        assert_eq!(d.plan(larger, larger, larger), ((d.side, d.side), (d.side, d.side)));
+        let opts = Options { long_edge: larger, ..Options::default() };
+        assert!(d.detect(&vec![0; larger * larger * 3], larger, larger, &opts).unwrap().is_empty());
+        assert_eq!(d.plan(larger, larger, side), ((side, side), (side, side)));
     }
 
     /// Right on square inputs (it leaves them to the CPU kernels) and finite but wrong on every other shape: what a

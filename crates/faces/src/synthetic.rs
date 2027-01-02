@@ -265,27 +265,43 @@ fn sloped_embedder_model(dim: u64, down: bool) -> Vec<u8> {
 /// fully convolutional (a zero 1 x 1 convolution per stride, then `[1, cells, components]`), so it runs at any input
 /// size that is a multiple of 32.
 pub fn tiny_detector_model() -> Vec<u8> {
-    detector_model(false, false)
+    detector_model(false, false, None)
 }
 
 /// Like [`tiny_detector_model`], but its Reshape targets are literal (the cells of a 64 x 64 input), as in a
 /// shape-fixed export: it runs at 64 x 64 and at nothing else.
 pub fn fixed_shape_detector_model() -> Vec<u8> {
-    detector_model(true, false)
+    detector_model(true, false, None)
 }
 
 /// A stand-in that finds a bright patch: at stride 8 the cell sampled at (8 row, 8 column) of the input scores the mean
 /// of its three colour values over 255 (so 1 on white, 0 on black) and boxes a 16 x 16 input-pixel square around the
 /// middle of its cell; the other strides find nothing. A white patch in a black photo is thus found where it is.
 pub fn bright_patch_detector_model() -> Vec<u8> {
-    detector_model(false, true)
+    detector_model(false, true, None)
+}
+
+/// A detector with a full-resolution intermediate before the stride heads, to exercise the tensor size limit.
+#[cfg(test)]
+pub(crate) fn wide_intermediate_detector_model(channels: u64) -> Vec<u8> {
+    detector_model(false, false, Some(channels))
 }
 
 /// `fixed`: literal Reshape targets for a 64 x 64 input (else `-1` for the cell count). `patch`: the stride 8
 /// outputs respond to bright pixels as described at [`bright_patch_detector_model`] (else every weight and bias is zero).
-fn detector_model(fixed: bool, patch: bool) -> Vec<u8> {
+fn detector_model(fixed: bool, patch: bool, intermediate_channels: Option<u64>) -> Vec<u8> {
     let mut graph = Vec::new();
     len_field(11, &value_info_bytes("input", 1, &[Ok(1), Ok(3), Ok(64), Ok(64)]), &mut graph);
+    let head_input = if let Some(channels) = intermediate_channels {
+        let weights = vec![0.0; (channels * 3) as usize];
+        len_field(5, &float_tensor_bytes("expand", &[channels, 3, 1, 1], &weights), &mut graph);
+        len_field(5, &float_tensor_bytes("project", &[3, channels, 1, 1], &weights), &mut graph);
+        len_field(1, &node_bytes("Conv", &["input", "expand"], "expanded", &[]), &mut graph);
+        len_field(1, &node_bytes("Conv", &["expanded", "project"], "projected", &[]), &mut graph);
+        "projected"
+    } else {
+        "input"
+    };
     for stride in [8u64, 16, 32] {
         let cells = (64 / stride) * (64 / stride);
         for (kind, components) in [("cls", 1u64), ("obj", 1), ("bbox", 4), ("kps", 10)] {
@@ -308,7 +324,7 @@ fn detector_model(fixed: bool, patch: bool) -> Vec<u8> {
             len_field(5, &int_tensor_bytes(&shape, &target), &mut graph);
             let s = stride as i64;
             let attrs = [("kernel_shape", Attribute::Ints(&[1, 1])), ("strides", Attribute::Ints(&[s, s]))];
-            len_field(1, &node_bytes("Conv", &["input", &weight, &bias], &conv, &attrs), &mut graph);
+            len_field(1, &node_bytes("Conv", &[head_input, &weight, &bias], &conv, &attrs), &mut graph);
             len_field(1, &node_bytes("Transpose", &[&conv], &nhwc, &[("perm", Attribute::Ints(&[0, 2, 3, 1]))]), &mut graph);
             len_field(1, &node_bytes("Reshape", &[&nhwc, &shape], &name, &[]), &mut graph);
             len_field(12, &value_info_bytes(&name, 1, &[Ok(1), Ok(cells), Ok(components)]), &mut graph);

@@ -974,7 +974,7 @@ mod tests {
         let photos: Vec<(usize, usize, Vec<u8>)> = [(900, 700), (700, 900), (1000, 40)]
             .into_iter()
             .map(|(w, h)| {
-                (w, h, (0..w * h * 3).map(|i| ((i / 3 % w) as f32 * 0.25 + (i / 3 / w) as f32 * 0.3 + (i * 7919 % 41) as f32) as u8).collect())
+                (w, h, (0..w * h * 3).map(|i| ((i / 3 % w) as f32 * 0.25 + (i / 3 / w) as f32 * 0.3 + (i % 41 * 7919 % 41) as f32) as u8).collect())
             })
             .collect();
         let cpu: Vec<_> = photos.iter().map(|(w, h, rgb)| det.detect(rgb, *w, *h, &opts).unwrap()).collect();
@@ -982,6 +982,7 @@ mod tests {
         assert!(det.net().accelerator().is_some());
         for ((w, h, rgb), cpu) in photos.iter().zip(&cpu) {
             let fast = det.detect(rgb, *w, *h, &opts).unwrap();
+            assert!(det.net().accelerator().is_some(), "{w} x {h}: the detector fell back to the CPU");
             assert_eq!(cpu.len(), fast.len(), "{w} x {h}");
             for (a, b) in cpu.iter().zip(&fast) {
                 assert!((a.score - b.score).abs() < 1e-3, "{w} x {h}: {} vs {}", a.score, b.score);
@@ -1004,6 +1005,7 @@ mod tests {
             let cpu = e.embed(&face).unwrap();
             e.accelerate(accelerator().unwrap(), false).unwrap();
             let fast = e.embed(&face).unwrap();
+            assert!(e.net().accelerator().is_some(), "{file}: the recogniser fell back to the CPU");
             let cosine: f32 = cpu.iter().zip(&fast).map(|(a, b)| a * b).sum();
             assert!(cosine > 0.9999, "{file}: cosine {cosine}");
         }

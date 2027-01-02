@@ -166,16 +166,17 @@ needs something the program cannot express runs its convolutions one by one on t
 photo go together (`Embedder::embed_batch`, up to 16 per submission).
 
 The CPU interpreter remains the reference. After a model loads, a background check (a row in the activity stack, "Checking
-the GPU for faces") runs it on the CPU and then through the GPU on fixed test inputs (sizes are width x height here; for the detector, three representative shapes, not every shape a
-scan runs, since a scan's shape comes from each photo: 1024 x 704 landscape, 704 x 1024 portrait, and 1024 x 32, a one-row
-grid like a panorama gives; for a recogniser, its one face size): the GPU is used only when every output is within 1e-3 of the CPU's at **every** input (relative to the output's
-largest value) **and** it was faster; the check uses the GPU on its own, so scans keep running on the CPU until the
-last input has agreed and only then switch to it, and choosing **Run face models on the CPU only** while the check runs
-wins over a passing check (the GPU is not used). Until then,
-and whenever the GPU is switched off (`LIGHTCRAFT_GPU=0`, `LIGHTCRAFT_GPU_BACKEND=off`, the GPU preference, or **Settings ▸
+the GPU for faces") runs it on the CPU and then through the GPU on fixed test inputs. A detector that keeps photo shapes
+uses three representative probes in width x height order: 1024 x 704 landscape, 704 x 1024 portrait, and 1024 x 32, a one-row
+grid like a panorama gives. A detector that uses its declared square is checked at that size, and a recogniser is checked
+at its face input size. The GPU is used only when every output is within 1e-3 of the CPU's at **every** probe (relative to the
+output's largest magnitude) **and** the first probe ran faster. The check uses the GPU on its own, so scans keep running on the CPU until the
+last probe has agreed. The GPU can then also run other scan shapes. Choosing **Run face models on the CPU only** while the
+check runs wins over a passing check. Whenever the GPU is switched off (`LIGHTCRAFT_GPU=0`, `LIGHTCRAFT_GPU_BACKEND=off`, the GPU preference, or **Settings ▸
 Faces ▸ Run face models on the CPU only**), missing, wrong or slower, the model runs on the CPU. The first GPU error,
 or a result of the wrong size or with values that are not finite, drops it for that model, and nothing in that run
-calls it again (the rest of the run, the other photos or faces in the same batch, and the CPU fallback all use the CPU). Settings ▸ Faces shows
+calls it again. If the model's GPU is detached during a run, any operation already dispatched can finish. The remaining
+operations and batch inputs use the CPU. Settings ▸ Faces shows
 which device each model runs on (`faces.gpu`). The weights stay on a device of the scan's own (separate from the
 editor's) while the model is loaded, at most 768 MB per model.
 
@@ -261,10 +262,12 @@ long, and it finds 31% more faces (1,571 against 1,201). Its peak working memory
 22 MB for a 1024 x 683 photo and from 14 MB to 24 MB for a 2048 x 1365 one (peak working set, 100 runs of one
 synthetic photo; the 232 KB model's weights included). The background scan looks at the 1024 px size; `spot.findBlemishes`
 (faces under 160 px of a 1600 px photo get no spots) and the model self-test keep what they always used, 640 px and the
-model's declared square. When the model is loaded it is also run at non-square inputs (shape inference at 1024 x 704 and
-704 x 1024 and at the extremes 1024 x 32, 32 x 1024 and 32 x 32, runs at 160 x 96, 96 x 160, 32 x 32 and 192 x 32); a model that fails that is run in its declared square with the photo fitted
-into it, and `faces.detect` and the model self-test say so (`input`). The real YuNet's outputs at 640 x 640, at
-704 x 1024 and at the extremes a scan can feed it (a 1024 x 32 strip, a 32 x 1024 column, the smallest input 32 x 32) match ONNX Runtime's to within 7e-6 (`tools/yunet_reference.py`, test `the_network_matches_onnx_runtime`).
+model's declared square. At load time, shape inference checks 1024 x 1024, 1024 x 704, 704 x 1024, 1024 x 32,
+32 x 1024 and 32 x 32, and the model runs at 160 x 96, 96 x 160, 32 x 32 and 192 x 32. If a check fails, the
+model fits photos into its declared square. `faces.detect` and the model self-test report the mode chosen at load (`input`).
+Each photo's padded input is also shape-checked before detection and falls back to the declared square if unsupported.
+The real YuNet's outputs at 640 x 640, the 1024 x 704 landscape, a 1024 x 32 strip, a 32 x 1024 column and the smallest
+input of 32 x 32 match ONNX Runtime's to within 7e-6 (`tools/yunet_reference.py`, test `the_network_matches_onnx_runtime`).
 The detector's output matches OpenCV's own YuNet on a 45-photo public-domain test set (97 of 99 faces found by both,
 mean box overlap 0.97), including marble busts and paintings, with no false boxes on the landscape and architecture
 photos in the set.
