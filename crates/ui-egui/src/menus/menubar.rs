@@ -992,6 +992,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 ("Group by Day", GroupBy::Day, "day"),
                 ("Group by Month", GroupBy::Month, "month"),
                 ("Group by Year", GroupBy::Year, "year"),
+                ("Group by Folder", GroupBy::Folder, "folder"),
                 ("No Date Groups", GroupBy::None, "none"),
             ];
             v.extend(groups.into_iter().map(|(label, g, k)| item("library.sort", json!({"group": k}), label, None, true, Some(cur.group == g))));

@@ -379,7 +379,10 @@ pub(super) fn shown_order(s: &mut Session, a: AlbumId) -> Vec<PhotoId> {
     let mut seen = std::collections::HashSet::new();
     let visible: Vec<PhotoId> = s.visible().iter().copied().filter(|x| members.contains(x) && seen.insert(*x)).collect();
     // every member in the sort, the filter left out: where the hidden ones go
-    let all = s.catalog.query(&s.view_filter(s.source, &lightcraft_catalog::Filter::default()), &s.sort);
+    let mut all = s.catalog.query(&s.view_filter(s.source, &lightcraft_catalog::Filter::default()), &s.sort);
+    if s.sort.gathers_folders() {
+        all = s.catalog.gather_folders(&all);
+    }
     let mut hidden_before: std::collections::HashMap<Option<PhotoId>, Vec<PhotoId>> = std::collections::HashMap::new();
     let mut waiting = Vec::new();
     for x in all.into_iter().filter(|x| members.contains(x)) {

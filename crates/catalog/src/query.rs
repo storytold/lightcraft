@@ -128,13 +128,17 @@ pub enum SortKey {
 pub struct Sort {
     pub key: SortKey,
     pub ascending: bool,
-    /// Date headers in the grid (date sort keys only).
+    /// Headers in the grid: by date (date sort keys only) or by folder.
     pub group: crate::GroupBy,
     /// Which shuffle [`SortKey::Random`] gives (ignored by the other keys).
     pub seed: u64,
 }
 
 impl Sort {
+    /// Whether the grid brings each folder's photos together ([`Catalog::gather_folders`]).
+    pub fn gathers_folders(&self) -> bool {
+        self.group == crate::GroupBy::Folder && crate::dates::groups_by_date(self.key, self.group)
+    }
     /// Which of two photos comes first in this order (never `Equal` for two photos: the id decides last).
     pub fn order(&self, a: &Photo, b: &Photo) -> std::cmp::Ordering {
         let o = match self.key {

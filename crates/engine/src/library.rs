@@ -443,6 +443,9 @@ struct ViewFile {
     sort: lightcraft_catalog::Sort,
     /// `None` in a view saved before Recently Deleted had its own.
     deleted_sort: Option<lightcraft_catalog::Sort>,
+    /// Grouped by folder. Beside the two sorts, which then say `auto`: a build without this grouping would
+    /// take a `sort.group` it doesn't know for a damaged file.
+    group_by_folder: bool,
     selection: Selection,
 }
 
@@ -1450,6 +1453,9 @@ impl Session {
             }
             self.sort = v.sort;
             self.deleted_sort = v.deleted_sort.unwrap_or(self.deleted_sort);
+            if v.group_by_folder {
+                self.sort.group = lightcraft_catalog::GroupBy::Folder;
+            }
             self.selection = v.selection;
             // each photo once: the file is plain JSON, and a selection never repeats one
             let mut seen = std::collections::HashSet::new();
@@ -2029,13 +2035,16 @@ impl Session {
     }
 
     fn view_json(&self) -> Vec<u8> {
+        let by_folder = |sort: lightcraft_catalog::Sort| sort.group == lightcraft_catalog::GroupBy::Folder;
+        let known = |sort| if by_folder(sort) { lightcraft_catalog::Sort { group: Default::default(), ..sort } } else { sort };
         let view = ViewFile {
             source: self.source,
             browse: self.browse.clone(),
             // only while it is shown: a leftover would be a stale choice nobody made
             library_folder: self.library_folder.clone().filter(|_| self.source == LibrarySource::LibraryFolder),
-            sort: self.sort,
-            deleted_sort: Some(self.deleted_sort),
+            sort: known(self.sort),
+            deleted_sort: Some(known(self.deleted_sort)),
+            group_by_folder: by_folder(self.sort),
             selection: self.selection.clone(),
         };
         serde_json::to_vec_pretty(&view).unwrap_or_default()

@@ -1055,3 +1055,69 @@ fn an_album_sorted_by_capture_date_follows_capture_dates_not_the_order_added() {
         assert_ne!(shown, added, "ascending={ascending}: not the order they were added");
     }
 }
+
+/// Grouped by folder, a folder's photos stand together even when two events overlap in time, the folder
+/// with the newest photo first; edits keep the order, and the choice is there after the library is reopened.
+#[test]
+fn grouping_by_folder_gathers_each_folder_and_is_remembered() {
+    let root = temp_dir("group-folder");
+    let dir = root.join("Library");
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    let photo = [
+        ("2025/Picnic", "a", "2025-06-01T10:00:00"),
+        ("2026/Fair", "b", "2026-03-01T10:00:00"),
+        ("2026/Picnic", "c", "2026-03-02T10:00:00"),
+        ("2026/Fair", "d", "2026-03-03T10:00:00"),
+    ];
+    let mut ids = Vec::new();
+    for (i, (folder, name, captured)) in photo.iter().enumerate() {
+        let path = root.join("Photos").join(folder).join(format!("{name}.png"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[i as u8 * 40, 9, 9, 255]; 64] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(&path, png).unwrap();
+        let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: Some((*captured).into()) }).unwrap();
+        ids.push(id);
+    }
+    s.execute("library.sort", &json!({"key": "captureDate", "ascending": false})).unwrap();
+    assert_eq!(s.visible_cloned(), [ids[3], ids[2], ids[1], ids[0]], "by date the two events mix");
+
+    let labels = |s: &mut Session| -> Vec<(String, u64)> {
+        let g = s.execute("library.groups", &json!({})).unwrap();
+        g.as_array().unwrap().iter().map(|x| (x["label"].as_str().unwrap().to_string(), x["count"].as_u64().unwrap())).collect()
+    };
+    // asked for by folder while the grid is by date: one group per folder all the same
+    let by_folder = s.execute("library.groups", &json!({"by": "folder"})).unwrap();
+    let counts: Vec<u64> = by_folder.as_array().unwrap().iter().map(|g| g["count"].as_u64().unwrap()).collect();
+    assert_eq!(counts, [2, 1, 1], "{by_folder}");
+    let grouped = [("Fair".to_string(), 2), ("2026/Picnic".to_string(), 1), ("2025/Picnic".to_string(), 1)];
+    s.execute("library.sort", &json!({"group": "folder"})).unwrap();
+    assert_eq!(s.visible_cloned(), [ids[3], ids[1], ids[2], ids[0]]);
+    assert_eq!(labels(&mut s), grouped);
+
+    // an edit that makes the other event the newest moves it up whole
+    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id: ids[2], captured: Some("2026-04-01T10:00:00".into()) }).unwrap();
+    assert_eq!(s.visible_cloned(), [ids[2], ids[3], ids[1], ids[0]]);
+    // any other sort groups too
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+    assert_eq!(s.visible_cloned(), [ids[0], ids[1], ids[3], ids[2]]);
+
+    // chosen in Recently Deleted, whose own sort is saved too
+    s.execute("library.source", &json!({"kind": "recentlyDeleted"})).unwrap();
+    s.execute("library.sort", &json!({"group": "folder"})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+
+    s.close_library().unwrap();
+    drop(s);
+    // a build that doesn't know this grouping finds one it does
+    let view: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("view.json")).unwrap()).unwrap();
+    assert_eq!((&view["sort"]["group"], &view["deleted_sort"]["group"]), (&json!("auto"), &json!("auto")), "{view}");
+    let mut s = open(&dir, false);
+    assert_eq!(s.sort.group, lightcraft_catalog::GroupBy::Folder);
+    assert_eq!(s.visible_cloned(), [ids[0], ids[1], ids[3], ids[2]]);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

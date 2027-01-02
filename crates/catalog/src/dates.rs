@@ -5,6 +5,7 @@
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
+use crate::query::folder_key;
 pub use crate::stacks::iso_seconds;
 use crate::{Catalog, PhotoId, SortKey};
 
@@ -130,6 +131,9 @@ pub enum GroupBy {
     Day,
     Month,
     Year,
+    /// The folder on disk each photo is in, whatever the sort: a folder's photos stand together
+    /// ([`Catalog::gather_folders`]) under one header with the folder's name.
+    Folder,
 }
 
 impl GroupBy {
@@ -140,6 +144,7 @@ impl GroupBy {
             "day" => GroupBy::Day,
             "month" => GroupBy::Month,
             "year" => GroupBy::Year,
+            "folder" => GroupBy::Folder,
             _ => return None,
         })
     }
@@ -210,10 +215,12 @@ impl Catalog {
 pub struct DateRun {
     /// `2026-09-30` / `2026-09` / `2026`, or empty for photos without a usable date. A fold of
     /// sparse days ([`GroupBy::Auto`]) is the month (`2026-09`) when it covers all of it, else
-    /// the ISO 8601 interval of its first and last day (`2026-09-01/2026-09-18`).
+    /// the ISO 8601 interval of its first and last day (`2026-09-01/2026-09-18`). Under
+    /// [`GroupBy::Folder`] the folder's path, or empty for photos without a file.
     pub key: String,
     /// "Wednesday, 30 September 2026" / "September 2026" / "2026" / "Unknown Date" / for an
-    /// interval "September 2026, 1–18".
+    /// interval "September 2026, 1–18". A folder's name, with the folder it is in where another
+    /// run has the same name ("2026/Easter"), or "No Folder".
     pub label: String,
     /// Index of the first photo in the list.
     pub start: usize,
@@ -273,6 +280,7 @@ impl Catalog {
     /// Members of a stack share the group of the stack's first photo in the list, so a stack is
     /// never split by a header. Empty for sort keys without a date and for [`GroupBy::None`].
     /// [`GroupBy::Auto`] means days with the sparse neighbouring ones folded (see [`date_runs_of`]).
+    /// [`GroupBy::Folder`] has runs for every sort key but a Custom Order.
     pub fn date_runs(&self, ids: &[PhotoId], key: SortKey, by: GroupBy) -> Vec<DateRun> {
         if !groups_by_date(key, by) || ids.is_empty() {
             return Vec::new();
@@ -285,6 +293,9 @@ impl Catalog {
     /// first photo in the list there.
     pub fn date_group(&self, id: PhotoId, key: SortKey, by: GroupBy) -> String {
         let Some(p) = self.photo(id) else { return String::new() };
+        if by == GroupBy::Folder {
+            return folder_path(p).unwrap_or_default();
+        }
         let d = match key {
             SortKey::CaptureDate => p.captured.as_deref(),
             SortKey::ImportDate => Some(p.imported.as_str()),
@@ -295,9 +306,79 @@ impl Catalog {
     }
 }
 
-/// Whether [`Catalog::date_runs`] has runs for sort key `key` grouped `by`.
+/// The folder photo `p` is in, spelled as its path spells it but with `/` separators and nothing
+/// redundant, so photos imported through `/` and `\\` paths share it. `None` without a file.
+fn folder_path(p: &crate::Photo) -> Option<String> {
+    let crate::Source::File { path } = &p.source else { return None };
+    let crate::query::SplitPath { prefix, mut parts, absolute } = crate::query::split_path(path, false);
+    parts.pop()?;
+    Some(if absolute { format!("{prefix}/{}", parts.join("/")) } else { parts.join("/") })
+}
+
+/// Name folder runs after their folders: the last name of the path, or the last two where runs of
+/// different folders would read the same.
+fn label_folders(runs: &mut [DateRun]) {
+    let name = |key: &str| key.rsplit('/').find(|n| !n.is_empty()).unwrap_or(key).to_string();
+    let mut paths: std::collections::HashMap<String, std::collections::HashSet<String>> = Default::default();
+    for r in runs.iter() {
+        paths.entry(name(&r.key)).or_default().insert(folder_key(&r.key));
+    }
+    for r in runs {
+        let short = name(&r.key);
+        r.label = if r.key.is_empty() {
+            "No Folder".into()
+        } else if paths.get(&short).is_some_and(|p| p.len() > 1) {
+            crate::folders::folder_label(&r.key)
+        } else {
+            short
+        };
+    }
+}
+
+impl Catalog {
+    /// `ids` with each folder's photos brought together: the folders in the order their first photo
+    /// has in `ids`, the photos of a folder in the order they had. By newest capture time first, that
+    /// is the folder with the newest photo first. A stack stays whole, in the folder of its highest
+    /// member in `ids`; for `ids` with stacks arranged ([`Catalog::arrange_stacks`]) that is the
+    /// member [`Catalog::date_runs`] goes by, so each folder has one run.
+    pub fn gather_folders(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
+        let stacks = self.stack_index();
+        let mut heads: std::collections::HashMap<crate::StackId, (usize, PhotoId)> = Default::default();
+        for id in ids {
+            if let Some((stack, rank)) = stacks.get(id) {
+                let head = heads.entry(*stack).or_insert((*rank, *id));
+                if *rank < head.0 {
+                    *head = (*rank, *id);
+                }
+            }
+        }
+        // each folder's place, by its identity; and by each spelling met, which spares working out the identity
+        let mut places: std::collections::HashMap<String, usize> = Default::default();
+        let mut spelled: std::collections::HashMap<String, usize> = Default::default();
+        let mut ranked: Vec<(usize, PhotoId)> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let head = stacks.get(&id).and_then(|(stack, _)| heads.get(stack)).map_or(id, |head| head.1);
+            let folder = self.photo(head).and_then(|p| folder_path(p)).unwrap_or_default();
+            let place = *spelled.entry(folder).or_insert_with_key(|folder| {
+                let next = places.len();
+                *places.entry(folder_key(folder)).or_insert(next)
+            });
+            ranked.push((place, id));
+        }
+        // (stable: a folder's photos keep their order)
+        ranked.sort_by_key(|(place, _)| *place);
+        ranked.into_iter().map(|(_, id)| id).collect()
+    }
+}
+
+/// Whether [`Catalog::date_runs`] has runs for sort key `key` grouped `by`. A Custom Order is shown
+/// as it was set by hand, never regrouped.
 pub fn groups_by_date(key: SortKey, by: GroupBy) -> bool {
-    by != GroupBy::None && matches!(key, SortKey::CaptureDate | SortKey::ImportDate | SortKey::EditDate)
+    match by {
+        GroupBy::None => false,
+        GroupBy::Folder => key != SortKey::Custom,
+        _ => matches!(key, SortKey::CaptureDate | SortKey::ImportDate | SortKey::EditDate),
+    }
 }
 
 /// [`Catalog::date_runs`] from each photo's own group (`group(position, id)`, see
@@ -325,11 +406,19 @@ pub fn date_runs_of<K: AsRef<str>>(
             }
         };
         match runs.last_mut() {
-            Some(r) if r.key == k => r.count += 1,
+            // (one folder can be spelled two ways, `D:/` and `d:/`: the run keeps the first)
+            Some(r) if r.key == k || by == GroupBy::Folder && folder_key(&r.key) == folder_key(k) => r.count += 1,
             _ => runs.push(DateRun { label: group_label(k), key: k.to_string(), start: i, count: 1 }),
         }
     }
-    if by == GroupBy::Auto { fold_sparse_days(runs) } else { runs }
+    match by {
+        GroupBy::Auto => fold_sparse_days(runs),
+        GroupBy::Folder => {
+            label_folders(&mut runs);
+            runs
+        }
+        _ => runs,
+    }
 }
 
 /// A day run that may fold: a full day of at most [`SPARSE_DAY_MAX`] photos, in one run only
@@ -386,6 +475,74 @@ fn fold(stretch: &[DateRun], whole: bool) -> Option<DateRun> {
 mod tests {
     use super::*;
     use crate::{Op, Photo, Source};
+
+    /// Folder runs: gathered in the order each folder first comes, whichever way the path is
+    /// written, and named after the folder (with its parent only where two would read the same).
+    #[test]
+    fn folder_runs_gather_and_name_each_folder() {
+        let mut c = Catalog::default();
+        let paths = [
+            Some("C:\\Photos\\2026\\Fair\\a.jpg"),
+            Some("C:\\Photos\\2026\\Picnic\\b.jpg"),
+            None,
+            Some("C:\\Photos\\2026\\Fair\\c.jpg"),
+            Some("C:\\Photos\\2025\\Picnic\\d.jpg"),
+        ];
+        let mut ids = Vec::new();
+        for path in paths {
+            let id = c.alloc_photo_id();
+            let source = path.map_or(Source::Demo { scene: 1 }, |p| Source::File { path: p.into() });
+            let p = Photo::new(id, source, "a.jpg", "JPEG", 3, 2, "2026-10-01T00:00:00");
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            ids.push(id);
+        }
+        let shown = c.gather_folders(&ids);
+        assert_eq!(shown, [ids[0], ids[3], ids[1], ids[2], ids[4]]);
+        let runs = c.date_runs(&shown, SortKey::CaptureDate, GroupBy::Folder);
+        let named: Vec<(&str, usize, usize)> = runs.iter().map(|r| (r.label.as_str(), r.start, r.count)).collect();
+        assert_eq!(named, [("Fair", 0, 2), ("2026/Picnic", 2, 1), ("No Folder", 3, 1), ("2025/Picnic", 4, 1)]);
+        assert!(c.date_runs(&shown, SortKey::Custom, GroupBy::Folder).is_empty(), "a custom order stays as arranged");
+    }
+
+    fn filed(c: &mut Catalog, path: &str) -> PhotoId {
+        let id = c.alloc_photo_id();
+        let p = Photo::new(id, Source::File { path: path.into() }, "a.jpg", "JPEG", 3, 2, "2026-10-01T00:00:00");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    }
+
+    /// A folder has one header however its path is spelled.
+    #[test]
+    fn one_folder_spelled_two_ways_is_one_run() {
+        let mut c = Catalog::default();
+        let ids = [filed(&mut c, "D:/Photos/Trip/a.jpg"), filed(&mut c, "D:/Photos/Fair/b.jpg"), filed(&mut c, "d:\\Photos\\Trip\\c.jpg")];
+        let shown = c.gather_folders(&ids);
+        assert_eq!(shown, [ids[0], ids[2], ids[1]]);
+        let runs = c.date_runs(&shown, SortKey::CaptureDate, GroupBy::Folder);
+        assert_eq!(runs.iter().map(|r| (r.label.as_str(), r.count)).collect::<Vec<_>>(), [("Trip", 2), ("Fair", 1)]);
+    }
+
+    /// A stack of photos from two folders stays whole, and neither folder gets a second header for it.
+    #[test]
+    fn a_stack_across_folders_stays_whole_in_one_folder_run() {
+        let mut c = Catalog::default();
+        let a = [filed(&mut c, "/p/A/1.jpg"), filed(&mut c, "/p/A/2.jpg"), filed(&mut c, "/p/A/3.jpg")];
+        let b = filed(&mut c, "/p/B/1.jpg");
+        let ids = [a[0], a[1], b, a[2]];
+        let op = c.group_ops(b, &[b, a[1]], false).unwrap();
+        c.apply(op).unwrap();
+        let stack = c.stack_of(b).unwrap().id;
+        for collapsed in [false, true] {
+            for op in c.set_collapsed_ops(&[stack], collapsed) {
+                c.apply(op).unwrap();
+            }
+            let shown = c.gather_folders(&c.arrange_stacks(&ids));
+            let stacked: &[PhotoId] = if collapsed { &[b] } else { &[b, a[1]] };
+            assert_eq!(shown, [&[a[0], a[2]], stacked].concat(), "collapsed {collapsed}");
+            let runs = c.date_runs(&shown, SortKey::CaptureDate, GroupBy::Folder);
+            assert_eq!(runs.iter().map(|r| (r.label.as_str(), r.count)).collect::<Vec<_>>(), [("A", 2), ("B", stacked.len())]);
+        }
+    }
 
     #[test]
     fn calendar() {

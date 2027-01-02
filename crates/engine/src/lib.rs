@@ -4320,6 +4320,10 @@ impl Session {
             self.leave_out_hidden(&mut visible);
             if self.source != LibrarySource::RecentlyDeleted {
                 visible = self.catalog.arrange_stacks(&visible);
+                // (after `base` was kept: an edit is followed in the plain order, then grouped again)
+                if sort.gathers_folders() {
+                    visible = self.catalog.gather_folders(&visible);
+                }
             }
             self.visible = visible.into();
             self.visible_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

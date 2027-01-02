@@ -37,6 +37,30 @@ fn switching_to_custom_starts_from_the_shown_order() {
     assert_eq!(saved, before);
 }
 
+/// A photo the filter hides goes into the Custom Order where the grid grouped by folder would show it, not
+/// where the plain sort has it.
+#[test]
+fn a_photo_hidden_while_grouped_by_folder_keeps_its_place_in_its_folder() {
+    let mut s = Session::with_demo();
+    let (_, ids) = album(&mut s);
+    // by capture time: A1 B1 B2 A2 (and one more photo in A)
+    for (i, folder) in ["A", "B", "B", "A", "A"].into_iter().enumerate() {
+        let id = PhotoId(ids[i]);
+        let source = lightcraft_catalog::Source::File { path: format!("/photos/{folder}/{i}.jpg") };
+        s.catalog.apply(lightcraft_catalog::Op::Relink { id, file_name: format!("{i}.jpg"), source, format: None, kind: None }).unwrap();
+        s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: Some(format!("2026-03-01T10:00:0{i}")) }).unwrap();
+    }
+    s.execute("library.sort", &json!({"key": "captureDate", "ascending": true, "group": "folder"})).unwrap();
+    let grouped = shown(&mut s);
+    assert_eq!(grouped, [ids[0], ids[3], ids[4], ids[1], ids[2]]);
+    s.execute("photo.rate", &json!({"ids": [ids[0], ids[1], ids[3], ids[4]], "rating": 5})).unwrap();
+    s.execute("library.filter", &json!({"rating": 5})).unwrap();
+    assert_eq!(shown(&mut s), [ids[0], ids[3], ids[4], ids[1]]);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    s.execute("library.clearFilter", &json!({})).unwrap();
+    assert_eq!(shown(&mut s), grouped);
+}
+
 #[test]
 fn custom_needs_a_regular_album() {
     let mut s = Session::with_demo();

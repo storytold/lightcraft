@@ -558,12 +558,13 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
         *pick = Some(("library.sort", json!({"ascending": false})));
     }
     Divider::horizontal().show(ui);
-    MenuItem::heading(crate::i18n::tr("Group by date")).show(ui);
+    MenuItem::heading(crate::i18n::tr("Group by")).show(ui);
     for (label, g, k) in [
         ("Automatic", GroupBy::Auto, "auto"),
         ("Day", GroupBy::Day, "day"),
         ("Month", GroupBy::Month, "month"),
         ("Year", GroupBy::Year, "year"),
+        ("Folder", GroupBy::Folder, "folder"),
         ("None", GroupBy::None, "none"),
     ] {
         if sort_choice(ui, &format!("sort:group:{k}"), label, cur.group == g, enabled) {
