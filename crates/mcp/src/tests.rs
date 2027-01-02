@@ -244,6 +244,29 @@ fn path_writes_never_replace_an_original() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// An `id` that can't be a photo's renders and saves nothing: not the active photo in its place.
+#[test]
+fn a_render_of_an_invalid_id_writes_nothing() {
+    let mut b = Headless::demo();
+    let id = b.session.catalog.photos().next().unwrap().id;
+    b.session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    let base = std::env::temp_dir().join(format!("lc-mcp-render-invalid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for tool in ["render_photo", "render_preview"] {
+        for bad in [json!(-1), json!("3"), json!(1.5)] {
+            let out = base.join(format!("{tool}.png"));
+            let r = call_tool(&mut b, tool, &json!({"id": bad, "path": out.to_string_lossy()}));
+            assert!(r.is_error && format!("{:?}", r.content).contains("`id` must be"), "{tool} {bad}: {r:?}");
+            assert!(!out.exists(), "{tool} {bad}: nothing is saved");
+        }
+    }
+    let out = base.join("ok.png");
+    let r = call_tool(&mut b, "render_photo", &json!({"id": id.0, "path": out.to_string_lossy()}));
+    assert!(!r.is_error && out.exists(), "the photo itself is rendered: {r:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Issue #181: a misspelled or unreadable `app.export` param is an error through the headless
 /// backend (what `lightcraft-cli run` and the MCP `export` tool use), not a silent default.
 #[test]
@@ -376,6 +399,89 @@ fn export_tool_forwards_every_argument_it_lists() {
     let sent = b.0.iter().find(|(_, p)| p["command"] == "app.export").map(|(_, p)| &p["params"]).expect("app.export ran");
     let dropped: Vec<&String> = keys.iter().copied().filter(|k| sent.get(k.as_str()) != args.get(k.as_str())).collect();
     assert!(dropped.is_empty(), "listed by the export tool but not passed on: {dropped:?}");
+}
+
+/// The export names the photo it was asked for by itself: a selection changed meanwhile doesn't turn it into one of
+/// another photo. A list given beside `id` stays the list.
+#[test]
+fn an_export_of_one_photo_names_it() {
+    let cases = [
+        (json!({"id": 7}), json!([7])),
+        (json!({"id": 7, "ids": null}), json!([7])),
+        (json!({"id": 7, "ids": [8, 9]}), json!([8, 9])),
+        (json!({}), Value::Null),
+    ];
+    for (args, ids) in cases {
+        let mut b = Recorder(vec![]);
+        let mut call = json!({"path": "/x.jpg"});
+        call.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        assert!(!call_tool(&mut b, "export", &call).is_error);
+        let sent = b.0.iter().find(|(_, p)| p["command"] == "app.export").map(|(_, p)| &p["params"]).expect("app.export ran");
+        assert_eq!(sent["ids"], ids, "{call}");
+    }
+}
+
+/// An empty list of photos exports none: not the photo given as `id` beside it, nor the selected one, whichever way the
+/// export is called.
+#[test]
+fn an_export_of_an_empty_list_writes_nothing() {
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-export-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ids: Vec<u64> = b.session.catalog.photos().map(|p| p.id.0).take(2).collect();
+    b.session.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    for id in [None, Some(ids[1])] {
+        let mut params = json!({"ids": [], "dir": base.to_string_lossy(), "longEdge": 32, "format": "png"});
+        if let Some(id) = id {
+            params["id"] = json!(id);
+        }
+        for (tool, args) in
+            [("export", params.clone()), ("cmd_app_export", params.clone()), ("command_run", json!({"id": "app.export", "params": params}))]
+        {
+            let r = call_tool(&mut b, tool, &args);
+            assert!(r.is_error && format!("{:?}", r.content).contains("`ids` is empty"), "{tool} {args}: {r:?}");
+            assert!(!base.exists(), "{tool} {args}: nothing is written");
+        }
+        assert_eq!(b.session.selected().iter().map(|id| id.0).collect::<Vec<_>>(), [ids[0]], "the selection stays");
+    }
+}
+
+/// Undo takes away the copies that are selected: an export of the selection doesn't write the active photo in their place.
+#[test]
+fn an_export_of_undone_copies_writes_nothing() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let original = session.active().unwrap().0;
+    let copies = [(); 2].map(|()| session.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap()["ids"][0].clone());
+    session.execute("library.select", &json!({"ids": copies, "active": original})).unwrap();
+    for _ in &copies {
+        session.execute("edit.undo", &json!({})).unwrap();
+    }
+    let (active, there) = (session.active().map(|id| id.0), session.selected());
+    assert!(active == Some(original) && there.is_empty(), "the copies are still selected: {active:?} {there:?}");
+    let out = std::env::temp_dir().join(format!("lc-mcp-undone-copies-{}.png", std::process::id()));
+    let r = call_tool(&mut Headless::new(session), "export", &json!({"path": out.to_string_lossy(), "longEdge": 32}));
+    assert!(r.is_error && !out.exists(), "{r:?}");
+}
+
+/// An `id` that can't be a photo's exports nothing: not the selected photo in its place.
+#[test]
+fn an_export_of_an_invalid_id_writes_nothing() {
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-export-invalid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let id = b.session.catalog.photos().next().unwrap().id;
+    b.session.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let export = |b: &mut Headless, id: Value| {
+        let args = json!({"id": id, "dir": base.to_string_lossy(), "longEdge": 32, "format": "png"});
+        call_tool(b, "export", &args)
+    };
+    let r = export(&mut b, json!(-1));
+    assert!(r.is_error && format!("{:?}", r.content).contains("`id` must be"), "{r:?}");
+    assert!(!base.exists(), "nothing is written");
+    assert_eq!(b.session.selected(), [id], "the selection stays");
+    let r = export(&mut b, json!(id.0));
+    assert!(!r.is_error && base.exists(), "the photo itself is exported: {r:?}");
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP

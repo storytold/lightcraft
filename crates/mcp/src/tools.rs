@@ -249,8 +249,8 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             // two objects: one `json!` with every key passes the macro recursion limit
             merged(
                 json!({
-                    "id": photo_id,
-                    "ids": {"type": "array", "items": {"type": "integer"}, "description": "Photos to export (default: the given/active photo)"},
+                    "id": {"type": "integer", "description": "One photo to export, when `ids` is left out. It becomes the selected and active photo"},
+                    "ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "description": "Photos to export. Left out: the photo `id`; without that too, the selected photos in the grid's order, or the active one when none is selected. An empty list is an error and exports nothing"},
                     "path": {"type": "string"},
                     "dir": {"type": "string"},
                     "preset": {"type": "string", "description": "Export preset id or name"},
@@ -667,9 +667,11 @@ fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, Stri
     Ok(result)
 }
 
-/// Make `args.id` (if any) the active photo.
+/// Make `args.id` (if any) the active photo. One that can't be a photo's (-1) is an error: the tool would go on with
+/// whichever photo is selected.
 fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
-    if let Some(id) = args.get("id").and_then(Value::as_u64) {
+    if let Some(id) = args.get("id").filter(|id| !id.is_null()) {
+        let id = id.as_u64().ok_or("`id` must be a photo id (a whole number, 0 or more)")?;
         exec(b, "library.select", json!({"ids": [id], "active": id}))?;
     }
     Ok(())
@@ -808,8 +810,11 @@ fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::error(e),
     };
     let size = args.get("size").and_then(Value::as_u64).unwrap_or(1024).clamp(16, 4096);
-    let id = match args.get("id").and_then(Value::as_u64) {
-        Some(id) => Some(id),
+    let id = match args.get("id").filter(|id| !id.is_null()) {
+        Some(id) => match id.as_u64() {
+            Some(id) => Some(id),
+            None => return ToolResult::error("`id` must be a photo id (a whole number, 0 or more)"),
+        },
         None => match exec(b, "library.state", json!({})) {
             Ok(s) => s["selection"]["active"].as_u64().or(s["selection"]["ids"][0].as_u64()),
             Err(e) => return ToolResult::error(e),
@@ -1090,58 +1095,65 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
             }
         })),
         "render_photo" => render_photo(b, args),
+        // (before the photo `id` is selected: no photo is exported in place of the ones an empty list doesn't name)
+        "export" if args.get("ids").and_then(Value::as_array).is_some_and(Vec::is_empty) => {
+            ToolResult::error("`ids` is empty: nothing was exported. Leave it out to export the photo `id` or the selected photos")
+        }
         "export" => ToolResult::of_command(activate_unless_selected(b, args).and_then(|_| {
-            exec(
-                b,
-                "app.export",
-                obj(
-                    args,
-                    &[
-                        "ids",
-                        "path",
-                        "dir",
-                        "format",
-                        "longEdge",
-                        "shortEdge",
-                        "width",
-                        "height",
-                        "megapixels",
-                        "percent",
-                        "fit",
-                        "dontEnlarge",
-                        "ppi",
-                        "quality",
-                        "jxlLossless",
-                        "jxlEffort",
-                        "jxlProgressive",
-                        "limitKb",
-                        "sharpen",
-                        "sharpenAmount",
-                        "naming",
-                        "startNumber",
-                        "metadata",
-                        "removeLocation",
-                        "filmCameraAsExif",
-                        "rights",
-                        "watermark",
-                        "colorSpace",
-                        "bitDepth",
-                        "hdr",
-                        "hdrTransfer",
-                        "preset",
-                        "background",
-                        "resize",
-                        "destinationMode",
-                        "subfolder",
-                        "conflict",
-                        "tiffCompression",
-                        "pngCompression",
-                        "dngCompression",
-                        "addToPhotos",
-                        "photosAlbum",
-                    ],
-                ),
-            )
+            let mut params = obj(
+                args,
+                &[
+                    "ids",
+                    "path",
+                    "dir",
+                    "format",
+                    "longEdge",
+                    "shortEdge",
+                    "width",
+                    "height",
+                    "megapixels",
+                    "percent",
+                    "fit",
+                    "dontEnlarge",
+                    "ppi",
+                    "quality",
+                    "jxlLossless",
+                    "jxlEffort",
+                    "jxlProgressive",
+                    "limitKb",
+                    "sharpen",
+                    "sharpenAmount",
+                    "naming",
+                    "startNumber",
+                    "metadata",
+                    "removeLocation",
+                    "filmCameraAsExif",
+                    "rights",
+                    "watermark",
+                    "colorSpace",
+                    "bitDepth",
+                    "hdr",
+                    "hdrTransfer",
+                    "preset",
+                    "background",
+                    "resize",
+                    "destinationMode",
+                    "subfolder",
+                    "conflict",
+                    "tiffCompression",
+                    "pngCompression",
+                    "dngCompression",
+                    "addToPhotos",
+                    "photosAlbum",
+                ],
+            );
+            // the photo itself goes along: another client may change the selection before the export runs
+            if let Some(id) = args.get("id").and_then(Value::as_u64)
+                && args.get("ids").is_none_or(Value::is_null)
+            {
+                params["ids"] = json!([id]);
+            }
+            exec(b, "app.export", params)
         })),
         "screenshot" | "ui_screenshot" => screenshot(b, args),
         "ui_inspect" => ToolResult::from(b.call("ui.inspect", json!({}))),

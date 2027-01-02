@@ -200,7 +200,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     }
     let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
     let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
-    let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
+    let n = photos.as_ref().map_or_else(|| crate::dialogs::export_photo_count(app), |(_, ids)| ids.len());
     let count = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
     // (photos of a library that is no longer open: their ids name others now, or none)
     let here = app.session.library_generation();
@@ -1210,6 +1210,71 @@ mod sdk_export_tests {
         assert!(written.iter().all(|(path, _)| path.starts_with("/lc-sdk-export-fixture/corrected/")));
         drop(written);
         h.settle(T);
+    }
+
+    /// `app.export {id}` sent straight to the app exports that photo, not the selected one, and a list beside it wins.
+    /// An empty `ids` list or an invalid `id` is refused and writes nothing. The next Export with Previous is of the
+    /// selection again.
+    #[test]
+    fn an_export_command_with_an_id_takes_that_photo() {
+        let (mut h, writes) = fixture();
+        click(&mut h, "button:dialogCancel");
+        let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        let stems: Vec<String> = ids
+            .iter()
+            .map(|&id| {
+                let name = &h.app.session.catalog.photo(id).unwrap().file_name;
+                std::path::Path::new(name).file_stem().unwrap().to_string_lossy().into_owned()
+            })
+            .collect();
+        assert_ne!(stems[0], stems[1]);
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let export = |h: &mut Headless, selected: usize, photos: Value| {
+            ask(h, "engine.execute", json!({"command": "library.select", "params": {"ids": [ids[selected].0]}}));
+            // (the fixture only has the writer of background exports)
+            let mut params = json!({"dir": dir, "longEdge": 16, "background": true});
+            params.as_object_mut().unwrap().extend(photos.as_object().unwrap().clone());
+            h.request("engine.execute", json!({"command": "app.export", "params": params}), T)
+        };
+        let take_written = || writes.lock().unwrap().drain(..).map(|(path, _)| path).collect::<Vec<_>>();
+        let (first, second) = (ids[0].0, ids[1].0);
+
+        // `{id}` exports that photo rather than the selected one; `{id, ids}` prefers `ids`.
+        for photos in [json!({"id": second}), json!({"id": first, "ids": [second]})] {
+            let exported = export(&mut h, 0, photos.clone());
+            assert_eq!(exported["ok"], true, "{photos}: {exported}");
+            assert!(h.settle(T), "{photos}: the export ends");
+            let written = take_written();
+            assert!(written.len() == 1 && written[0].contains(&stems[1]) && !written[0].contains(&stems[0]), "{photos}: {written:?}");
+        }
+
+        // An empty `ids` list (alone or beside `id`) is refused and writes nothing.
+        for photos in [json!({"ids": []}), json!({"id": second, "ids": []})] {
+            let refused = export(&mut h, 0, photos.clone());
+            assert_eq!(refused["ok"], false, "{photos}: {refused}");
+            assert!(refused["error"].to_string().contains("`ids` is empty"), "{photos}: {refused}");
+        }
+        assert!(writes.lock().unwrap().is_empty());
+
+        // An invalid `id` is refused and writes nothing.
+        for photos in [json!({"id": -1}), json!({"id": "bad"})] {
+            let refused = export(&mut h, 0, photos.clone());
+            assert_eq!(refused["ok"], false, "{photos}: {refused}");
+            assert!(refused["error"].to_string().contains("`id`"), "{photos}: {refused}");
+        }
+        assert!(writes.lock().unwrap().is_empty());
+
+        // `app.exportPrevious` exports the selection rather than retaining the earlier `id`.
+        let exported = export(&mut h, 1, json!({"id": first}));
+        assert_eq!(exported["ok"], true, "{exported}");
+        assert!(h.settle(T), "the export ends");
+        let written = take_written();
+        assert!(written.len() == 1 && written[0].contains(&stems[0]) && !written[0].contains(&stems[1]), "{written:?}");
+        let previous = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), T);
+        assert_eq!(previous["ok"], true, "{previous}");
+        assert!(h.settle(T), "the previous export ends");
+        let written = take_written();
+        assert!(written.len() == 1 && written[0].contains(&stems[1]) && !written[0].contains(&stems[0]), "{written:?}");
     }
 
     #[test]

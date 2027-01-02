@@ -133,6 +133,24 @@ fn export_confirm_says_how_many_photos() {
     }
 }
 
+/// Selected photos that are no longer in the library (copies undo took away) are not counted: none left says so.
+#[test]
+fn export_confirm_leaves_out_selected_photos_that_are_gone() {
+    let mut h = demo();
+    select(&mut h, 3);
+    h.app.run("dialog.export", json!({})).unwrap();
+    let mut ids = h.app.session.selection.ids.clone();
+    ids.push(lightcraft_catalog::PhotoId(u64::MAX));
+    h.app.session.selection.ids = ids;
+    h.step();
+    h.step();
+    assert_eq!(confirm_label(&h), "Export 3 Photos");
+    h.app.session.selection.ids = vec![lightcraft_catalog::PhotoId(u64::MAX)];
+    h.step();
+    h.step();
+    assert_eq!(confirm_label(&h), "Export 0 Photos");
+}
+
 /// With Move, a checked file whose photo is in Recently Deleted is restored, not moved: the confirm counts it apart.
 #[test]
 fn the_move_confirm_counts_restored_photos_apart_from_moved_ones() {
