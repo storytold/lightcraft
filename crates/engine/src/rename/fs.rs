@@ -815,7 +815,7 @@ fn decomposed(p: &Path) -> String {
 /// macOS lists the names on some shares in the second way and finds a file made under the first one for a few seconds
 /// only. Which characters a drive changes follows no rule to rely on, so the drive is asked: a folder of that name is
 /// made in an empty one, listed and removed again.
-struct DriveNames<'a> {
+pub(crate) struct DriveNames<'a> {
     /// The folder being copied, and where the copy goes.
     from: &'a Path,
     to: &'a Path,
@@ -826,6 +826,11 @@ struct DriveNames<'a> {
 }
 
 impl<'a> DriveNames<'a> {
+    /// For names beside `to`, which needn't exist.
+    pub(crate) fn beside(to: &'a Path) -> Self {
+        DriveNames::new(to, to, &[])
+    }
+
     fn new(from: &'a Path, to: &'a Path, expected: &[String]) -> Self {
         let inside = expected.iter().filter(|p| !p.is_ascii()).filter_map(|p| Path::new(p).strip_prefix(to).ok());
         let names = inside.flat_map(Path::ancestors).filter_map(|p| Some((decomposed(p), p.file_name()?.to_os_string())));
@@ -843,7 +848,7 @@ impl<'a> DriveNames<'a> {
     }
 
     /// `name` as the drive lists it.
-    fn kept(&self, name: &std::ffi::OsStr) -> std::io::Result<std::ffi::OsString> {
+    pub(crate) fn kept(&self, name: &std::ffi::OsStr) -> std::io::Result<std::ffi::OsString> {
         if name.is_ascii() {
             return Ok(name.to_os_string());
         }
@@ -878,6 +883,13 @@ impl Drop for DriveNames<'_> {
             log::warn!("a temporary folder beside {} could not be removed: {e}", self.to.display());
         }
     }
+}
+
+/// `path`, still to be made in a folder that is there, with its name as the drive lists it.
+pub(crate) fn as_listed(path: &str) -> std::io::Result<String> {
+    let p = Path::new(path);
+    let name = DriveNames::beside(p).kept(p.file_name().unwrap_or_default())?;
+    Ok(p.with_file_name(name).to_string_lossy().to_string())
 }
 
 #[cfg(test)]

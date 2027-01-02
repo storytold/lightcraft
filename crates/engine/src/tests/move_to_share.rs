@@ -355,6 +355,73 @@ fn a_folder_moved_to_another_device_is_named_as_that_device_names_it() {
     assert_eq!(back, (before.clone(), before, made_before, chosen_before, 0));
 }
 
+/// What `f` gives with every drive spelling names as some shares do.
+fn on_a_decomposing_drive<R>(f: impl FnOnce() -> R) -> R {
+    crate::rename::DECOMPOSES.set(true);
+    let r = f();
+    crate::rename::DECOMPOSES.set(false);
+    r
+}
+
+/// Photos moved into a folder on such a share are named as it lists them, and after Undo as before.
+#[test]
+fn photos_moved_to_a_share_are_named_as_it_names_them() {
+    let dir = Scratch::new("photo-spelling");
+    let mut s = Session::new();
+    let (named, titled) = (add_file(&mut s, &dir.path("local/B\u{e4}r.jpg"), "A"), add_file(&mut s, &dir.path("local/\u{e9}.jpg"), "B"));
+    std::fs::write(dir.path("local/B\u{e4}r.xmp"), "<edits/>").unwrap();
+    s.commit("Title", Op::SetFile { id: titled, file_name: "Title".into(), source: Source::File { path: dir.path("local/\u{e9}.jpg") } }).unwrap();
+    let share = dir.0.join("share");
+    let state = |s: &Session| [named, titled].map(|id| (file_of(s, id), s.catalog.photo(id).unwrap().file_name.clone()));
+    let before = state(&s);
+
+    on_a_decomposing_drive(|| s.execute("photo.moveToFolder", &json!({"ids": [named.0, titled.0], "folder": dir.path("share")}))).unwrap();
+    // (compared with the listing: this disk may find a file by either spelling)
+    let mut listed = names(&share);
+    listed.sort();
+    assert_eq!(listed, ["Ba\u{308}r.jpg", "Ba\u{308}r.xmp", "e\u{301}.jpg"], "nothing else is left there");
+    let on_share = |n: &str| share.join(n).to_string_lossy().to_string();
+    assert_eq!(state(&s), [(on_share(&listed[0]), listed[0].clone()), (on_share(&listed[2]), "Title".into())]);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(state(&s), before);
+    let mut home = names(&dir.0.join("local"));
+    home.sort();
+    assert_eq!(home, ["B\u{e4}r.jpg", "B\u{e4}r.xmp", "\u{e9}.jpg"]);
+}
+
+/// A folder made or renamed on such a share is known by the name the share lists, so Undo finds it too.
+#[test]
+fn a_folder_made_or_renamed_on_a_share_is_named_as_the_share_names_it() {
+    let dir = Scratch::new("made-spelling");
+    let share = dir.0.join("share");
+    let mut s = Session::new();
+    let only = |at: &std::path::Path| {
+        let listed = names(at);
+        assert_eq!(listed.len(), 1, "nothing else is left there: {listed:?}");
+        at.join(&listed[0]).to_string_lossy().to_string()
+    };
+    let made = on_a_decomposing_drive(|| s.execute("folder.create", &json!({"parent": dir.path("share"), "name": "\u{dc}bung"}))).unwrap();
+    let there = only(&share);
+    assert!(there.ends_with("U\u{308}bung"), "the share has its own spelling: {there}");
+    assert_eq!(made["path"], there.as_str());
+    assert_eq!(s.catalog.folder_record(&there).and_then(|r| r.made.clone()), Some(there.clone()));
+
+    let inside = |folder: &str| std::path::Path::new(folder).join("a.jpg").to_string_lossy().to_string();
+    let id = add_file(&mut s, &inside(&there), "A");
+    let renamed = on_a_decomposing_drive(|| s.execute("folder.rename", &json!({"path": there, "name": "B\u{e4}ume"}))).unwrap();
+    let now = only(&share);
+    assert!(now.ends_with("Ba\u{308}ume"), "the share has its own spelling: {now}");
+    assert_eq!(renamed["path"], now.as_str());
+    assert_eq!(file_of(&s, id), inside(&now));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((only(&share), file_of(&s, id)), (there.clone(), inside(&there)));
+    std::fs::remove_file(inside(&there)).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(names(&share).is_empty(), "the folder made there is gone again");
+}
+
 /// What `dir` holds, as (path relative to `dir`, contents) for its files, sorted; hidden names too.
 fn tree(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     fn walk(root: &std::path::Path, at: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {

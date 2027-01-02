@@ -18,6 +18,10 @@
   A share can store `ä` or `é` in another way than your disk: the library then uses the share's spelling, so photos
   with such names, or in such folders, are found there.
 
+### Photos and folders with accents in their names are found on a network share
+- On some shares, a photo moved to a folder (Move to Folder), or a folder made or renamed there, showed as missing on
+  macOS when its name had an accent such as `ä` or `é`, and Undo failed. The library now uses the share's spelling.
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.

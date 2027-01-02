@@ -619,6 +619,7 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     // inside the open library, the library's own spelling, as a rename or move looks the folder up
     let parent = rewrite_case_only_library_path(s, &parent.to_string_lossy());
     let path = Path::new(&parent).join(name).to_string_lossy().to_string();
+    let path = crate::rename::as_listed(&path).map_err(|e| bad(C, format!("{path}: {e}")))?;
     if Path::new(&path).exists() {
         return Err(bad(C, format!("{path} already exists: choose another name")));
     }
@@ -717,6 +718,8 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let mut moving: std::collections::HashSet<&str> = std::collections::HashSet::new();
     // Names already in `folder`, and names two or more of the photos would take there, each once.
     let mut clashes = Clashes::default();
+    let place = dir.join("photo");
+    let names = crate::rename::DriveNames::beside(&place);
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
         if ph.local {
@@ -736,9 +739,10 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         if src.parent() == Some(dir) {
             continue; // already there
         }
-        let to = dir.join(file);
+        let listed = names.kept(file).map_err(|e| bad(C, format!("{folder}: {e}")))?;
+        let to = dir.join(&listed);
         let to_s = to.to_string_lossy().to_string();
-        let file = file.to_string_lossy();
+        let (old, file) = (file.to_string_lossy(), listed.to_string_lossy());
         if to.exists() {
             clashes.add(&file, true);
             continue;
@@ -747,8 +751,10 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
             clashes.add(&file, false);
             continue;
         }
-        let name = ph.file_name.clone();
-        plans.push(crate::rename::RenamePlan { id: id.0, from: name.clone(), to: name, from_path: Some(path.clone()), to_path: Some(to_s) });
+        let from = ph.file_name.clone();
+        // (a name the drive spells its own way is the photo's name from now on)
+        let name = if from == old { file.to_string() } else { from.clone() };
+        plans.push(crate::rename::RenamePlan { id: id.0, from, to: name, from_path: Some(path.clone()), to_path: Some(to_s) });
     }
     if clashes.len() > 0 {
         let s_ = if clashes.photos == 1 { "" } else { "s" };
@@ -1012,7 +1018,11 @@ fn foreign_link_in_library_prefix(src: &Path, lib: &Path) -> bool {
 /// the photos inside, as one undo step: undo renames the folder back and restores the photos'
 /// paths, redo repeats the move — each refused (and reported) when the destination is taken.
 pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result::Result<Moved, String> {
-    let (from, to) = check_folder_move(s, from, to)?;
+    let (from, mut to) = check_folder_move(s, from, to)?;
+    // (a new name in the same place; a copy to another drive asks for every name in it)
+    if Path::new(&from).parent() == Path::new(&to).parent() {
+        to = crate::rename::as_listed(&to).map_err(|e| format!("{from} → {to}: {e}"))?;
+    }
     let change = rename_folder_on_disk(&from, &to, &[])?;
     let to = change.to.clone();
     let (moved, change) = commit_folder_move(s, &from, &to, change)?;

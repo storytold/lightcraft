@@ -39,7 +39,7 @@ mod tokens;
 
 #[cfg(test)]
 pub(crate) use fs::DECOMPOSES;
-pub(crate) use fs::{COPY_STOPPED, Copied, CopyWatch, KeptCopies, MoveFs, RealFs, Spelling, move_folder_across_volumes};
+pub(crate) use fs::{COPY_STOPPED, Copied, CopyWatch, DriveNames, KeptCopies, MoveFs, RealFs, Spelling, as_listed, move_folder_across_volumes};
 #[cfg(test)]
 use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
 pub(crate) use moves::{
