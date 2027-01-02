@@ -28,7 +28,7 @@ fn sharpness_key(sharpness: f32) -> i64 {
 /// fraction of a second), or `None` when it isn't one. Its digits stand in fixed places, so as
 /// text it sorts in time order. A zone suffix is left out, as culling's burst gap does: a burst's
 /// shots are seconds apart from one camera and share their zone.
-fn wall_clock(iso: &str) -> Option<&str> {
+pub(crate) fn wall_clock(iso: &str) -> Option<&str> {
     let b = iso.as_bytes();
     let digits = |from: usize, to: usize| b.get(from..to).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
     let at = |i: usize, c: u8| b.get(i) == Some(&c);
