@@ -381,6 +381,7 @@ fn facts_and_mattes_travel_with_the_proxy() {
         raw: true,
         as_shot_temp: 4200.0,
         as_shot_tint: -5.0,
+        earlier_as_shot: Some((3900.0, -7.0)),
         legacy_relative_wb: true,
         mattes: Some(std::sync::Arc::new(mattes)),
         ..Default::default()
@@ -389,6 +390,7 @@ fn facts_and_mattes_travel_with_the_proxy() {
     let (_, _, back) = decode(&bytes).unwrap();
     let back = back.expect("the facts are read back");
     assert_eq!((back.as_shot_temp, back.as_shot_tint, back.legacy_relative_wb), (4200.0, -5.0, true));
+    assert_eq!(back.earlier_as_shot, Some((3900.0, -7.0)));
     assert_eq!(back.mattes.expect("the mattes are read back").bytes(), 160);
     // a proxy cut inside its tail is incomplete (rebuilt, not taken for a source of facts)
     let dir = temp("facts");
@@ -756,7 +758,7 @@ fn proraw_tone_travels_with_the_proxy() {
     assert_eq!(back.camera_tone, Some(camera_tone));
 }
 
-/// Versions 5 and 6 only add the colour facts of a camera with measured looks, so a version 4 proxy of any other photo
+/// Versions 5 to 7 only add facts of cameras with measured looks, so a version 4 proxy of any other photo
 /// is still current, and an older one is stale for every photo.
 #[test]
 fn the_latest_encode_bump_only_stales_photos_of_cameras_with_measured_looks() {
@@ -765,7 +767,7 @@ fn the_latest_encode_bump_only_stales_photos_of_cameras_with_measured_looks() {
     for look in [true, false] {
         assert!(!header_is_stale(&head(ENCODE_VERSION_MEASURED), look, true, 123), "a current proxy");
         assert!(!header_is_stale(&head(ENCODE_VERSION_MEASURED), look, false, 123), "a current proxy");
-        assert!(header_is_stale(&head(ENCODE_VERSION_MEASURED - 1), look, true, 123), "a camera with measured looks needs version 6");
+        assert!(header_is_stale(&head(ENCODE_VERSION_MEASURED - 1), look, true, 123), "a camera with measured looks needs the latest version");
         assert!(!header_is_stale(&head(ENCODE_VERSION_PLAIN), look, false, 123), "another camera keeps its version 4 proxy");
         assert!(header_is_stale(&head(ENCODE_VERSION_PLAIN - 1), look, false, 123), "an older encoding is stale for every photo");
     }

@@ -1133,7 +1133,8 @@ impl crate::Session {
     /// a raw imported before its camera's matrices gave it a Kelvin scale keeps 6500 / 0 (the relative scale's
     /// reference) until its file is next decoded (issue #730). Bookkeeping, not an undo step; the look does not
     /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
-    /// says and what a smart preview renders with. Only for raws edited in Kelvin.
+    /// says and what a smart preview renders with. Only for raws edited in Kelvin. The reading is the one the photo's
+    /// own process uses, so an X-T4 photo learns it again after Update to Current Process moves it to V55.
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
         let Some(read) = self.as_shot_wb_to_learn(id, info) else { return };
         if let Err(e) = self.apply_system(Op::SetAsShotWb { id, wb: Some(read) }) {
@@ -1148,7 +1149,7 @@ impl crate::Session {
         if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
             return None;
         }
-        let read = (info.as_shot_temp, info.as_shot_tint);
+        let read = info.as_shot(&p.develop);
         (read.0.is_finite() && read.1.is_finite() && p.as_shot_wb != Some(read)).then_some(read)
     }
 

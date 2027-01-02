@@ -55,7 +55,14 @@ fn cancel_during_local_verification_keeps_only_the_completed_conversion() {
     let dir = crate::tests::TestDir::new("cancel-local-verification");
     let raw = dir.join("source.nef");
     std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
-    let (dng, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None, false).unwrap();
+    let (dng, _, _) = crate::cmd::convert::write_dng_with(
+        None,
+        &raw.to_string_lossy(),
+        None,
+        false,
+        &crate::cmd::convert::DngReading::of(lightcraft_develop::ProcessVersion::LATEST),
+    )
+    .unwrap();
     let mut s = Session::new().with_fs();
     let local = import_with(&mut s, std::slice::from_ref(&dng), &ImportOptions { local: true, ..Default::default() }).unwrap();
     let id = lightcraft_catalog::PhotoId(local.imported[0]);
@@ -185,7 +192,7 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
         let mut legacy = raw.clone();
         legacy.color.analog_balance = None;
         let [mut legacy, current] = [legacy, raw.clone()].map(|mut source| {
-            with_starting_colour(&mut source, &[]);
+            with_starting_colour(&mut source, &[], lightcraft_develop::ProcessVersion::LATEST);
             assert_eq!(source.color.color_matrix, camera.color_matrix.map(Some));
             source
         });

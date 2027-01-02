@@ -529,6 +529,77 @@ fn an_offline_smart_preview_cannot_overwrite_the_originals_as_shot_white() {
     assert!(!s.pending_log.iter().any(|op| matches!(op, Op::SetAsShotWb { .. })));
 }
 
+/// Issue #1364: an X-T4 raw edited before process V55 keeps the as-shot white it was edited from, in the panel and in
+/// the catalog. Update to Current Process and Reset move it to the corrected reading.
+#[test]
+fn an_x_t4_photo_reads_its_as_shot_white_as_its_own_process_does() {
+    use lightcraft_develop::{Process, ProcessVersion, WbMode, WbScale};
+    let (new, earlier) = ((5060.0, 10.0), (4620.0, 7.0));
+    let mut s = crate::Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/photos/DSCF0001.RAF".into() }, "DSCF0001.RAF", "RAF", 64, 64, "2026-01-01T00:00:00");
+    p.kind = MediaKind::Raw;
+    p.meta.camera = "FUJIFILM X-T4".into();
+    p.as_shot_wb = Some(earlier);
+    let mut d = lightcraft_develop::DevelopSettings { process: Process::V41.version(), ..lightcraft_develop::DevelopSettings::for_raw(4620.0, 7.0) };
+    d.wb.scale = WbScale::Kelvin;
+    p.develop = Arc::new(d);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    s.selection.ids = vec![id];
+    s.selection.active = Some(id);
+    let decoded = SourceInfo {
+        raw: true,
+        legacy_relative_wb: true,
+        as_shot_temp: new.0,
+        as_shot_tint: new.1,
+        earlier_as_shot: Some(earlier),
+        ..Default::default()
+    };
+    let decode = |s: &mut crate::Session| {
+        let mut job = s.render_job(id, 64, 64, false, true).unwrap();
+        let info = decoded.clone();
+        job.source = SourceRef::File {
+            path: "/photos/DSCF0001.RAF".into(),
+            max_edge: 64,
+            loader: Some(Arc::new(move |_, _, _| Ok((Rgb32f::filled(64, 64, [0.2, 0.18, 0.15]), info.clone())))),
+            fallback: None,
+            denoise: None,
+            camera_profile: None,
+            infrared: false,
+            outliers: false,
+            lens: None,
+            reduced: None,
+        };
+        let r = job.run();
+        s.accept(&r);
+    };
+    let catalogued = |s: &crate::Session| s.catalog.photo(id).unwrap().as_shot_wb;
+    let wb = |s: &crate::Session| {
+        let d = s.develop_of(id).unwrap();
+        (d.wb.mode, d.wb.temp, d.wb.tint)
+    };
+    decode(&mut s);
+    assert_eq!(catalogued(&s), Some(earlier), "the photo's own process still reads it so");
+    // an edit of Temp alone starts from that reading's tint, and As Shot goes back to it
+    s.execute("develop.set", &serde_json::json!({"control": "wb.temp", "value": 4000.0})).unwrap();
+    assert_eq!(wb(&s), (WbMode::Custom, 4000.0, earlier.1));
+    s.execute("develop.wb", &serde_json::json!({"mode": "asShot"})).unwrap();
+    assert_eq!(wb(&s), (WbMode::AsShot, earlier.0, earlier.1));
+    // on the current process
+    s.execute("develop.updateProcess", &serde_json::json!({})).unwrap();
+    decode(&mut s);
+    assert_eq!(catalogued(&s), Some(new));
+    s.execute("develop.set", &serde_json::json!({"control": "wb.temp", "value": 4000.0})).unwrap();
+    assert_eq!(wb(&s), (WbMode::Custom, 4000.0, new.1));
+    // Reset of a photo on the older process gives it the current one, and its reading
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().process, Process::V41.version());
+    s.execute("develop.reset", &serde_json::json!({})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().process, ProcessVersion::LATEST);
+    assert_eq!(wb(&s), (WbMode::AsShot, new.0, new.1));
+}
+
 /// Issue #730: an ILCE-7M3 ARW from an older catalog (white balance relative to the as-shot look, 6500 / 0 as
 /// its as-shot white, a Custom value on that scale) renders pixel for pixel as it did once the camera's matrices
 /// give it a Kelvin scale; the decode teaches the catalog the real as-shot white (bookkeeping, not an undo step),

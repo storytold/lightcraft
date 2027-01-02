@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+use lightcraft_develop::ProcessVersion;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
@@ -59,6 +60,23 @@ pub(crate) enum CopyDngError {
     Conversion(String),
 }
 
+/// What the DNG of a copied raw says its as-shot white is, for a camera whose white is read another way from process V55.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DngReading {
+    /// The process the photo the DNG is for develops with.
+    pub(crate) process: ProcessVersion,
+    /// The content hash of the lost DNG that this one stands in for, when the deleted photo's record has it. The photo can
+    /// have been updated since that DNG was written, so the reading that gives these bytes goes before `process`'s.
+    pub(crate) stands_in_for: Option<String>,
+}
+
+impl DngReading {
+    /// The reading of a new DNG for a photo on `process`.
+    pub(crate) fn of(process: ProcessVersion) -> Self {
+        Self { process, stands_in_for: None }
+    }
+}
+
 /// The path of a verified raw copy may have been reused. Only give the resulting DNG the
 /// original raw's alias if the bytes supplied to the encoder really have that hash.
 pub(crate) fn write_dng_with(
@@ -66,29 +84,53 @@ pub(crate) fn write_dng_with(
     path: &str,
     expected: Option<&str>,
     offset: bool,
+    reading: &DngReading,
 ) -> std::result::Result<WrittenDng, CopyDngError> {
-    let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
-    if expected.is_some_and(|h| h != hash) {
-        return Err(CopyDngError::Changed);
-    }
-    let raw = lightcraft_raw::decode(&bytes).map_err(|e| CopyDngError::Conversion(format!("{path}: {e}")))?;
+    let read = || {
+        let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
+        if expected.is_some_and(|h| h != hash) {
+            return Err(CopyDngError::Changed);
+        }
+        let raw = lightcraft_raw::decode(&bytes).map_err(|e| CopyDngError::Conversion(format!("{path}: {e}")))?;
+        Ok((raw, bytes))
+    };
+    let encode = |(raw, bytes), process| encode_verified_dng(raw, bytes, path, String::new(), process).map_err(CopyDngError::Conversion);
+    let (raw, bytes) = read()?;
     if offset && camera_has_offset(&raw) {
         return Err(CopyDngError::Conversion("DNG cannot preserve the exposure offset this camera gets with the imported camera profile".into()));
     }
-    let (dng, _) = encode_verified_dng(raw, bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
+    let lost = reading.stands_in_for.as_deref().filter(|_| crate::files::reads_white_two_ways(&raw));
+    let is = |dng: &[u8], hash: &str| lightcraft_preview::hash_bytes(dng).to_string() == hash;
+    let (mut dng, _) = encode((raw, bytes), reading.process)?;
+    if let Some(lost) = lost.filter(|lost| !is(&dng, lost)) {
+        let other = if before_v55(reading.process) { ProcessVersion::LATEST } else { ProcessVersion::V1 };
+        let (again, _) = encode(read()?, other)?;
+        if is(&again, lost) {
+            dng = again;
+        }
+    }
     write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
+}
+
+/// Whether settings on `process` read an X-T4's as-shot white as its matrices do, without V55's correction.
+fn before_v55(process: ProcessVersion) -> bool {
+    process.process() < lightcraft_develop::Process::V55
 }
 
 type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
 
 /// A matching DNG whose path is free is preferred. When every match is taken, return the first
 /// match for the caller to handle. `offset`: why the photo can't be on a DNG if its camera has an exposure offset, judged by
-/// the very bytes that would be written; the last result says whether it has one. Probe the actual bytes of a reused file, including its own hash.
+/// the very bytes that would be written; the last result says whether it has one. `white`: why it can't if its camera's as-shot
+/// white is read two ways. Probe the actual bytes of a reused file, including its own hash.
+/// `process`: the one the photo the DNG is for develops with.
 fn write_or_find_dng_for(
     s: &Session,
     path: &str,
     packet: String,
     offset: Option<&str>,
+    white: Option<&str>,
+    process: ProcessVersion,
     taken: &dyn Fn(&str) -> bool,
 ) -> std::result::Result<(WrittenDng, bool, String, DngImage, bool), String> {
     let file_bytes = s.media.file_bytes.as_ref();
@@ -98,7 +140,10 @@ fn write_or_find_dng_for(
     if let Some(why) = offset.filter(|_| has_offset) {
         return Err(why.to_string());
     }
-    let (dng, decoded) = encode_verified_dng(raw, bytes, path, packet)?;
+    if let Some(why) = white.filter(|_| crate::files::reads_white_two_ways(&raw)) {
+        return Err(why.to_string());
+    }
+    let (dng, decoded) = encode_verified_dng(raw, bytes, path, packet, process)?;
     let image = DngImage::of(&decoded);
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
         let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
@@ -269,8 +314,9 @@ fn encode_verified_dng(
     bytes: Vec<u8>,
     path: &str,
     packet: String,
+    process: ProcessVersion,
 ) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
-    crate::camera_preview::with_starting_colour(&mut raw, &bytes);
+    crate::camera_preview::with_starting_colour(&mut raw, &bytes, process);
     drop(bytes);
     let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
         .map_err(|e| e.to_string())?;
@@ -370,6 +416,15 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 p.id.0
             ))
         });
+        // (refused below as well, if the raw's as-shot white is read two ways)
+        let white = group.clone().find_map(|p| {
+            let look = white_look(s, p, ph.develop.process)?;
+            let name = p.copy_name.as_deref().unwrap_or(&p.file_name);
+            Some(format!(
+                "DNG cannot preserve the white balance that the {look} of {name} (photo {}) has: this camera's as-shot white is read differently from process 55, and the DNG can hold only the reading of the photo's own process. Keep the original raw.",
+                p.id.0
+            ))
+        });
         if !prepared {
             s.prepare_dng_save()?;
             prepared = true;
@@ -387,7 +442,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         // earlier in this batch (nothing is committed yet)
         let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.dng.same_file_as(dng));
         let input_stamp = crate::import::restore_stamp(path);
-        match write_or_find_dng_for(s, path, packet, offset.as_deref(), &|dng| {
+        match write_or_find_dng_for(s, path, packet, offset.as_deref(), white.as_deref(), ph.develop.process, &|dng| {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
@@ -450,7 +505,13 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 });
             }
             Err(e) => {
-                let kind = if offset.is_some_and(|why| why == e) { "exposure offset".to_string() } else { e.replace(path.as_str(), "") };
+                let kind = if offset.is_some_and(|why| why == e) {
+                    "exposure offset".to_string()
+                } else if white.is_some_and(|why| why == e) {
+                    "white balance".to_string()
+                } else {
+                    e.replace(path.as_str(), "")
+                };
                 skip(id.0, e, &kind);
             }
         }
@@ -557,10 +618,21 @@ pub(crate) fn camera_has_offset(raw: &lightcraft_raw::RawImage) -> bool {
         && lightcraft_pipeline::default_tone::camera_ev_later(&name(&raw.metadata.make), &name(&raw.metadata.model)) != 0.0
 }
 
-/// Which look of `p` would lose the camera's exposure offset on a DNG, if its camera has one ([`camera_has_offset`]): the
-/// current settings, the Before side, or a version or History step that can be brought back later.
+/// Which look of `p` would lose the camera's exposure offset on a DNG, if its camera has one ([`camera_has_offset`]).
 pub(crate) fn offset_look(s: &Session, p: &Photo) -> Option<String> {
-    let uses = |d: &lightcraft_develop::DevelopSettings| uses_camera_offset(d, |id| s.media.camera_profile_named(id).map(|(_, dcp)| dcp));
+    look_that(s, p, |d| uses_camera_offset(d, |id| s.media.camera_profile_named(id).map(|(_, dcp)| dcp)))
+}
+
+/// Which look of `p` has a white balance that would change on a DNG for a photo on `process`, if its camera's as-shot white
+/// is read two ways ([`crate::files::reads_white_two_ways`]): one typed on the other side of V55. As Shot looks the same from
+/// both readings.
+fn white_look(s: &Session, p: &Photo, process: ProcessVersion) -> Option<String> {
+    look_that(s, p, |d| d.wb.mode != lightcraft_develop::WbMode::AsShot && before_v55(d.process) != before_v55(process))
+}
+
+/// The first look of `p` that `uses` something: the current settings, the Before side, or a version or History step that can
+/// be brought back later.
+fn look_that(s: &Session, p: &Photo, uses: impl Fn(&lightcraft_develop::DevelopSettings) -> bool) -> Option<String> {
     if uses(&p.develop) {
         return Some("current edit".into());
     }
@@ -1181,7 +1253,8 @@ pub(crate) fn reload_wb_op(ph: &lightcraft_catalog::Photo, info: &crate::media::
             inferred
         };
         let previous = ph.as_shot_wb.filter(|_| same_source && ph.relative_wb() == relative);
-        let measured = info.as_shot_wb.filter(|(t, tint)| !relative && t.is_finite() && tint.is_finite());
+        // (as the photo's own process reads it: `Session::learn_as_shot_wb`)
+        let measured = info.as_shot_wb_on(ph.develop.process).filter(|(t, tint)| !relative && t.is_finite() && tint.is_finite());
         (measured.or(previous), (relative != inferred).then_some(relative))
     } else if info.format.is_empty() {
         return None;

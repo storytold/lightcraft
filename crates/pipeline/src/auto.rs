@@ -63,7 +63,7 @@ fn measure<T>(
     let user = s.effective();
     let s = crate::profiles::effective(&user, info);
     let mut settings = crate::bridge::to_craft_settings(&s);
-    let source = crate::bridge::to_craft_wb_source(info);
+    let source = crate::bridge::to_craft_wb_source(info, &s);
     let matrix = crate::colorops::scene_colour_matrix(&s);
     let wb = crate::local::wb_matrix_for(info, &s);
     // The shared B&W estimator applies Exposure twice, so a non-zero one is applied here instead.
@@ -136,10 +136,10 @@ pub fn auto_bw_mix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> [f64
     mix
 }
 
-/// Auto white balance `(temp, tint)` for `src`.
-pub fn auto_wb(src: &Rgb32f, info: &SourceInfo) -> (f64, f64) {
+/// Auto white balance `(temp, tint)` for `src`, on the scale of the process `s` is on (nothing else of `s` is read).
+pub fn auto_wb(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> (f64, f64) {
     let craft_src = crate::bridge::to_craft_rgb32f(src);
-    let wb_src = crate::bridge::to_craft_wb_source(info);
+    let wb_src = crate::bridge::to_craft_wb_source(info, s);
     let neutral = |rgb: [f64; 3]| {
         let cc = info.camera_color.as_deref()?;
         lightcraft_raw::color::neutral_white(&cc.tags, cc.developed_for, rgb).map(crate::bridge::to_craft_xy)
@@ -151,7 +151,7 @@ pub fn auto_wb(src: &Rgb32f, info: &SourceInfo) -> (f64, f64) {
 
 /// Current white balance `(temp, tint)` for `info` and `s`.
 pub fn current_wb(info: &SourceInfo, s: &DevelopSettings) -> (f64, f64) {
-    craft_develop::auto::current_wb(&crate::bridge::to_craft_wb_source(info), &crate::bridge::to_craft_settings(s))
+    craft_develop::auto::current_wb(&crate::bridge::to_craft_wb_source(info, s), &crate::bridge::to_craft_settings(s))
 }
 
 /// Smallest colour cast Auto Fix corrects: a white balance closer than this to the current one
@@ -168,7 +168,7 @@ pub fn auto_fix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Develop
     let mut d = s.clone();
     // a negative is measured as the positive it converts to, as Auto Settings does
     let src = &*crate::negative::positive(src, s);
-    let (temp, tint) = auto_wb(src, info);
+    let (temp, tint) = auto_wb(src, info, s);
     let (now_temp, now_tint) = current_wb(info, s);
     let mired = |t: f64| 1.0e6 / t.max(1.0);
     let cast = (mired(temp) - mired(now_temp)).abs() >= CAST_MIRED || (tint - now_tint).abs() >= CAST_TINT;
@@ -357,9 +357,9 @@ mod tests {
         let src = Rgb32f::from_fn(803, 31, |x, y| [x as f32 / 800.0, 0.01 * y as f32, 0.17]);
         let info = raw();
         let img = crate::bridge::to_craft_rgb32f(&src);
-        let source = crate::bridge::to_craft_wb_source(&info);
         let mut s = DevelopSettings::default();
         s.light.exposure = 0.75;
+        let source = crate::bridge::to_craft_wb_source(&info, &s);
         let settings = crate::bridge::to_craft_settings(&s);
         let expected_mean = craft_develop::auto::scene_log_mean(&img, &source, &settings);
         let expected_tone = craft_develop::auto::auto_tone(&img, &source, &settings);

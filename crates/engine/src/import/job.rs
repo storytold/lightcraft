@@ -260,9 +260,19 @@ struct RestoreSource {
     path: String,
     hash: String,
     format: String,
+    process: lightcraft_develop::ProcessVersion,
 }
 
 impl RestoreSource {
+    /// What a DNG that stands in for this photo's lost one says its as-shot white is. `raw`: the hash of the raw it is made
+    /// from. A record with that hash alone was made before process V55, and so was its DNG, whatever its settings are now.
+    fn dng_reading(&self, raw: Option<&str>) -> crate::cmd::convert::DngReading {
+        if raw == Some(self.hash.as_str()) {
+            return crate::cmd::convert::DngReading::of(lightcraft_develop::ProcessVersion::V1);
+        }
+        crate::cmd::convert::DngReading { process: self.process, stands_in_for: Some(self.hash.clone()) }
+    }
+
     fn regenerate_dng(&self, input: &str, hash: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<(bool, Option<RestoreCheck>), RestoreError> {
         // A modern record knows both hashes. Match its verified conversion by output.
         if self.hash != hash {
@@ -1005,7 +1015,7 @@ fn verify_restore(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<RestoreResult, RestoreError> {
     let work = move || {
-        let RestoreSource { path, hash, format } = source;
+        let RestoreSource { path, hash, format, .. } = source;
         let mut original =
             previous.filter(|c| c.stamp.is_some() && c.stamp == restore_stamp(&path)).unwrap_or_else(|| check_file(path.clone(), hash.clone()));
         let mut replacement = None;
@@ -1103,7 +1113,8 @@ fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: 
     {
         source.color.analog_balance = None;
     }
-    crate::camera_preview::with_starting_colour(&mut source, &bytes);
+    // (it declared an X-T4's white as its matrices read it, as processes before V55 do)
+    crate::camera_preview::with_starting_colour(&mut source, &bytes, lightcraft_develop::ProcessVersion::V1);
     drop(bytes);
     let reference = lightcraft_raw::write_dng(&source, &Default::default()).ok()?;
     drop(source);
@@ -1384,7 +1395,8 @@ impl ImportJob {
                     && let Some(hash) = crate::cmd::missing::stored_hash(p)
                 {
                     // (the file's own hash: a Duplicate's stored hash carries a `:dup<id>` suffix its file doesn't)
-                    self.restore_sources.insert(p.id, RestoreSource { path: path.clone(), hash: hash.to_owned(), format: p.format.clone() });
+                    let source = RestoreSource { path: path.clone(), hash: hash.to_owned(), format: p.format.clone(), process: p.develop.process };
+                    self.restore_sources.insert(p.id, source);
                 }
             }
         }
@@ -1799,12 +1811,18 @@ impl ImportJob {
                     let asked = opts.convert_dng && mode == ImportMode::Copy;
                     // (Before shows the import look, which a preset or sidecar can leave out of the settings; a raw that
                     // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
-                    let restores = info.content_hash.as_ref().is_some_and(|hash| out.regenerate.contains_key(hash));
+                    let restored = info.content_hash.as_ref().and_then(|hash| out.regenerate.get(hash));
+                    let restores = restored.is_some();
+                    let old = restored.and_then(|id| self.restore_sources.get(id));
                     let dng = AsDng::of(
                         asked,
                         &info,
                         || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()),
                         || !restores && self.scan_reader.uses_camera_offset(&path, &info, sidecar.as_ref()),
+                        || match old {
+                            Some(old) => old.dng_reading(info.content_hash.as_deref()),
+                            None => crate::cmd::convert::DngReading::of(self.scan_reader.process(&path, &info, sidecar.as_ref())),
+                        },
                     );
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)

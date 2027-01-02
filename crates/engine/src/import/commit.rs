@@ -37,13 +37,13 @@ pub(super) struct Transfer {
 }
 
 /// Copy as DNG, for one file.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) enum AsDng {
     /// Not asked for, or not a raw to convert.
     No,
     /// `offset`: its settings or import look use an exposure offset that only the camera's own files get. If the camera
-    /// has one, which the raw says when it is decoded, the raw is kept.
-    Yes { offset: bool },
+    /// has one, which the raw says when it is decoded, the raw is kept. `reading`: what the DNG says its as-shot white is.
+    Yes { offset: bool, reading: crate::cmd::convert::DngReading },
     /// Asked for, but the photo's settings or its import look (Before) use the infrared look, which a DNG cannot hold:
     /// the raw is copied as it is.
     LosesInfrared,
@@ -51,13 +51,19 @@ pub(super) enum AsDng {
 
 impl AsDng {
     /// Whether the file of `info` becomes a DNG when that is `asked` for. `infrared`: the photo uses the infrared look.
-    pub(super) fn of(asked: bool, info: &ProbeInfo, infrared: impl FnOnce() -> bool, offset: impl FnOnce() -> bool) -> Self {
+    pub(super) fn of(
+        asked: bool,
+        info: &ProbeInfo,
+        infrared: impl FnOnce() -> bool,
+        offset: impl FnOnce() -> bool,
+        reading: impl FnOnce() -> crate::cmd::convert::DngReading,
+    ) -> Self {
         if !asked || info.kind != MediaKind::Raw || info.format.eq_ignore_ascii_case("DNG") {
             Self::No
         } else if infrared() {
             Self::LosesInfrared
         } else {
-            Self::Yes { offset: offset() }
+            Self::Yes { offset: offset(), reading: reading() }
         }
     }
 }
@@ -186,10 +192,11 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut generated_dng = false;
     let mut raw_left = None;
     let mut not_converted = (dng == AsDng::LosesInfrared).then(|| "DNG cannot preserve the Infrared camera look".to_string());
-    let (dng, offset) = match dng {
-        AsDng::Yes { offset } => (true, offset),
-        AsDng::No | AsDng::LosesInfrared => (false, false),
+    let convert = match dng {
+        AsDng::Yes { offset, reading } => Some((offset, reading)),
+        AsDng::No | AsDng::LosesInfrared => None,
     };
+    let dng = convert.is_some();
     let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
@@ -221,12 +228,12 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => return PreparedItem::TransferFailed(path, e),
         },
     };
-    if dng {
+    if let Some((offset, reading)) = convert {
         // decoding the raw twice and encoding it takes several times the file's size in memory
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
         let _permit = crate::memory::work_gate().acquire(weight);
         use crate::cmd::convert::CopyDngError;
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref(), offset) {
+        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref(), offset, &reading) {
             Ok((dng, output, file)) => {
                 // The DNG is published and verified: the photo is imported with it. The raw copy goes
                 // only while it is still the file we wrote; one that stays is reported, not failed.
@@ -1295,6 +1302,8 @@ fn commit_batch_inner(
                         warning
                     }));
                 }
+                // (the sidecar can have put the photo on a process that reads the as-shot white another way)
+                p.as_shot_wb = info.as_shot_wb.map(|read| lightcraft_pipeline::as_shot_on(p.develop.process, read, info.earlier_as_shot_wb));
                 apply_import_metadata(s, opts, &mut p);
                 if let Some(preset) = &opts.preset {
                     let before = p.develop.profile.clone();

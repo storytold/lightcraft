@@ -115,6 +115,8 @@ Panasonic and Leica RW2-family files (including Leica RWL) provide neutral multi
 
 **Kelvin through a Fujifilm body's stored neutral pair (issue #730).** Fujifilm RAFs carry, in tag `0xf00c` of the raw IFD (`WB_GRBLevelsStandard`; tag number from `exiftool -v3` run as a black-box tool on the files), the camera's own neutral multipliers for Illuminant A (2856 K) and D65 (6504 K): `G R B 17 G R B 21`. For the X-Trans III bodies without measured matrices (`lightcraft_raw::kelvin_presets`: X-T20, X-T2, X-Pro2, X-E3, X-H1, X100F) they take the matrices' place for the Kelvin scale only, with the same decision, adaptation, pixel-identical upgrade and `Op::SetAsShotWb` as above. Two whites fix a camera's response only on the line between them, so nothing but the colorimetry of the two lights places a white off it (`KelvinPresets::from_neutral_pair`): in log red/green and blue/green mired is linear along the line, extended past both ends; the isotherms are perpendicular to it; the tint is the Planckian locus's own CIE 1960 spacing per unit length, plus the tint the two lights have (A on the locus, D65 about +9.5). No other camera's data is used, and the colour look stays the file's JPEG fit. Scored (never fitted) against the three bodies in the spectral table that have a spectral response (X-T3, X-T4, GFX 100), on a grid of 3200 to 9000 K and tints of ±20, this plain line reads whites to 6.8 mired rms (21 at worst) and 3.0 tint rms (8 at worst); beyond that grid, to 2500 to 12000 K, 11 mired rms. That is the accepted accuracy of a two-point Kelvin scale: As Shot and any white near the line are right, a strongly green or magenta light is read a few mired and a few tint off. Reading `DSCF2947.raf` (X-T20): 6193 K / +16 (a Lightroom reading of the same file, 6050 K / +22, is a sanity check, not an input).
 
+**The X-T4's reading is corrected from process V55 (issue #1364).** Up to V53 its measured matrices gave its scale as they are. They read a photo shot on the camera's own 6500 K setting 16 mired too warm, so V55 takes 16 mired off every as-shot reading and adds 14 to its tint (`lightcraft_raw::spectral::corrected_as_shot_white`). Whether the step is the same at other Kelvin settings is not known. The tint does not come from the camera: it was tuned against single-slider measurements of Lightroom 10.1 (not Classic) recorded in a behaviour specification; none of the measurements are in this repository. Only the reading is corrected. The matrices keep everything else they do, including the colour a photo falls back to, and As Shot looks the same. The neutral pair an X-T4 raw stores is not used: it reads that setting too cool, by more. Settings on an older process keep the matrices' reading ([process-versions.md](process-versions.md)). The bodies that borrow the X-T4's matrices (X-S10, X-S20) and the other bodies with matrices are unchanged: their files have not been compared.
+
 What the matrices say is not verified against Lightroom's Kelvin. On the ILCE-7M3 a Color Temp. series reads 7–10 % below Sony's dial through them, smoothly and monotonically, with tint near the locus (issue #730); whether the matrices or the dial are off is open (a grey card under an incandescent bulb would tell, since the Illuminant A matrix is exact there by construction). Public samples: ILCE-7M3 AWB 4268 K / +7, ILCE-7M4 AWB 4344 K / +26, GFX100S on its Daylight preset 4659 K / +9 (Fujifilm's nominal daylight is about 5300 K: the same direction and size of gap).
 
 Sony's proprietary `ColorMatrix` is not assumed to be a DNG XYZ-to-camera matrix. No Adobe profile/matrix or GPL decoder/calibration source is used. The product remains pure Rust.
@@ -409,8 +411,9 @@ settings are not part of the looks (each is the camera's default). A smart previ
 encoding version 5 (the X-T4) or 6 (the X-T5) also the matrix and table it was made with, so while the original is
 offline a look is shown and exported from it approximately. A smart preview from before that has neither: the photo is
 shown with its starting look, the Edit and Profiles panels say so (`profiles.menu` as `notice`), and an export fails
-until the original is back or another profile is chosen. Only the previews of raws from a camera with measured looks are
-rebuilt for version 6; the previews of every other photo stay as they are. Convert to DNG skips a photo with a look, which would lose it. A colour or luminance range mask
+until the original is back or another profile is chosen. Version 7 adds the second reading of an X-T4's as-shot white
+(process V55, issue #1364). Only the previews of raws from a camera with measured looks are
+rebuilt for versions 6 and 7; the previews of every other photo stay as they are. Convert to DNG skips a photo with a look, which would lose it. A colour or luminance range mask
 selects on the look's decode, whose saturated colours differ a little from the plain one's. A photo with an AI-denoised picture is decoded plainly,
 and so is every photo in the web build, which has no separate decode for looks: their looks undo the table
 approximately. So does a look previewed on a photo without one, in the loupe while it is hovered and in the profile
@@ -595,8 +598,9 @@ fallback).
 The colour matrices declare the white balance the source shows (`files::WbScaleOf::dng_white`), so the DNG opens at the
 source's As Shot temperature and tint and a white-balance edit starts from there: the camera's measured matrices
 (`lightcraft_raw::spectral`) when they give the source's scale, which reads every white as the source does; else a
-matrix under which the as-shot neutral is the white the source's scale shows (Sony's presets' reading, 6500 K / 0 on
-the relative scale, the file's own white otherwise). The forward matrix is used only with the as-shot neutral, so the
+matrix under which the as-shot neutral is the white the source's scale shows (Sony's presets' reading, an X-T4's
+corrected one, 6500 K / 0 on the relative scale, the file's own white otherwise). A DNG made from a photo on a process before
+V55 declares the white that process reads, so the photo's settings mean the same on it. The forward matrix is used only with the as-shot neutral, so the
 render at As Shot doesn't depend on them. A colour matrix derived from the forward matrix, as first written, declared
 wherever the look and the generic camera model put the white: merges of real ILCE-7M3 brackets opened at 6113–7307 K /
 +115 where the ARWs show 3932–5268 K / +7, and any white-balance edit turned them green (CIEDE2000 11–13 against the

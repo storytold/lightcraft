@@ -4,6 +4,7 @@ use super::pairs::FitPolicy;
 use super::proxy::LensGeometry;
 use super::tone::{ELASTICITY_BLACK, MAX_TONE_ELASTICITY, limit_elasticity};
 use super::{CameraLook, CameraTone, CameraTransform, ColorData, D50, D65, Mat3, ProfileLook, REC2020, RawFormat, RawImage, ToneCurve, Xy, bradford};
+use lightcraft_develop::ProcessVersion;
 use lightcraft_raw::profile::ToneCurveEval;
 
 /// Long edge of the sensor/JPEG proxy a single photo's look is fitted on (the acceptance gates
@@ -355,13 +356,19 @@ fn smoothed_look(mut look: CameraLook) -> CameraLook {
 
 /// The colour a raw starts from ([`starting_colour`]) as DNG colour tags, for a DNG of the raw's camera RGB (Photo
 /// Merge, issue #965): without them a merge of CR2s, whose colour comes from a look fitted to their JPEG, rendered
-/// green and dark. `None` when the file has colour matrices of its own (a DNG keeps them).
+/// green and dark. `None` when the file has colour matrices of its own (a DNG keeps them). They declare the white
+/// balance as the latest process reads it, the one a merged photo gets.
 pub(crate) fn starting_colour_tags(raw: &mut RawImage, bytes: &[u8]) -> Option<ColorData> {
+    starting_colour_tags_for(raw, bytes, ProcessVersion::LATEST)
+}
+
+/// [`starting_colour_tags`] that declare the white balance as `process` reads it.
+fn starting_colour_tags_for(raw: &mut RawImage, bytes: &[u8], process: ProcessVersion) -> Option<ColorData> {
     if lightcraft_raw::color::has_matrix(&raw.color) {
         return None;
     }
     let correction = correspondence_correction(raw, bytes);
-    starting_colour_tags_with_correction(raw, bytes, correction.as_ref())
+    starting_colour_tags_with_correction(raw, bytes, correction.as_ref(), process)
 }
 
 /// Fit DNG colour in the stored sample space. Only a vignette owned by the file's
@@ -370,6 +377,7 @@ pub(super) fn starting_colour_tags_with_correction(
     raw: &mut RawImage,
     bytes: &[u8],
     correction: Option<&lightcraft_develop::EmbeddedLens>,
+    process: ProcessVersion,
 ) -> Option<ColorData> {
     let correction = correction.map(|correction| lightcraft_develop::EmbeddedLens {
         vignette: crate::files::embedded_lens(&raw.info()).and_then(|lens| lens.vignette),
@@ -377,7 +385,7 @@ pub(super) fn starting_colour_tags_with_correction(
     });
     // the white the source shows, decided before `starting_colour` may fill in measured matrices
     let scale = crate::files::WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
-    let white = scale.dng_white(&raw.color, lightcraft_raw::color::as_shot_white_xy(raw));
+    let white = scale.dng_white(&raw.color, lightcraft_raw::color::as_shot_white_xy(raw), process);
     // Resolve the file warp before removing lens opcodes, just as opening the RAW does.
     // The fit needs uncorrected sensor samples; the caller still owns the original opcodes.
     let lens = super::lens_geometry(&raw.opcodes.list3);
@@ -391,12 +399,12 @@ pub(super) fn starting_colour_tags_with_correction(
 /// Give a raw about to be written as a DNG of its own (Export as DNG, Convert / Copy as DNG) the colour it opens
 /// with, when the file has no colour matrices (issue #1745: a Z 9 NEF's DNG had no `ColorMatrix1`, and other raw
 /// converters refused it). The lens corrections stay in the DNG; only the fit sees the raw without them, as when
-/// the photo opens.
-pub(crate) fn with_starting_colour(raw: &mut RawImage, bytes: &[u8]) {
+/// the photo opens. `process`: the photo's, so that its settings mean the same on the DNG.
+pub(crate) fn with_starting_colour(raw: &mut RawImage, bytes: &[u8], process: ProcessVersion) {
     if lightcraft_raw::color::has_matrix(&raw.color) {
         return;
     }
-    let tags = starting_colour_tags(raw, bytes);
+    let tags = starting_colour_tags_for(raw, bytes, process);
     if let Some(tags) = tags {
         raw.color = tags;
     }

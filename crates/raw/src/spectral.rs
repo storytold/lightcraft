@@ -13,6 +13,7 @@
 //! comes from Adobe or from a GPL raw decoder. Which colour a raw starts from is the engine's choice
 //! (`docs/camera-preview-colour.md`).
 use crate::ColorData;
+use lightcraft_color::cct::{temp_tint_to_xy, xy_to_temp_tint};
 use lightcraft_color::{Mat3, Xy};
 
 #[path = "chart_table.rs"]
@@ -127,6 +128,28 @@ pub fn as_shot_white_through(camera: &Camera, color: &ColorData, wb_multipliers:
     let mut c = ColorData { profile: Default::default(), ..color.clone() };
     camera.fill(&mut c);
     Some(crate::color::as_shot_white_of(&c, wb_multipliers))
+}
+
+/// `(make, model as sold, mired, tint)`: bodies whose own files show that the matrices read the as-shot white too warm.
+/// The mired is taken off every reading and the tint added to it ([`corrected_as_shot_white`]).
+/// A body that only borrows a row ([`SAME_SENSOR`]) is not covered by it.
+///
+/// X-T4 (issue #1364): the mired puts a photo shot on the camera's own Kelvin setting where that setting says at
+/// 6500 K, the only one checked. The tint does not come from the camera: it was tuned against single-slider measurements
+/// of Lightroom 10.1 (not Classic) recorded in a behaviour specification. None of the measurements are in this repository.
+const READING_SHIFT: &[(&str, &str, f64, f64)] = &[("Fujifilm", "X-T4", 16.0, 14.0)];
+
+/// The as-shot white of a body in [`READING_SHIFT`], from the white `read` its measured matrices give
+/// ([`as_shot_white_through`]). `None` for every other body: its reading stands.
+pub fn corrected_as_shot_white(make: Option<&str>, model: &str, read: Xy) -> Option<Xy> {
+    let make = make.map(brand).filter(|b| !b.is_empty());
+    let (_, _, mired, tint) = READING_SHIFT.iter().find(|(m, body, ..)| {
+        let own = brand(m);
+        make.as_ref().is_none_or(|m| *m == own) && key(&own, model) == key(&own, body)
+    })?;
+    let (t, k) = xy_to_temp_tint(read);
+    // (20 mired, 50000 K, is as cool as a white is read)
+    Some(temp_tint_to_xy(1e6 / (1e6 / t - mired).max(20.0), k + tint))
 }
 
 /// Every camera in the tables: the spectral one, then the chart-measured one.
@@ -252,6 +275,26 @@ mod tests {
         // a neutral in the tags counts as known
         let tagged = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.6]), ..Default::default() };
         assert!(as_shot_white_through(c, &tagged, None).is_some());
+    }
+
+    #[test]
+    fn only_a_listed_body_has_its_reading_corrected_and_by_one_step() {
+        let near = |a: f64, b: f64, tolerance: f64| (a - b).abs() < tolerance;
+        for (t, tint) in [(2400.0, -20.0), (2856.0, 0.0), (4600.0, 7.0), (6500.0, 30.0), (12000.0, 0.0)] {
+            let read = temp_tint_to_xy(t, tint);
+            let (ct, ctint) = xy_to_temp_tint(corrected_as_shot_white(Some("FUJIFILM"), "X-T4", read).unwrap());
+            assert!(near(1e6 / t - 1e6 / ct, 16.0, 0.1) && near(ctint - tint, 14.0, 0.1), "{t} / {tint} became {ct} / {ctint}");
+        }
+        // the coolest white there is stays one
+        let (t, _) = xy_to_temp_tint(corrected_as_shot_white(None, "x-t4", temp_tint_to_xy(45000.0, 0.0)).unwrap());
+        assert!(t.is_finite() && near(1e6 / t, 20.0, 0.5), "{t}");
+        // bodies that borrow the X-T4's row, other rows of the make, other makes, no name
+        let read = temp_tint_to_xy(5000.0, 0.0);
+        for (make, model) in
+            [(Some("FUJIFILM"), "X-S10"), (Some("FUJIFILM"), "X-S20"), (Some("FUJIFILM"), "X-T3"), (Some("SONY"), "X-T4"), (None, ""), (Some(""), "")]
+        {
+            assert_eq!(corrected_as_shot_white(make, model, read), None, "{make:?} {model}");
+        }
     }
 
     #[test]

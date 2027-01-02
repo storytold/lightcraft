@@ -417,6 +417,8 @@ impl ScanReader {
             };
             crate::sidecar::merge_into(&mut p, &develop, &self.luts, &self.now);
         }
+        // (the sidecar can have put the photo on a process that reads the as-shot white another way)
+        p.as_shot_wb = info.as_shot_wb_on(p.develop.process);
         let mut on_the_way = Vec::new();
         if let Some(preset) = &self.preset {
             on_the_way.push(p.develop.clone());
@@ -439,6 +441,11 @@ impl ScanReader {
     pub(super) fn uses_infrared(&self, path: &str, info: &ProbeInfo, sidecar: Option<&SidecarData>) -> bool {
         let (p, _) = self.predicted(path, info, sidecar);
         crate::media::uses_infrared(&p, &p.develop) || crate::media::uses_infrared(&p, &p.import_defaults())
+    }
+
+    /// The process the new photo of this file develops with.
+    pub(super) fn process(&self, path: &str, info: &ProbeInfo, sidecar: Option<&SidecarData>) -> lightcraft_develop::ProcessVersion {
+        self.predicted(path, info, sidecar).0.develop.process
     }
 
     /// Whether the settings or the import look (Before) of the new photo of this file use the exposure offset its camera's own

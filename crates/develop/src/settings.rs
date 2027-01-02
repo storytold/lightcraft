@@ -195,14 +195,19 @@ pub enum Process {
     /// V52, with Convert Negative keeping the tones above the positive's white for the later edits
     /// (`lightcraft_pipeline::negative::carried`).
     V53,
+    /// V53, with the reading of a Fujifilm X-T4's as-shot white through the model's measured matrices corrected, so
+    /// its Temp and Tint start from another white (`lightcraft_pipeline::SourceInfo::as_shot`, issue #1364).
+    /// Process 54 is taken by open work and renders as V53 in this build.
+    V55,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
     /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
-    /// name none and render as V37; 42 to 47 name none and render as V41; 51 names none and renders as V50).
-    pub const ALL: [Process; 30] = [
+    /// name none and render as V37; 42 to 47 name none and render as V41; 51 names none and renders as V50; 54
+    /// names none and renders as V53).
+    pub const ALL: [Process; 31] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -233,8 +238,9 @@ impl Process {
         Process::V50,
         Process::V52,
         Process::V53,
+        Process::V55,
     ];
-    pub const LATEST: Process = Process::V53;
+    pub const LATEST: Process = Process::V55;
     /// The first process whose Convert Negative keeps the negative's range for the later edits, and works the Dynamic
     /// Range out while none is set ([`Negative::stated_range`]).
     pub const OPEN_NEGATIVE: Process = Process::V53;
@@ -271,6 +277,7 @@ impl Process {
             Process::V50 => ProcessVersion(50),
             Process::V52 => ProcessVersion(52),
             Process::V53 => ProcessVersion(53),
+            Process::V55 => ProcessVersion(55),
         }
     }
 }

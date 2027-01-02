@@ -1541,7 +1541,9 @@ fn assert_external_dng_vignette_contract(raw: &RawImage, sensor: &Rgb32f, lens: 
     };
     let expected_tags = tags(lens);
     assert_ne!(tags(&vignetted), expected_tags, "the JPEG makes external shading observable in the fitted colour");
-    let actual = super::colour::starting_colour_tags_with_correction(&mut raw.clone(), &file, Some(&vignetted)).unwrap();
+    let actual =
+        super::colour::starting_colour_tags_with_correction(&mut raw.clone(), &file, Some(&vignetted), lightcraft_develop::ProcessVersion::LATEST)
+            .unwrap();
     assert_eq!(actual, expected_tags, "DNG colour fitting must exclude external vignette gains");
     let mut converted = raw.clone();
     converted.color = actual;
@@ -1576,7 +1578,7 @@ fn assert_file_owned_dng_vignette_contract(
     let expected = dng_colour(&raw.color, white, &t, look.as_ref()).unwrap();
     assert_ne!(expected, *expected_tags, "fixture distinguishes own warp from database geometry");
     assert_eq!(starting_colour_tags(&mut raw.clone(), file), Some(expected.clone()));
-    with_starting_colour(raw, file);
+    with_starting_colour(raw, file, lightcraft_develop::ProcessVersion::LATEST);
     assert_eq!(raw.color, expected, "standalone DNG colour agrees with opening the RAW");
     assert_eq!(raw.opcodes.list3, ops, "DNG retains its file corrections");
 }
@@ -1666,14 +1668,14 @@ fn external_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop()
     let (_, t, look) = starting_colour(&mut opened, &file, None, Some(&lens));
     assert!(look.is_some(), "the synthetic corrected preview supplies a camera look");
     let scale = crate::files::WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
-    let white = scale.dng_white(&raw.color, lightcraft_raw::color::as_shot_white_xy(&raw));
+    let white = scale.dng_white(&raw.color, lightcraft_raw::color::as_shot_white_xy(&raw), lightcraft_develop::ProcessVersion::LATEST);
     let expected_tags = dng_colour(&raw.color, &white, &t, look.as_ref()).unwrap();
     assert_eq!(lightcraft_meta::extract(&file).focal_length, Some(18.0));
     assert_eq!(crate::lens_profiles::for_raw(&raw.info(), || lightcraft_meta::extract(&file)), Some(lens));
     let tags = starting_colour_tags(&mut raw.clone(), &file).unwrap();
     assert_eq!(tags, expected_tags, "production DNG tags resolve the database geometry too");
     let mut converted = raw.clone();
-    with_starting_colour(&mut converted, &file);
+    with_starting_colour(&mut converted, &file, lightcraft_develop::ProcessVersion::LATEST);
     assert_eq!(converted.color, expected_tags);
 
     assert_external_dng_vignette_contract(&raw, &sensor, &lens, &white);
@@ -1690,8 +1692,12 @@ fn external_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop()
     assert!(resolved.warp.is_some() && resolved.vignette.is_some(), "fixture resolves both corrections");
     assert_eq!(correspondence_correction(&cr3, &file), Some(resolved));
     let warp_only = lightcraft_develop::EmbeddedLens { vignette: None, ..resolved };
-    let expected = super::colour::starting_colour_tags_with_correction(&mut cr3.clone(), &file, Some(&warp_only));
-    assert_ne!(expected, super::colour::starting_colour_tags_with_correction(&mut cr3.clone(), &file, None));
+    let expected =
+        super::colour::starting_colour_tags_with_correction(&mut cr3.clone(), &file, Some(&warp_only), lightcraft_develop::ProcessVersion::LATEST);
+    assert_ne!(
+        expected,
+        super::colour::starting_colour_tags_with_correction(&mut cr3.clone(), &file, None, lightcraft_develop::ProcessVersion::LATEST)
+    );
     assert_eq!(starting_colour_tags(&mut cr3.clone(), &file), expected, "public CR3 DNG lookup keeps the warp and excludes database shading");
 
     // Both the unique fixed mount and an explicit specification alias identify this same lens.
@@ -1876,9 +1882,9 @@ fn cr3_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop() {
     let (_, t, look) = starting_colour(&mut opened, &file, None, Some(&lens));
     assert!(look.is_some(), "the synthetic corrected preview supplies a camera look");
     let scale = crate::files::WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
-    let white = scale.dng_white(&raw.color, lightcraft_raw::color::as_shot_white_xy(&raw));
+    let white = scale.dng_white(&raw.color, lightcraft_raw::color::as_shot_white_xy(&raw), lightcraft_develop::ProcessVersion::LATEST);
     let expected_tags = dng_colour(&raw.color, &white, &t, look.as_ref()).unwrap();
-    let tags = super::colour::starting_colour_tags_with_correction(&mut raw, &file, Some(&lens)).unwrap();
+    let tags = super::colour::starting_colour_tags_with_correction(&mut raw, &file, Some(&lens), lightcraft_develop::ProcessVersion::LATEST).unwrap();
     assert_eq!(tags, expected_tags, "DNG tags use the resolved correspondence geometry too");
 
     assert_external_dng_vignette_contract(&raw, &sensor, &lens, &white);

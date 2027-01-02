@@ -31,18 +31,20 @@ pub(super) struct AutoRead {
     named: Option<String>,
 }
 
-/// An Auto `(temp, tint)` and the conversion of a negative it was worked out on.
+/// An Auto `(temp, tint)`, the as-shot white it was worked out from and the conversion of a negative it was worked out on.
 struct Measured {
     wb: (f64, f64),
+    /// [`lightcraft_pipeline::SourceInfo::as_shot`] of the settings: their process picks it.
+    as_shot: (f64, f64),
     /// What the positive of a photo that converts a negative depends on ([`lightcraft_pipeline::negative::cache_key`]);
     /// `None`: the Auto is that of the source as it is.
     negative: Option<String>,
 }
 
 impl Measured {
-    /// Whether the settings `d` give the positive this Auto was worked out on.
-    fn fits(&self, d: &lightcraft_develop::DevelopSettings) -> bool {
-        self.negative == lightcraft_pipeline::negative::cache_key(d)
+    /// Whether the settings `d` give the positive this Auto was worked out on, and read the source (`info`) as it did.
+    fn fits(&self, info: &lightcraft_pipeline::SourceInfo, d: &lightcraft_develop::DevelopSettings) -> bool {
+        self.as_shot == info.as_shot(d) && self.negative == lightcraft_pipeline::negative::cache_key(d)
     }
 }
 
@@ -86,28 +88,34 @@ impl AutoRead {
         self.look = from.load_source().ok().map(|src| Box::new(Self::new_for(src, ds)));
     }
 
-    /// `ds` empty: the Auto of the source as it is.
+    /// `ds` empty: the Auto of the source as it is, from each reading of its as-shot white.
     fn measure(src: DecodedSource, ds: &[&lightcraft_develop::DevelopSettings]) -> Self {
         let Some(info) = src.info.as_ref() else {
             return AutoRead { src, measured: Vec::new(), look: None, named: None };
         };
         let mut measured: Vec<Measured> = Vec::new();
         for d in ds {
-            if measured.iter().any(|m| m.fits(d)) {
+            if measured.iter().any(|m| m.fits(info, d)) {
                 continue;
             }
-            let wb = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src.image, d), info);
+            let wb = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src.image, d), info, d);
             let negative = lightcraft_pipeline::negative::cache_key(d);
-            measured.push(Measured { wb, negative });
+            measured.push(Measured { wb, as_shot: info.as_shot(d), negative });
         }
         if ds.is_empty() {
-            measured.push(Measured { wb: lightcraft_pipeline::auto::auto_wb(&src.image, info), negative: None });
+            // (a sidecar can put the photo on a process that reads the as-shot white another way)
+            let earlier = info.earlier_as_shot.map(|_| lightcraft_develop::Process::V1.version());
+            for process in std::iter::once(lightcraft_develop::ProcessVersion::LATEST).chain(earlier) {
+                let d = lightcraft_develop::DevelopSettings { process, ..Default::default() };
+                measured.push(Measured { wb: lightcraft_pipeline::auto::auto_wb(&src.image, info, &d), as_shot: info.as_shot(&d), negative: None });
+            }
         }
         // (what `normalize_wb` reads, and what decides whether the profile and lens the decode used fit a photo)
         let info = lightcraft_pipeline::SourceInfo {
             raw: info.raw,
             as_shot_temp: info.as_shot_temp,
             as_shot_tint: info.as_shot_tint,
+            earlier_as_shot: info.earlier_as_shot,
             relative_wb: info.relative_wb,
             legacy_relative_wb: info.legacy_relative_wb,
             ..Default::default()
@@ -136,7 +144,7 @@ impl AutoRead {
             return self.look.as_ref().and_then(|look| look.any_wb(s, p));
         }
         let info = self.src.info_or(crate::media::source_info(p));
-        let m = self.measured.iter().find(|m| m.fits(&p.develop)).or(self.measured.first())?;
+        let m = self.measured.iter().find(|m| m.fits(&info, &p.develop)).or(self.measured.first())?;
         let mut d = (*p.develop).clone();
         crate::store_auto_wb(m.wb, &info, &mut d);
         Some(d.wb)
@@ -160,7 +168,7 @@ impl AutoRead {
         }
         // (right only while `d` gives a positive one of the Autos was worked out on; the camera profile deleted since the
         // decode is caught by `decoded_fits`)
-        let Some(m) = self.measured.iter().find(|m| m.fits(d)) else { return false };
+        let Some(m) = self.measured.iter().find(|m| m.fits(&info, d)) else { return false };
         crate::store_auto_wb(m.wb, &info, d);
         true
     }
@@ -511,6 +519,31 @@ mod tests {
         assert!(!measured.has_pixels() && measured.src.image.data.is_empty() && kept.has_pixels());
         assert_eq!(compact, pixels);
         assert_ne!((pixels.temp, pixels.tint), (info.as_shot_temp, info.as_shot_tint), "the photo has an Auto of its own");
+    }
+
+    /// An Auto measured on the latest process's as-shot white is not given to settings whose process reads another. A read
+    /// for no settings in particular has the Auto of each reading.
+    #[test]
+    fn a_measured_read_is_not_used_for_another_as_shot_reading() {
+        let (full, info) = thumbnail();
+        let info = lightcraft_pipeline::SourceInfo { earlier_as_shot: Some((4700.0, 1.0)), ..info };
+        let (s, p) = (crate::Session::new(), photo());
+        let old = DevelopSettings { process: lightcraft_develop::Process::V41.version(), ..Default::default() };
+        let now = DevelopSettings::default();
+        let source = || DecodedSource::new(full.clone(), Some(info.clone()));
+        let read_for = |d: &DevelopSettings| AutoRead::new_for(source(), &[d]);
+        assert!(!read_for(&now).apply(&s, &p, &mut old.clone()) && !read_for(&old).apply(&s, &p, &mut now.clone()));
+        let own = [&now, &old].map(|d| {
+            let mut own = d.clone();
+            crate::work_out_auto_wb(&full, &info, &mut own);
+            for read in [read_for(d), AutoRead::new(source(), false)] {
+                let mut got = d.clone();
+                assert!(read.apply(&s, &p, &mut got));
+                assert_eq!(got.wb, own.wb);
+            }
+            own.wb
+        });
+        assert_ne!(own[0], own[1], "the two readings give two Autos");
     }
 
     /// A negative conversion is not linear: settings that have one are not given a measured Auto.

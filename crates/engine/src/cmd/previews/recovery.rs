@@ -253,7 +253,8 @@ fn a_failed_batch_leaves_a_recovery_file_the_next_one_can_use() {
     let mut s = Session::new();
     s.open_library(&*dir, false).unwrap();
     let recovery = s.smart_whites.0.recovery.clone().unwrap();
-    let update = |id| SmartWhite { id: lightcraft_catalog::PhotoId(id), version: 1, proxy: "p".into(), previous: None, read: (5000.0, 1.0) };
+    let reading = super::AsShotReading { read: (5000.0, 1.0), earlier: None };
+    let update = |id| SmartWhite { id: lightcraft_catalog::PhotoId(id), version: 1, proxy: "p".into(), previous: None, reading };
     recovery.remember(&[update(1)]).unwrap();
     // a writer lost after a batch that was cut short
     *recovery.writer.lock().unwrap() = None;

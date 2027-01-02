@@ -133,8 +133,12 @@ pub struct SourceInfo {
     /// Raw sources use absolute Kelvin white balance; rendered sources use a relative scale around
     /// their as-shot white.
     pub raw: bool,
+    /// The as-shot white under the latest process. Read it through [`Self::as_shot`] when there are settings at hand.
     pub as_shot_temp: f64,
     pub as_shot_tint: f64,
+    /// The as-shot temperature and tint processes before V55 use, when it is another: a Fujifilm X-T4 as the model's
+    /// measured matrices read it, where V55 corrects that reading.
+    pub earlier_as_shot: Option<(f64, f64)>,
     /// No measured camera illuminant: WB adjustments are relative to the camera's rendered look.
     pub relative_wb: bool,
     /// The Kelvin scale comes from matrices measured for the camera model, not from the file: before those were
@@ -204,6 +208,7 @@ impl Default for SourceInfo {
             raw: false,
             as_shot_temp: 6500.0,
             as_shot_tint: 0.0,
+            earlier_as_shot: None,
             lens: None,
             relative_wb: false,
             legacy_relative_wb: false,
@@ -225,6 +230,20 @@ impl Default for SourceInfo {
             embedded_preview: false,
         }
     }
+}
+
+impl SourceInfo {
+    /// The as-shot temperature and tint the white balance of `s` is worked out from. It depends on the process of `s`
+    /// alone: numbers saved under a process keep the change of light they were saved for.
+    pub fn as_shot(&self, s: &DevelopSettings) -> (f64, f64) {
+        as_shot_on(s.process, (self.as_shot_temp, self.as_shot_tint), self.earlier_as_shot)
+    }
+}
+
+/// The reading of an as-shot white that settings on `process` are worked out from: `earlier`, when there is one, before
+/// V55, and `read` from then on.
+pub fn as_shot_on(process: lightcraft_develop::ProcessVersion, read: (f64, f64), earlier: Option<(f64, f64)>) -> (f64, f64) {
+    earlier.filter(|_| process.process() < lightcraft_develop::Process::V55).unwrap_or(read)
 }
 
 /// How a render shrinks its source to the output size.
@@ -812,12 +831,13 @@ fn plan_with<'a>(
     };
     let geo = hash_of((format!("{frame:?}"), w, h));
     let (wb_t, wb_tint) = local::effective_wb(info, s);
+    let (shot_t, shot_tint) = info.as_shot(s);
     let eyes = redeye::resolve(src, s, &frame, w, h, px_per_long);
     let d = &s.detail;
     let signed_nr = uses_signed_nr(s, info, detail_scale);
     let pre_nr_base = hash_of((
         geo,
-        [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+        [wb_t, wb_tint, shot_t, shot_tint].map(f64::to_bits),
         // Updating or undoing the process can switch between legacy, checked and bounded Bradford WB.
         (local::checked_wb(s), local::smooth_wb_tint(s)),
         format!("{:?}", s.spots),

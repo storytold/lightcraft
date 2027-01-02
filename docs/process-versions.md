@@ -47,7 +47,9 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 | **V50** | V49, with global Blacks below 0 on rendered (non-raw) photos (JPEG, TIFF, PNG and the like) moving the black point (#7268). Blacks leaves the display tone map for V4's fitted Blacks operator, applied after it to the largest and smallest ProPhoto channel; the middle one keeps its place between them, so hues hold where a channel reaches black (per channel, dark orange turned red) ([light-v3.md](light-v3.md#rendered-photos-from-v50)). Blacks above 0, Contrast, local Blacks and every raw render as under V49. |
 | **V51** *(none)* | A photo saved with this number renders as V50. |
 | **V52** | V50 plus saturated highlights that keep their colour (#5368). A colour whose brightest channel passes the display peak (SDR white, or the HDR peak) was desaturated towards its luminance, so bright reds and oranges went salmon. Now a saturated one keeps more of its saturation by giving up some luminance: at first it is simply scaled down to the peak, then the loss levels off. In the tone step (the camera look's chroma included) it keeps its OkLab hue (blues keep V48's hue, as a constant OkLab hue turns violet-blue light azure) and gives up at most 30% of its luminance, less as its tone-mapped luminance goes from 0.7 of the peak to the peak, so very bright lights still go to white. The output and soft-proof maps give up at most 30% and have no fade by luminance, so a bright yellow inside the gamut is not whitened. All of this applies fully from a saturation `(max − min) / max` of 0.9 and not at all up to 0.5 (a camera look's chroma path reads the scene colour's saturation), so pale skies roll off to white as before. `.cube` LUTs follow the output map. Negative channels come in towards luminance as before, and the gamut warnings mark the same colours. Apple ProRAW's tone chain keeps V48's maps. CPU (`finish::fit_peak`, `finish::fit_peak_hue`) and GPU (the same names in `finish.wgsl`) match. |
-| **V53** (the latest) | V52 plus a [converted negative](convert-negative.md) that keeps its range for the Edit panel. (1) Tones above the positive's white leave the conversion as linear values above 1, up to 4 stops, instead of white (`lightcraft_film::Converter::with_headroom`): the tone curve goes on at the slope it has at white, one slope for the three channels, steepening toward half a stop per stop where it ends flatter. Nothing below black is kept. (2) Dynamic Range is worked out from the measurement until one is set (`Analysis::automatic_range`), where it was 3 stops; a density range past what film has (`FILM_DENSITY`) keeps 3. (3) The Standard preset's tone profile is Film, `0.18·(v/0.18)^1.15`, where it was Lab Standard; the film stocks and Monochrome keep theirs. (4) In SDR the tone map no longer clips the photo at white: past 0.88 of white the largest channel rolls off toward it and the other two keep their ratio (`finish::ROLLOFF_KNEE`). An HDR render keeps the tones up to its peak and has no roll-off, and a raw keeps the roll-off of its own tone curve. CPU and GPU share the parameters. Photos without a conversion render like V52. |
+| **V53** | V52 plus a [converted negative](convert-negative.md) that keeps its range for the Edit panel. (1) Tones above the positive's white leave the conversion as linear values above 1, up to 4 stops, instead of white (`lightcraft_film::Converter::with_headroom`): the tone curve goes on at the slope it has at white, one slope for the three channels, steepening toward half a stop per stop where it ends flatter. Nothing below black is kept. (2) Dynamic Range is worked out from the measurement until one is set (`Analysis::automatic_range`), where it was 3 stops; a density range past what film has (`FILM_DENSITY`) keeps 3. (3) The Standard preset's tone profile is Film, `0.18·(v/0.18)^1.15`, where it was Lab Standard; the film stocks and Monochrome keep theirs. (4) In SDR the tone map no longer clips the photo at white: past 0.88 of white the largest channel rolls off toward it and the other two keep their ratio (`finish::ROLLOFF_KNEE`). An HDR render keeps the tones up to its peak and has no roll-off, and a raw keeps the roll-off of its own tone curve. CPU and GPU share the parameters. Photos without a conversion render like V52. |
+| **V54** *(none)* | Claimed by open work. A photo saved with it renders as V53. |
+| **V55** (the latest) | V53 plus: the reading of a Fujifilm X-T4 raw's as-shot white through the model's measured matrices is corrected (issue #1364). Details below. |
 
 ### V30 — Dehaze
 
@@ -67,6 +69,27 @@ Process** or reset the photo. With Dehaze at zero globally and in every mask, V3
 
 This combines Andrew Frahn's [slider response and shadow protection](https://github.com/storytold/lightcraft/pull/1283)
 with Matthew James Sivak's [guided haze map, colour recovery and measurement tools](https://github.com/storytold/lightcraft/pull/1286).
+
+### V55 — the X-T4's as-shot white
+
+Temp and Tint move a raw from its as-shot white to the chosen one, so the same numbers give another change of light when the
+as-shot white is read differently. V1 to V53 read an X-T4's through the camera model's measured matrices, which read the
+camera's own 6500 K setting too warm. V55 takes a fixed step off that reading
+([camera-preview-colour.md](camera-preview-colour.md)): 16 mired cooler and 14 higher in tint, under every light. The 16
+mired comes from that setting and is known at 6500 K only. The tint does not come from the camera. A photo has both readings
+(`SourceInfo::as_shot_temp` / `earlier_as_shot`), and `SourceInfo::as_shot` picks the one of its settings' process, for the
+render, the panel, Auto, the eyedropper and the as-shot white the catalog keeps.
+
+- Settings saved on V1 to V53 render as they did and show the same numbers.
+- As Shot looks the same on V53 and V55. On V55 it shows other numbers.
+- Update to Current Process keeps the numbers of a custom white balance, so an X-T4 photo that has one changes: the same Temp and
+  Tint are then measured from another as-shot white.
+- Photos of every other camera, and DNGs with their own matrices, render the same on V53 and V55.
+- A DNG holds one reading. Convert to DNG and Copy as DNG at import write the one of the photo's process. Convert to DNG skips a
+  photo, with the reason, when a look of it or of a virtual copy on the same file (the edit, Before, a version, a History step)
+  has a custom white balance saved on the other side of V55.
+- A smart preview built before V55 has the earlier reading only. An offline X-T4 photo on V55 uses that until its original is
+  back: opening the library then, or Build Smart Previews, rebuilds it with both.
 
 ### V28 — camera chroma along a colour ray
 
@@ -220,6 +243,7 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-30 | minor | V55 corrects the reading of an X-T4's as-shot white through its measured matrices (#1364). V1 to V53 keep the matrices' own; 54 names no process and renders as V53. |
 | 2026-12-31 | minor | V18 and V19 render as in 0.23.0, which shipped them, again: the measured colour mixer and Colour Grading, Highlights by the frame's range, linear Shadows and the default base curve start at V22 (#7576). |
 | 2026-12-30 | minor | V52: a saturated colour past the display peak keeps its hue and more of its saturation, giving up at most 30% of its luminance in each of the tone step and the output map, so bright reds and oranges no longer go salmon (#5368). V1 to V50 and Apple ProRAW keep desaturating towards luminance. Process 51 renders as V50. |
 | 2026-12-30 | minor | V50: Blacks below 0 on rendered photos moves the black point (#7268). V1 to V49 keep their Blacks. |
