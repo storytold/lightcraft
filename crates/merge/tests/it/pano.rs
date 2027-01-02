@@ -410,3 +410,55 @@ fn a_ten_frame_grid_registers_from_the_shortlisted_pairs() {
     assert!(skipped > 0, "some pairs were left out of the full comparison");
     assert!(res.pairs.iter().any(|p| p.status == PairStatus::Accepted));
 }
+
+/// Issue #4477: 700 nm infrared raws have a dominant, heavily clipped Red channel, weak Green and
+/// Blue channels, and extreme as-shot white-balance multipliers. Feature detection must keep the
+/// midtone detail in range rather than clipping the work image to white.
+#[test]
+fn infrared_extreme_white_balance_panorama_aligns_and_stitches() {
+    let shots = [
+        Shot { yaw: -22.0, pitch: 0.5, roll: 0.3, gain: 1.0 },
+        Shot { yaw: 0.0, pitch: -0.4, roll: 0.0, gain: 1.0 },
+        Shot { yaw: 21.0, pitch: 0.8, roll: -0.4, gain: 1.0 },
+    ];
+    let f = 800.0;
+    let e = env();
+    let rs: Vec<M3> = shots.iter().map(|s| rot(s.yaw, s.pitch, s.roll)).collect();
+    let raw_shots: Vec<Frame> = shots.iter().zip(&rs).map(|(s, r)| shoot(&e, r, f, 800, 600, s.gain)).collect();
+    let mut reds: Vec<f32> = raw_shots[1].image.data.iter().map(|p| p[0]).collect();
+    reds.sort_by(|a, b| a.total_cmp(b));
+    let t15 = reds[reds.len() * 15 / 100].max(1e-3);
+    let frames: Vec<Frame> = raw_shots
+        .into_iter()
+        .map(|fr| {
+            let img = fr.image.map(|p| {
+                // Smoothly saturate Red on ~85 % of the frame while keeping ~10–15 % dark shadows
+                // and unclipped Green/Blue detail across the full scene.
+                let t = ((p[0] - t15 * 0.7) / (t15 * 0.5)).clamp(0.0, 1.0);
+                let r = (p[0] * 0.15 + t * t * (3.0 - 2.0 * t)).min(1.0);
+                let g = (p[1] * 0.25).min(0.95);
+                let b = (p[2] * 0.10).min(0.95);
+                [r, g, b]
+            });
+            let mut out = Frame::from_linear_rec2020(img, None);
+            out.raw = true;
+            out.wb_multipliers = Some([0.4, 1.0, 2.5]);
+            out
+        })
+        .collect();
+    let res = stitch(frames, &PanoOptions { projection: Projection::Auto, max_megapixels: 100.0, ..Default::default() }, &no_progress).unwrap();
+    assert_eq!(res.used, [0, 1, 2], "all three infrared frames must align and stitch");
+    assert!(res.rms < 1.0, "BA rms {}", res.rms);
+    // True HFOV for yaw [-22°, +21°] with f = 800 on w = 800 is 43° + 2·atan(0.5) ≈ 96.1°.
+    assert!((res.fov.0 - 96.0).abs() < 6.0, "expected ~96° horizontal FOV, got {:?}", res.fov);
+    let cams: Vec<_> = res.cameras.iter().map(|c| c.expect("all frames posed")).collect();
+    for i in 0..cams.len() {
+        for j in i + 1..cams.len() {
+            let truth = linalg::mul3(&rs[i], &linalg::transpose3(&rs[j]));
+            let got = linalg::mul3(&cams[i].r, &linalg::transpose3(&cams[j].r));
+            let err = angle_between(&truth, &got);
+            assert!(err < 0.5, "relative rotation {i}-{j} off by {err:.3}°");
+        }
+    }
+    assert!(res.image.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+}

@@ -237,6 +237,13 @@ fn match_pair(feats: &[Features], scales: &[f64], i: usize, j: usize, report: im
         report(m.len(), Some(inliers), PairStatus::Rejected);
         return None;
     }
+    let plausible_fwd = point_bounds(fit.inliers.iter().map(|&k| a[k])).is_some_and(|box_i| homography_plausible(&fit.h, box_i));
+    let plausible_inv =
+        point_bounds(fit.inliers.iter().map(|&k| b[k])).is_some_and(|box_j| fit.h.inverse().is_some_and(|inv| homography_plausible(&inv, box_j)));
+    if !(plausible_fwd && plausible_inv) {
+        report(m.len(), Some(inliers), PairStatus::Rejected);
+        return None;
+    }
     report(m.len(), Some(inliers), PairStatus::Accepted);
     let (si, sj) = (scales[i], scales[j]);
     let pts = fit.inliers.iter().map(|&k| (Point::new(a[k].x / si, a[k].y / si), Point::new(b[k].x / sj, b[k].y / sj))).collect();
@@ -245,6 +252,66 @@ fn match_pair(feats: &[Features], scales: &[f64], i: usize, j: usize, report: im
     let s_i = Homography([si, 0.0, 0.0, 0.0, si, 0.0, 0.0, 0.0, 1.0]);
     let s_j_inv = Homography([1.0 / sj, 0.0, 0.0, 0.0, 1.0 / sj, 0.0, 0.0, 0.0, 1.0]);
     Some(PairMatch { i, j, h: s_j_inv.mul(&fit.h).mul(&s_i), pts, levels })
+}
+
+/// Axis-aligned bounding box of a set of matched inlier points in work coordinates.
+fn point_bounds(pts: impl IntoIterator<Item = Point>) -> Option<(f64, f64, f64, f64)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in pts {
+        if p.x.is_finite() && p.y.is_finite() {
+            x0 = x0.min(p.x);
+            y0 = y0.min(p.y);
+            x1 = x1.max(p.x);
+            y1 = y1.max(p.y);
+        }
+    }
+    (x1 > x0 + 1e-3 && y1 > y0 + 1e-3).then_some((x0, y0, x1, y1))
+}
+
+/// Whether `h` maps the rectangle `(x0, y0)..(x1, y1)` without crossing the line at infinity,
+/// reflecting or folding it into a bowtie, or collapsing / exploding its area.
+pub(crate) fn homography_plausible(h: &Homography, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> bool {
+    if !h.0.iter().all(|v| v.is_finite()) || !(x1 > x0 + 1e-3 && y1 > y0 + 1e-3) {
+        return false;
+    }
+    let corners = [Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)];
+    let w_at = |p: Point| h.0[6] * p.x + h.0[7] * p.y + h.0[8];
+    // Homographies are defined up to nonzero scale; normalise to the quad centre so `w / wc` is
+    // invariant under overall sign and positive whenever every corner stays on the same side of
+    // the destination camera's principal plane.
+    let wc = w_at(Point::new(0.5 * (x0 + x1), 0.5 * (y0 + y1)));
+    if !wc.is_finite() || wc.abs() <= 1e-12 {
+        return false;
+    }
+    let mut mapped = [Point::ZERO; 4];
+    for (k, &c) in corners.iter().enumerate() {
+        let w = w_at(c);
+        if !w.is_finite() || w / wc <= 1e-6 {
+            return false;
+        }
+        let x = (h.0[0] * c.x + h.0[1] * c.y + h.0[2]) / w;
+        let y = (h.0[3] * c.x + h.0[4] * c.y + h.0[5]) / w;
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        mapped[k] = Point::new(x, y);
+    }
+    // Strict convexity with positive orientation in y-down image coordinates rejects reflections
+    // and self-intersecting quads.
+    for k in 0..4 {
+        let (a, b, c) = (mapped[k], mapped[(k + 1) % 4], mapped[(k + 2) % 4]);
+        let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+        if !cross.is_finite() || cross <= 0.0 {
+            return false;
+        }
+    }
+    let mut signed_area = 0.0;
+    for k in 0..4 {
+        let (a, b) = (mapped[k], mapped[(k + 1) % 4]);
+        signed_area += a.x * b.y - b.x * a.y;
+    }
+    let ratio = (0.5 * signed_area) / ((x1 - x0) * (y1 - y0));
+    ratio.is_finite() && (0.05..=20.0).contains(&ratio)
 }
 
 /// The largest connected component of the match graph (sorted image indices).
@@ -399,6 +466,11 @@ fn perturb(c: &Camera, k: usize, eps: f64) -> Camera {
     c
 }
 
+fn clamp_focal(c: &Camera, f_next: f64) -> f64 {
+    let long = (2.0 * c.cx.abs()).max(2.0 * c.cy.abs());
+    if long > 0.0 { f_next.clamp((0.1 * long).max(1.0), (20.0 * long).max(1.0)) } else { f_next.max(1.0) }
+}
+
 /// Levenberg–Marquardt over (rotation increment, focal) of every camera except the anchor's
 /// rotation (gauge freedom). At most `max_per_pair` matches per pair are used.
 pub fn bundle_adjust(cams: &[Option<Camera>], pairs: &[PairMatch], anchor: usize, max_per_pair: usize) -> Adjusted {
@@ -522,7 +594,7 @@ pub fn bundle_adjust(cams: &[Option<Camera>], pairs: &[PairMatch], anchor: usize
                 if cam != anchor {
                     c.r = linalg::orthonormalize(&linalg::mul3(&linalg::rodrigues([delta[b], delta[b + 1], delta[b + 2]]), &c.r));
                 }
-                c.f = (c.f + delta[b + 3]).max(1.0);
+                c.f = clamp_focal(c, c.f + delta[b + 3]);
             }
             let (c1, _) = cost(&trial);
             if c1 < c0 {
@@ -603,5 +675,98 @@ mod tests {
         let (a, b) = focals_from_homography(&hh);
         assert!((a.unwrap() - f).abs() < 1.0, "{a:?}");
         assert!((b.unwrap() - f).abs() < 1.0, "{b:?}");
+    }
+
+    fn synthetic_pair(h: Homography, skip_band: Option<(f64, f64)>) -> [Features; 2] {
+        let mut rng = ransac::Rng::new(4477);
+        let mut a = Features::default();
+        let mut b = Features::default();
+        while a.len() < 80 {
+            let x = 40.0 + rng.unit() * 720.0;
+            if skip_band.is_some_and(|(lo, hi)| (lo..hi).contains(&x)) {
+                continue;
+            }
+            let p = Point::new(x, 30.0 + rng.unit() * 540.0);
+            let q = h.apply(p);
+            let desc = std::array::from_fn(|_| rng.unit() as f32);
+            for (f, pt) in [(&mut a, p), (&mut b, q)] {
+                f.points.push(features::Keypoint { x: pt.x as f32, y: pt.y as f32, level: 0, angle: 0.0, strength: 1.0 });
+                f.desc.push(desc);
+            }
+        }
+        [a, b]
+    }
+
+    #[test]
+    fn match_pair_rejects_degenerate_homographies() {
+        let run = |h: Homography, skip_band: Option<(f64, f64)>| {
+            let feats = synthetic_pair(h, skip_band);
+            let mut status = None;
+            let matched = match_pair(&feats, &[1.0, 1.0], 0, 1, |_, _, s| status = Some(s));
+            (matched, status)
+        };
+        // Reflection across x: orientation reverses (negative signed area).
+        let reflection = Homography([-1.0, 0.0, 800.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let (matched, status) = run(reflection, None);
+        assert!(matched.is_none(), "reflection homography must be rejected");
+        assert_eq!(status, Some(PairStatus::Rejected));
+
+        // Non-singular homography whose line at infinity (0.004·x - 1 = 0, x = 250) crosses the frame.
+        let line_at_infinity = Homography([1.0, 0.0, 100.0, 0.0, 1.0, 0.0, 0.004, 0.0, -1.0]);
+        let (matched, status) = run(line_at_infinity, Some((180.0, 320.0)));
+        assert!(matched.is_none(), "line-at-infinity homography must be rejected");
+        assert_eq!(status, Some(PairStatus::Rejected));
+
+        // Extreme area collapse (0.1× scale → 0.01 area ratio).
+        let collapsed = Homography([0.1, 0.0, 100.0, 0.0, 0.1, 100.0, 0.0, 0.0, 1.0]);
+        let (matched, status) = run(collapsed, None);
+        assert!(matched.is_none(), "collapsed homography must be rejected");
+        assert_eq!(status, Some(PairStatus::Rejected));
+
+        // Legitimate wide-angle tilted camera rotation (f = 600 on 800×600, yaw 32°, pitch 8°, roll 6°).
+        let f = 600.0;
+        let r = linalg::rodrigues([8.0f64.to_radians(), 32.0f64.to_radians(), 6.0f64.to_radians()]);
+        let k = [[f, 0.0, 400.0], [0.0, f, 300.0], [0.0, 0.0, 1.0]];
+        let kinv = [[1.0 / f, 0.0, -400.0 / f], [0.0, 1.0 / f, -300.0 / f], [0.0, 0.0, 1.0]];
+        let hm = linalg::mul3(&linalg::mul3(&k, &r), &kinv);
+        let valid = Homography([hm[0][0], hm[0][1], hm[0][2], hm[1][0], hm[1][1], hm[1][2], hm[2][0], hm[2][1], hm[2][2]]);
+        let (matched, status) = run(valid, None);
+        assert!(matched.is_some(), "legitimate wide-angle tilted panorama pair must be accepted");
+        assert_eq!(status, Some(PairStatus::Accepted));
+
+        // 16 mm ultrawide pair (f = 444 on 1000×667, yaw -45°): non-overlapping far-left features lie behind camera 1's
+        // principal plane, while matched inliers in the overlap region stay valid and must be accepted.
+        let fu = 444.0;
+        let ru = linalg::rodrigues([0.0, -45.0f64.to_radians(), 0.0]);
+        let ku = [[fu, 0.0, 500.0], [0.0, fu, 333.5], [0.0, 0.0, 1.0]];
+        let ku_inv = [[1.0 / fu, 0.0, -500.0 / fu], [0.0, 1.0 / fu, -333.5 / fu], [0.0, 0.0, 1.0]];
+        let hmu = linalg::mul3(&linalg::mul3(&ku, &ru), &ku_inv);
+        let ultra = Homography([hmu[0][0], hmu[0][1], hmu[0][2], hmu[1][0], hmu[1][1], hmu[1][2], hmu[2][0], hmu[2][1], hmu[2][2]]);
+        let mut rng = ransac::Rng::new(1645);
+        let (mut ua, mut ub) = (Features::default(), Features::default());
+        for _ in 0..80 {
+            let p = Point::new(500.0 + rng.unit() * 480.0, 40.0 + rng.unit() * 580.0);
+            let q = ultra.apply(p);
+            let desc = std::array::from_fn(|_| rng.unit() as f32);
+            for (fset, pt) in [(&mut ua, p), (&mut ub, q)] {
+                fset.points.push(features::Keypoint { x: pt.x as f32, y: pt.y as f32, level: 0, angle: 0.0, strength: 1.0 });
+                fset.desc.push(desc);
+            }
+        }
+        // Unmatched feature at the far-left edge of frame 0 (behind camera 1's principal plane).
+        ua.points.push(features::Keypoint { x: 2.0, y: 333.0, level: 0, angle: 0.0, strength: 1.0 });
+        ua.desc.push([0.0; 64]);
+        let mut status = None;
+        let matched = match_pair(&[ua, ub], &[1.0, 1.0], 0, 1, |_, _, s| status = Some(s));
+        assert!(matched.is_some(), "16 mm ultrawide panorama pair with non-overlapping edge behind camera must be accepted");
+        assert_eq!(status, Some(PairStatus::Accepted));
+    }
+
+    #[test]
+    fn bundle_adjust_focal_clamp_stays_in_physical_range() {
+        let cam = Camera { f: 800.0, r: linalg::I3, cx: 400.0, cy: 300.0 };
+        assert_eq!(clamp_focal(&cam, 1.0), 80.0);
+        assert_eq!(clamp_focal(&cam, 100_000.0), 16_000.0);
+        assert_eq!(clamp_focal(&cam, 950.0), 950.0);
     }
 }

@@ -56,6 +56,12 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
+### Panoramas from infrared raws no longer come out mangled
+- In infrared raws (such as 700 nm NEF files) the red channel can be so strong that most of the picture was white to
+  the panorama's alignment. It could then accept photos that don't fit and draw a mangled panorama (issue #4477).
+  Alignment now takes the white balance of such raws into account and looks at their midtones. When the photos still
+  don't fit together, the merge says so instead of drawing them.
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in

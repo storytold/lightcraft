@@ -101,21 +101,40 @@ pub struct PanoResult {
     pub baseline_exposure: f64,
 }
 
+/// Shortest arc length (radians, in `0..=2π`) on S¹ covering finite `angles` (each in `[-π, π]`).
+fn circular_span(angles: &mut Vec<f64>) -> f64 {
+    angles.retain(|v| v.is_finite());
+    angles.sort_by(f64::total_cmp);
+    let (Some(&first), Some(&last)) = (angles.first(), angles.last()) else { return 0.0 };
+    let tau = std::f64::consts::TAU;
+    let mut max_gap = (first + tau) - last;
+    for w in angles.windows(2) {
+        max_gap = max_gap.max(w[1] - w[0]);
+    }
+    (tau - max_gap).clamp(0.0, tau)
+}
+
 /// Field of view (degrees) of the cameras' union, measured in the spherical projection.
 fn fov(frames: &[Frame], cams: &[Option<Camera>]) -> (f64, f64) {
-    let (mut tmin, mut tmax, mut pmin, mut pmax) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    let mut thetas = Vec::new();
+    let (mut pmin, mut pmax) = (f64::INFINITY, f64::NEG_INFINITY);
     for (f, c) in frames.iter().zip(cams) {
         let Some(c) = c else { continue };
         for (x, y) in border(f.width(), f.height(), 16) {
-            if let Some((t, p)) = Projection::Spherical.forward(c.ray(x, y), 1.0) {
-                tmin = tmin.min(t);
-                tmax = tmax.max(t);
+            if let Some((t, p)) = Projection::Spherical.forward(c.ray(x, y), 1.0)
+                && t.is_finite()
+                && p.is_finite()
+            {
+                thetas.push(t);
                 pmin = pmin.min(p);
                 pmax = pmax.max(p);
             }
         }
     }
-    ((tmax - tmin).to_degrees(), (pmax - pmin).to_degrees())
+    if thetas.is_empty() {
+        return (0.0, 0.0);
+    }
+    (circular_span(&mut thetas).to_degrees(), (pmax - pmin).to_degrees())
 }
 
 /// Points along an image's border.
@@ -136,13 +155,52 @@ fn bounds(frames: &[Frame], cams: &[Option<Camera>], proj: Projection, f: f64) -
         let Some(c) = c else { continue };
         for (x, y) in border(fr.width(), fr.height(), 24) {
             let (u, v) = proj.forward(c.ray(x, y), f)?;
+            if !u.is_finite() || !v.is_finite() {
+                return None;
+            }
             x0 = x0.min(u);
             y0 = y0.min(v);
             x1 = x1.max(u);
             y1 = y1.max(v);
         }
     }
-    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+    (x1 > x0 && y1 > y0 && (x1 - x0).is_finite() && (y1 - y0).is_finite()).then_some((x0, y0, x1, y1))
+}
+
+/// Lay out the registered cameras in `projection` and verify the canvas stays finite and bounded.
+fn layout_bounds(frames: &[Frame], cams: &[Option<Camera>], projection: Projection, fmed: f64, fov: (f64, f64)) -> Result<(f64, f64, f64, f64)> {
+    let bounds_err = || {
+        let msg = match projection {
+            Projection::Perspective => format!("the field of view ({:.0}°) is too wide for a perspective projection", fov.0),
+            Projection::Cylindrical => {
+                format!("the panorama geometry ({:.0}° × {:.0}°) could not be laid out in a cylindrical projection", fov.0, fov.1)
+            }
+            Projection::Spherical | Projection::Auto => {
+                format!("the panorama geometry ({:.0}° × {:.0}°) could not be laid out in a spherical projection", fov.0, fov.1)
+            }
+        };
+        MergeError::NoOverlap(msg)
+    };
+    let Some((bx0, by0, bx1, by1)) = bounds(frames, cams, projection, fmed) else { return Err(bounds_err()) };
+    let area: f64 = frames.iter().zip(cams).filter(|(_, c)| c.is_some()).map(|(f, _)| (f.width() * f.height()) as f64).sum();
+    let surface = (bx1 - bx0) * (by1 - by0);
+    let max_area_ratio = if projection == Projection::Perspective { 12.0 } else { 20.0 };
+    if !(surface > 0.0 && surface.is_finite()) || surface > max_area_ratio * area {
+        return Err(bounds_err());
+    }
+    Ok((bx0, by0, bx1, by1))
+}
+
+/// The projection to draw in and its canvas. Auto takes the spherical one where the one it chose can't hold the photos:
+/// tilted far up or down, they reach the pole that a cylinder draws endlessly far away.
+fn lay_out(frames: &[Frame], cams: &[Option<Camera>], asked: Projection, fmed: f64, fov: (f64, f64)) -> Result<(Projection, (f64, f64, f64, f64))> {
+    let projection = if asked == Projection::Auto { choose_projection(frames, cams) } else { asked };
+    match layout_bounds(frames, cams, projection, fmed, fov) {
+        Err(_) if asked == Projection::Auto && projection != Projection::Spherical => {
+            Ok((Projection::Spherical, layout_bounds(frames, cams, Projection::Spherical, fmed, fov)?))
+        }
+        laid_out => Ok((projection, laid_out?)),
+    }
 }
 
 /// Auto projection: perspective when the field of view is moderate and the rectilinear canvas
@@ -191,8 +249,9 @@ fn register_impl(frames: &[Frame], progress: &Progress, report_pairs: bool) -> R
     let work: Vec<(crate::features::Features, f64)> = frames
         .par_iter()
         .map(|f| {
-            let med = crate::align::median_luma(&f.image, f.clip);
-            let (p, s) = crate::align::work_image(&f.image, 0.18 / med.max(1e-6), 1000);
+            let weights = crate::align::wb_luma_weights(f.wb_multipliers);
+            let med = crate::align::median_luma_weighted(&f.image, f.clip, weights);
+            let (p, s) = crate::align::work_image_weighted(&f.image, 0.18 / med.max(1e-6), 1000, weights);
             (crate::features::detect(&p, 1200), s)
         })
         .collect();
@@ -232,7 +291,33 @@ fn register_impl(frames: &[Frame], progress: &Progress, report_pairs: bool) -> R
     let adj = camera::bundle_adjust(&cams, &pairs, anchor, 60);
     let mut cams = adj.cameras;
     camera::straighten(&mut cams);
+    validate_registration(&sizes, &cams, adj.rms)?;
     Ok((cams, adj.rms_before, adj.rms, diagnostics))
+}
+
+/// Reject failed bundle adjustments before projecting: non-finite or excessive reprojection RMS,
+/// fewer than two posed cameras, or unphysical focal lengths / non-orthonormal rotations.
+fn validate_registration(sizes: &[(usize, usize)], cams: &[Option<Camera>], rms: f64) -> Result<()> {
+    let posed: Vec<usize> = cams.iter().enumerate().filter_map(|(i, c)| c.is_some().then_some(i)).collect();
+    if posed.len() < 2 {
+        return Err(MergeError::NoOverlap("could not align at least two photos for a panorama".into()));
+    }
+    let long_max = posed.iter().map(|&i| sizes[i].0.max(sizes[i].1) as f64).fold(0.0, f64::max);
+    let max_rms = (0.03 * long_max).max(10.0);
+    if !rms.is_finite() || rms > max_rms {
+        return Err(MergeError::NoOverlap("could not align the photos cleanly into a panorama".into()));
+    }
+    let cameras_sane = posed.iter().all(|&i| {
+        let Some(c) = cams[i] else { return false };
+        let long_i = sizes[i].0.max(sizes[i].1) as f64;
+        let f_ok = c.f.is_finite() && c.f > 0.0 && (long_i <= 0.0 || (0.05 * long_i..=25.0 * long_i).contains(&c.f));
+        let r_ok = c.r.iter().flatten().all(|v| v.is_finite()) && (linalg::det3(&c.r) - 1.0).abs() < 1e-2;
+        f_ok && r_ok
+    });
+    if !cameras_sane {
+        return Err(MergeError::NoOverlap("could not recover consistent camera orientations for a panorama".into()));
+    }
+    Ok(())
 }
 
 /// A frame's focal length in pixels, from EXIF's 35 mm equivalent.
@@ -278,18 +363,8 @@ pub fn stitch_with_registered(
     let (cams, rms_before, rms, pairs) = register_impl(&frames, progress, true)?;
     let used: Vec<usize> = (0..n).filter(|&i| cams[i].is_some()).collect();
     let fov = fov(&frames, &cams);
-    let projection = match opts.projection {
-        Projection::Auto => choose_projection(&frames, &cams),
-        p => p,
-    };
     let fmed = median(used.iter().filter_map(|&i| cams[i].map(|c| c.f)).collect());
-    let Some((bx0, by0, bx1, by1)) = bounds(&frames, &cams, projection, fmed) else {
-        return Err(MergeError::NoOverlap(format!("the field of view ({:.0}°) is too wide for a perspective projection", fov.0)));
-    };
-    let area: f64 = used.iter().map(|&i| (frames[i].width() * frames[i].height()) as f64).sum();
-    if projection == Projection::Perspective && (bx1 - bx0) * (by1 - by0) > 12.0 * area {
-        return Err(MergeError::NoOverlap(format!("the field of view ({:.0}°) is too wide for a perspective projection", fov.0)));
-    }
+    let (projection, (bx0, by0, bx1, by1)) = lay_out(&frames, &cams, opts.projection, fmed, fov)?;
     // output scale: native resolution, limited to max_megapixels and the longest edge
     let max_px = if opts.max_megapixels.is_nan() { MAX_MEGAPIXELS } else { opts.max_megapixels.clamp(MIN_MEGAPIXELS, MAX_MEGAPIXELS) } * 1e6;
     let surface = (bx1 - bx0) * (by1 - by0);
@@ -561,5 +636,93 @@ fn compensate_gains(tiles: &[Option<Tile>], gains: &mut [f64], frames: &[Frame])
         && g.iter().all(|v| v.is_finite() && *v > 0.0)
     {
         gains.copy_from_slice(&g);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lightcraft_raster::Rgb32f;
+
+    use super::{Camera, Frame, MergeError, Projection, choose_projection, fov, lay_out, layout_bounds, linalg};
+
+    fn blank_frame(w: usize, h: usize) -> Frame {
+        Frame::from_linear_rec2020(Rgb32f::new(w, h), None)
+    }
+
+    fn camera_at(w: usize, h: usize, f: f64, yaw_deg: f64, pitch_deg: f64) -> Camera {
+        let ry = linalg::rodrigues([0.0, yaw_deg.to_radians(), 0.0]);
+        let rx = linalg::rodrigues([pitch_deg.to_radians(), 0.0, 0.0]);
+        Camera { f, r: linalg::transpose3(&linalg::mul3(&ry, &rx)), cx: w as f64 / 2.0, cy: h as f64 / 2.0 }
+    }
+
+    #[test]
+    fn fov_across_antimeridian_reports_true_shortest_arc() {
+        let (w, h) = (400, 300);
+        // Each frame spans 20° horizontally; placed at +170° and -170° they cover +160°..+180° and -180°..-160° (40° total).
+        let f = (w as f64 / 2.0) / 10.0f64.to_radians().tan();
+        let frames = [blank_frame(w, h), blank_frame(w, h)];
+        let straddling = [Some(camera_at(w, h, f, 170.0, 0.0)), Some(camera_at(w, h, f, -170.0, 0.0))];
+        let (hfov, _) = fov(&frames, &straddling);
+        assert!((hfov - 40.0).abs() < 1.0, "expected ~40° across ±180°, got {hfov:.2}°");
+
+        let centred = [Some(camera_at(w, h, f, -10.0, 0.0)), Some(camera_at(w, h, f, 10.0, 0.0))];
+        let (hfov_centred, _) = fov(&frames, &centred);
+        assert!((hfov - hfov_centred).abs() < 0.1, "horizontal FOV should be rotation-invariant: {hfov:.2}° vs {hfov_centred:.2}°");
+    }
+
+    /// Three 16 mm frames side by side, tilted up towards the sky.
+    #[test]
+    fn auto_lays_out_steeply_tilted_photos_in_the_projection_that_holds_them() {
+        let (w, h) = (360, 240);
+        let f = 160.0;
+        let frames = [blank_frame(w, h), blank_frame(w, h), blank_frame(w, h)];
+        let cams = [-40.0, 0.0, 40.0].map(|yaw| Some(camera_at(w, h, f, yaw, 53.0)));
+        let fov = fov(&frames, &cams);
+        assert_eq!(choose_projection(&frames, &cams), Projection::Cylindrical, "the case needs a wrong first choice: {fov:?}");
+        assert!(layout_bounds(&frames, &cams, Projection::Cylindrical, f, fov).is_err());
+        assert_eq!(lay_out(&frames, &cams, Projection::Auto, f, fov).unwrap().0, Projection::Spherical);
+        assert!(lay_out(&frames, &cams, Projection::Cylindrical, f, fov).is_err(), "a projection that was asked for is kept");
+    }
+
+    #[test]
+    fn non_perspective_bounds_failure_does_not_report_perspective() {
+        let (w, h) = (400, 300);
+        let frames = [blank_frame(w, h), blank_frame(w, h)];
+
+        // Cylindrical pole hit: with f = h / 2 = 150 and pitch = 45°, border point (w/2, 0) maps to world (0, -√2, 0) -> bounds() is None.
+        let pole_cams = [Some(camera_at(w, h, 150.0, 0.0, 45.0)), Some(camera_at(w, h, 150.0, 15.0, 45.0))];
+        let pole_fov = fov(&frames, &pole_cams);
+        let err = layout_bounds(&frames, &pole_cams, Projection::Cylindrical, 150.0, pole_fov).unwrap_err();
+        let MergeError::NoOverlap(msg) = err else { panic!("expected NoOverlap, got {err:?}") };
+        assert!(!msg.to_lowercase().contains("perspective"), "cylindrical error must not say perspective: {msg}");
+        assert!(msg.to_lowercase().contains("cylindrical"), "expected cylindrical in error: {msg}");
+
+        // Cylindrical near-pole blow-up: bounds() is finite but surface explodes far beyond 20× input area.
+        let near_pole = [Some(camera_at(w, h, 150.0, 0.0, 44.99)), Some(camera_at(w, h, 150.0, 15.0, 44.99))];
+        let near_fov = fov(&frames, &near_pole);
+        let err = layout_bounds(&frames, &near_pole, Projection::Cylindrical, 150.0, near_fov).unwrap_err();
+        let MergeError::NoOverlap(msg) = err else { panic!("expected NoOverlap, got {err:?}") };
+        assert!(!msg.to_lowercase().contains("perspective"), "cylindrical blow-up must not say perspective: {msg}");
+
+        // Spherical wrap-around blow-up: two narrow telephoto frames straddling ±180° blow up the equirectangular canvas.
+        let wrap_cams = [Some(camera_at(w, h, 4000.0, 175.0, -10.0)), Some(camera_at(w, h, 4000.0, -175.0, 10.0))];
+        let wrap_fov = fov(&frames, &wrap_cams);
+        let err = layout_bounds(&frames, &wrap_cams, Projection::Spherical, 4000.0, wrap_fov).unwrap_err();
+        let MergeError::NoOverlap(msg) = err else { panic!("expected NoOverlap, got {err:?}") };
+        assert!(!msg.to_lowercase().contains("perspective"), "spherical blow-up must not say perspective: {msg}");
+        assert!(msg.to_lowercase().contains("spherical"), "expected spherical in error: {msg}");
+
+        // Perspective too-wide still reports perspective, and a normal 180° cylindrical/spherical layout passes.
+        let wide_cams = [Some(camera_at(w, h, 400.0, -60.0, 0.0)), Some(camera_at(w, h, 400.0, 60.0, 0.0))];
+        let wide_fov = fov(&frames, &wide_cams);
+        let err = layout_bounds(&frames, &wide_cams, Projection::Perspective, 400.0, wide_fov).unwrap_err();
+        let MergeError::NoOverlap(msg) = err else { panic!("expected NoOverlap, got {err:?}") };
+        assert!(msg.to_lowercase().contains("perspective"), "expected perspective in error: {msg}");
+
+        let ok_frames: Vec<Frame> = (0..5).map(|_| blank_frame(w, h)).collect();
+        let ok_cams: Vec<Option<Camera>> = [-60.0, -30.0, 0.0, 30.0, 60.0].into_iter().map(|y| Some(camera_at(w, h, 350.0, y, 0.0))).collect();
+        let ok_fov = fov(&ok_frames, &ok_cams);
+        assert!(layout_bounds(&ok_frames, &ok_cams, Projection::Cylindrical, 350.0, ok_fov).is_ok());
+        assert!(layout_bounds(&ok_frames, &ok_cams, Projection::Spherical, 350.0, ok_fov).is_ok());
     }
 }
