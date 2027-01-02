@@ -808,7 +808,6 @@ fn the_destination_window_keeps_the_other_catalogs_only_when_it_starts_an_import
         generation,
         then,
         file_types: Default::default(),
-        migration_check: Default::default(),
     };
     crate::lightroom_destination::confirm(&mut h.app, &merge).unwrap();
     assert!(h.app.lightroom.is_some(), "the first catalog is importing");

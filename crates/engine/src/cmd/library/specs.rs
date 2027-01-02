@@ -1962,7 +1962,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         // ---- import
         cmd!(query "library.inspectLightroom", "Inspect Lightroom Catalog", [], None,
-        "{path: .lrcat or backup .zip, typesOnly?: bool, migrationPreview?: bool, fileTypes?: [extension, ...], into?: open|new, destination?: absolute new library folder, updateExisting?: bool} → {photos, collections, fileTypes: counts per extension, missing?, warnings, migrationPreview?: {additions, existing, warnings, blockingErrors}}; typesOnly omits missing and skips checking originals unless migrationPreview is true",
+        "{path: .lrcat or backup .zip, typesOnly?: bool, migrationPreview?: bool, fileTypes?: [extension, ...], into?: open|new, destination?: absolute new library folder, updateExisting?: bool} → {photos, collections, fileTypes: counts per extension, missing?, warnings, migrationPreview?: {additions, existing, warnings, blockingErrors}}; typesOnly omits missing and skips checking originals unless migrationPreview is true. Connected desktop previews can return reportPage with the summary. Poll with status, checkId and reportOffset from reportPage.nextOffset.",
         always, |s, p| {
             let path = str_param(p,"path").ok_or_else(|| bad("library.inspectLightroom","missing path"))?;
             crate::lightroom_job::LightroomInspection::new(s, path.into(), p)?.run(&Default::default())

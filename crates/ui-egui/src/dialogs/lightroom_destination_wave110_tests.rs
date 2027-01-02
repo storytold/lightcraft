@@ -33,7 +33,6 @@ fn fixture() -> (Headless, Arc<AtomicUsize>) {
         location: "/initial".into(),
         dont_ask: false,
         file_types: Default::default(),
-        migration_check: Default::default(),
         generation: app.session.library_generation(),
         then: Vec::new(),
     });

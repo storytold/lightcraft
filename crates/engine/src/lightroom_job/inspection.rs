@@ -197,6 +197,7 @@ impl MigrationCheck {
         if cancel.load(Ordering::Relaxed) {
             return Err(crate::EngineError::Cancelled("Lightroom catalog inspection cancelled".into()));
         }
+        let retained_profiles = import.apply.photos_keeping_own_profile().collect();
         let (completion, index_bytes) = import.finish_measured(&mut scratch, true, self.destination.writes_index())?;
         let report = completion.report;
         // The scratch session has no library, so nothing above serialized the index the import would save.
@@ -206,25 +207,7 @@ impl MigrationCheck {
             preview.blocking_errors.push(format!("{}: the Lightroom import index would exceed 16 MiB", path.display()));
         }
         preview.additions = report["imported"].as_u64().unwrap_or_default() as usize;
-        let mut existing = HashSet::new();
-        if let Some(mapping) = report["mapping"].as_object() {
-            for (image, id) in mapping {
-                if let Some(id) = id.as_u64().map(lightcraft_catalog::PhotoId)
-                    && let Some(photo) = self.catalog.photo(id)
-                {
-                    if !photo.local {
-                        existing.insert(id);
-                    }
-                    if photo.deleted {
-                        preview.warnings.push(format!("image {image}: {} stays in Recently Deleted", photo.file_name));
-                    }
-                    if !self.update_existing && photo.edited.is_some() {
-                        preview.warnings.push(format!("image {image}: keeping the library's develop edits for {}", photo.file_name));
-                    }
-                }
-            }
-        }
-        preview.existing = existing.len();
+        preview.note_mapped_photos(&report["mapping"], &scratch.catalog, &self.catalog, self.update_existing, retained_profiles);
         // The import's warnings include the source warnings copied above. Keep those
         // once and append the warnings from mapping and staging the collections.
         if let Some(warnings) = report["warnings"].as_array() {
@@ -241,6 +224,43 @@ impl MigrationCheck {
             }
         }
         Ok(report)
+    }
+}
+
+impl MigrationPreview {
+    fn note_mapped_photos(
+        &mut self,
+        mapping: &Value,
+        scratch: &lightcraft_catalog::Catalog,
+        destination: &lightcraft_catalog::Catalog,
+        update_existing: bool,
+        mut retained_profiles: HashSet<lightcraft_catalog::PhotoId>,
+    ) {
+        let mut existing = HashSet::new();
+        for (image, id) in mapping.as_object().into_iter().flatten() {
+            let Some(id) = id.as_u64().map(lightcraft_catalog::PhotoId) else { continue };
+            // Several source rows can resolve to one destination photo. Report its final decision once.
+            if retained_profiles.remove(&id)
+                && let Some(photo) = scratch.photo(id)
+            {
+                self.warnings.push(format!(
+                    "image {image}: {} keeps its own profile because the requested profile is incompatible with this photo",
+                    photo.file_name
+                ));
+            }
+            if let Some(photo) = destination.photo(id) {
+                if !photo.local {
+                    existing.insert(id);
+                }
+                if photo.deleted {
+                    self.warnings.push(format!("image {image}: {} stays in Recently Deleted", photo.file_name));
+                }
+                if !update_existing && photo.edited.is_some() {
+                    self.warnings.push(format!("image {image}: keeping the library's develop edits for {}", photo.file_name));
+                }
+            }
+        }
+        self.existing = existing.len();
     }
 }
 

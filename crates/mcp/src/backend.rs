@@ -319,6 +319,7 @@ mod tests {
             ("command", "library.inspectLightroom", json!({"path":"count", "typesOnly":true})),
             ("command", "library.inspectLightroom", json!({"path":"preview", "migrationPreview":true, "typesOnly":false})),
             ("command", "library.inspectLightroom", json!({"status":true, "checkId":1, "cancel":true})),
+            ("command", "library.inspectLightroom", json!({"status":true, "checkId":1, "reportOffset":4096})),
             ("engine.execute", "view.clipping", json!({"which":"shadows"})),
             ("ui.menu.invoke", "view.clipping", json!({"which":"highlights"})),
             ("command", "view.clipping", json!({"which":"nothing"})),

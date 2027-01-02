@@ -4338,6 +4338,49 @@ fn a_catalog_photo_keeping_its_own_profile_is_reported() {
     let r = apply(&mut s, data, true).unwrap();
     assert_eq!((r["mapping"]["1"].as_u64(), r["mapping"]["9001"].as_u64()), (Some(other.0), Some(other.0)), "{r}");
     assert_eq!(r["keptOwnProfile"], 1, "one photo kept its own profile: {r}");
+
+    // Read the same incompatible profile through a native catalog preview, with two rows of one photo.
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let root = crate::tests::TestDir::new("lrcat-preview-kept-profile");
+    let source = root.join("Profile.lrcat");
+    let original = root.join("Photos/test.ARW");
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:lc="http://ns.lightcraft.app/lc/1.0/" lc:settings='{"profile":{"id":"lut:catalog-kept-s1"}}'/>
+</rdf:RDF></x:xmpmeta>"#;
+    let mut tables = one_row(photo_tables((root.to_str().unwrap(), "")));
+    let mut twin = tables[3].2[0].clone();
+    twin[1] = T("second-image".into());
+    tables[3].2.push(twin);
+    tables.push((
+        "Adobe_AdditionalMetadata",
+        "id_local INTEGER PRIMARY KEY, image, xmp",
+        vec![vec![N, I(1), T(packet.into())], vec![N, I(2), T(packet.into())]],
+    ));
+    std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+    let id = library_photo(&mut s, original.to_str().unwrap(), |photo| {
+        photo.format = "ARW".into();
+        photo.kind = lightcraft_catalog::MediaKind::Raw;
+        photo.meta.camera = "Testmaker Synthetic X2".into();
+    });
+    let before = s.catalog.photo(id).unwrap().clone();
+    let request = json!({"path": source, "migrationPreview": true, "updateExisting": true});
+    let preview = s.execute("library.inspectLightroom", &request).unwrap();
+    let summary = &preview["migrationPreview"];
+    assert_eq!(summary["blockingErrors"], json!([]), "{preview}");
+    assert_eq!(summary["existing"], 1, "{preview}");
+    let retained: Vec<_> = summary["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|warning| warning.contains("keeps its own profile"))
+        .collect();
+    assert_eq!(retained.len(), 1, "{preview}");
+    assert!(retained[0].contains(&before.file_name) && retained[0].contains("incompatible"), "{retained:?}");
+    assert_eq!(s.catalog.photo(id).unwrap().develop, before.develop);
+    let imported = s.execute("library.importLightroom", &request).unwrap();
+    assert_eq!(imported["keptOwnProfile"], 1, "{imported}");
+
     // the second row names no profile (no XMP, no settings): the photo still kept its own over the first row's. Before,
     // the second row started over and the import said nothing kept
     let twin_of = |s: &crate::Session, xmp: String| {

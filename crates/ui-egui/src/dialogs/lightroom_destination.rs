@@ -41,6 +41,9 @@ pub struct FileTypePicker {
     /// The button that started the count: focus it held may move on, focus anywhere else may not.
     #[serde(skip)]
     starter: Option<egui::Id>,
+    /// The report is tied to the current selection and destination.
+    #[serde(skip)]
+    migration_check: MigrationCheck,
 }
 
 /// Whether the chooser may take keyboard focus: nothing has it, or the button that started the
@@ -282,7 +285,6 @@ pub fn import(app: &mut LightcraftApp, path: &str, req: &Request) -> Result<Valu
                 location,
                 dont_ask: false,
                 file_types: Box::new(FileTypePicker { selected: req.file_types.clone(), ..Default::default() }),
-                migration_check: Default::default(),
                 generation: app.session.library_generation(),
                 then: Vec::new(),
             });
@@ -346,7 +348,7 @@ fn selection(catalog: &str, new_library: bool, name: &str, location: &str, file_
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct MigrationCheck {
+struct MigrationCheck {
     request: Value,
     result: crate::lightroom_import::InspectionResult,
     details: Option<std::sync::Arc<str>>,
@@ -471,9 +473,9 @@ fn start_check(app: &mut LightcraftApp, selection: &Value) -> Result<crate::ligh
 }
 
 pub(crate) fn check_blocks_confirm(app: &LightcraftApp, dialog: &Dialog) -> bool {
-    let Dialog::LightroomDestination { catalog, new_library, name, location, file_types, migration_check, then, .. } = dialog else { return false };
+    let Dialog::LightroomDestination { catalog, new_library, name, location, file_types, then, .. } = dialog else { return false };
     let request = selection(catalog, *new_library, name, location, file_types);
-    then.is_empty() && migration_check.import_block(&request, destination_revision(app, &request)).is_some()
+    then.is_empty() && file_types.migration_check.import_block(&request, destination_revision(app, &request)).is_some()
 }
 
 /// The window's confirm button: import as chosen. "Don't ask again" is kept once a merge has
@@ -481,8 +483,7 @@ pub(crate) fn check_blocks_confirm(app: &LightcraftApp, dialog: &Dialog) -> bool
 /// agent, the control channel) makes the window stale for both choices: nothing is merged into
 /// it, and no new library is made from defaults that described the library it replaced.
 pub fn confirm(app: &mut LightcraftApp, dialog: &Dialog) -> Result<Value, String> {
-    let Dialog::LightroomDestination { catalog, new_library, name, location, dont_ask, file_types, migration_check, generation, then, .. } = dialog
-    else {
+    let Dialog::LightroomDestination { catalog, new_library, name, location, dont_ask, file_types, generation, then, .. } = dialog else {
         return Err("not the Lightroom catalog destination window".into());
     };
     if *generation != app.session.library_generation() {
@@ -499,7 +500,7 @@ pub fn confirm(app: &mut LightcraftApp, dialog: &Dialog) -> Result<Value, String
         return Err(crate::i18n::tr("Select at least one file type.").to_owned());
     }
     if then.is_empty()
-        && let Some(reason) = migration_check.import_block(&p, destination_revision(app, &p))
+        && let Some(reason) = file_types.migration_check.import_block(&p, destination_revision(app, &p))
     {
         return Err(crate::i18n::tr(reason).to_owned());
     }
@@ -552,19 +553,7 @@ fn text(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, width: f32
 /// The window's body: the two choices, the new library's name and location, and "Don't ask again".
 pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
-    let Dialog::LightroomDestination {
-        catalog,
-        library,
-        photos,
-        new_library,
-        name,
-        location,
-        dont_ask,
-        file_types,
-        migration_check,
-        then,
-        generation,
-    } = dialog
+    let Dialog::LightroomDestination { catalog, library, photos, new_library, name, location, dont_ask, file_types, then, generation } = dialog
     else {
         return;
     };
@@ -685,7 +674,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
             && !file_types.loading
             && file_types.error.is_none()
             && file_types.selected.as_ref().is_none_or(|types| !types.is_empty());
-        migration_check.show(app, ui, request, ready);
+        file_types.migration_check.show(app, ui, request, ready);
     } else {
         ui.label(tr("Choose one catalog at a time to check before importing."));
     }

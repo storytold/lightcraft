@@ -447,9 +447,6 @@ pub enum Dialog {
         /// Counts and original formats chosen in the file type picker.
         #[serde(default)]
         file_types: Box<crate::lightroom_destination::FileTypePicker>,
-        /// The report is tied to this dialog's current selection and destination.
-        #[serde(skip)]
-        migration_check: Box<crate::lightroom_destination::MigrationCheck>,
         /// `Session::library_generation` when the window opened.
         generation: u64,
         /// The other catalogs chosen with this one, imported after it into the same library once the window

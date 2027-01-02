@@ -435,6 +435,8 @@ Call `library.inspectLightroom` with `migrationPreview: true` to get a `migratio
 
 Send the preview through `engine.executeWithMigrationPreview`. The desktop starts the job in the background by default and returns a `checkId`. Poll `library.inspectLightroom {status: true, checkId}` or start the check with `wait: true` to receive the finished report. To cancel that check, send `library.inspectLightroom {status: true, checkId, cancel: true}`. The desktop keeps the four most recent control check results. An unknown or expired ID returns an error.
 
+For a control check, reports up to 4 MiB of compact JSON arrive in one reply. Larger reports include the summary and `reportPage`. The summary includes the photo, collection, and file-type counts, the estimated additions and existing records, and the counts for warnings, blocking errors, skipped records and missing originals when available. It includes `fileTypes` and `path` when each fits within 4 MiB. For the next page, call `library.inspectLightroom {status: true, checkId, reportOffset}` using `reportPage.nextOffset` as `reportOffset`. Each page repeats the summary. Append `reportPage.text` in order until `nextOffset` is null, then parse the joined text as JSON to get the complete report, including the diagnostic records and missing paths. Offsets count UTF-8 bytes. Omit `reportOffset` or send zero to retry from the first page.
+
 Both import commands accept `fileTypes`, a nonempty array of extensions such as `["arw","mov"]`.
 Case and a leading dot are optional. The job skips excluded originals before any original file checks,
 reports the number of skipped image records (including copies) as `excludedImages`, and fails if

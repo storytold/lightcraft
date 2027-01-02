@@ -430,21 +430,87 @@ fn index_job(session: &mut lightcraft_engine::Session, index: LightroomArchiveFi
     }))
 }
 
-/// A dialog takes its own result without displacing one a control client
-/// may still need. Otherwise the most recent task answers status requests.
-fn store_result(app: &mut LightcraftApp, task: &LightroomTask, value: Value) {
+// JSON can escape each byte of a text chunk into as many as six wire bytes. Leave room under
+// the connected client's 64 MiB limit for that expansion and the control reply envelope.
+const CHECK_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) enum CheckResult {
+    Inline(Value),
+    Paged { summary: Value, report: String },
+}
+
+impl CheckResult {
+    fn new(value: Value) -> Self {
+        let report = value.to_string();
+        if report.len() <= CHECK_PAGE_BYTES {
+            return Self::Inline(value);
+        }
+        let preview = &value["migrationPreview"];
+        let count = |list: &Value| list.as_array().map(Vec::len);
+        let mut summary = json!({
+            "checkId": value["checkId"],
+            "photos": value["photos"],
+            "collections": value["collections"],
+            "fileTypeCount": value["fileTypes"].as_object().map(serde_json::Map::len),
+            "warningCount": count(&value["warnings"]),
+            "skippedCount": count(&value["skipped"]),
+            "missingCount": count(&value["missing"]),
+            "migrationPreview": {
+                "additions": preview["additions"],
+                "existing": preview["existing"],
+                "warningCount": count(&preview["warnings"]),
+                "blockingErrorCount": count(&preview["blockingErrors"]),
+            },
+        });
+        for field in ["path", "fileTypes"] {
+            if let Some(value) = value.get(field).filter(|value| value.to_string().len() <= CHECK_PAGE_BYTES) {
+                summary[field] = value.clone();
+            }
+        }
+        Self::Paged { summary, report }
+    }
+
+    fn page(&self, offset: usize) -> Option<Value> {
+        match self {
+            Self::Inline(value) => (offset == 0).then(|| value.clone()),
+            Self::Paged { summary, report } => {
+                if offset >= report.len() || !report.is_char_boundary(offset) {
+                    return None;
+                }
+                let end = report.floor_char_boundary(offset.saturating_add(CHECK_PAGE_BYTES));
+                let mut reply = summary.clone();
+                reply["reportPage"] = json!({
+                    "offset": offset,
+                    "text": &report[offset..end],
+                    "nextOffset": (end < report.len()).then_some(end),
+                });
+                Some(reply)
+            }
+        }
+    }
+}
+
+/// A dialog takes its own result. Control checks keep their pages by ID and publish the first page
+/// to synchronous callers, deferred waiters and legacy status requests.
+fn store_result(app: &mut LightcraftApp, task: &LightroomTask, mut value: Value) {
+    if let Some(id) = task.check_id {
+        value["checkId"] = json!(id);
+        let report = CheckResult::new(value);
+        value = report.page(0).unwrap_or_default();
+        if app.lightroom_checks.len() == 4 {
+            app.lightroom_checks.pop_front();
+        }
+        app.lightroom_checks.push_back((id, report));
+    }
+    for waiting in std::mem::take(&mut app.lightroom_waiting) {
+        let _ = waiting.send(crate::control::success(value.clone()));
+    }
     if let Some(result) = &task.inspection_result {
         app.lightroom_last.get_or_insert_with(|| value.clone());
         if let Some(result) = result.upgrade() {
             let _ = result.set(value);
         }
     } else {
-        if let Some(id) = task.check_id {
-            if app.lightroom_checks.len() == 4 {
-                app.lightroom_checks.pop_front();
-            }
-            app.lightroom_checks.push_back((id, value.clone()));
-        }
         app.lightroom_last = Some(value);
     }
 }
@@ -617,12 +683,6 @@ fn settle(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mu
         && crate::lightroom_destination::keeps_open_on_error(app, dialog)
     {
         app.ui.dialog = Some(dialog.clone());
-    }
-    if let Some(id) = task.check_id {
-        value["checkId"] = json!(id);
-    }
-    for waiting in std::mem::take(&mut app.lightroom_waiting) {
-        let _ = waiting.send(crate::control::success(value.clone()));
     }
     store_result(app, task, value);
     app.toast_for(ctx, message, 6.0);
@@ -863,23 +923,10 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value, ctx: &egui::Context
                 return Err("checkId requires a library.inspectLightroom status request".into());
             }
             let check = check.as_u64().ok_or("checkId must be a check number")?;
-            if let Some(task) = app.lightroom.as_mut().filter(|task| task.check_id == Some(check)) {
-                if p["cancel"] == true {
-                    task.cancel();
-                }
-                if wait {
-                    return wait_for(app, ctx, std::time::Duration::from_secs(600));
-                }
-                let mut status = task.status();
-                status["checkId"] = json!(check);
-                return Ok(status);
-            }
-            return app
-                .lightroom_checks
-                .iter()
-                .find(|(id, _)| *id == check)
-                .map(|(_, result)| result.clone())
-                .ok_or_else(|| format!("unknown or expired check {check}"));
+            return check_status(app, ctx, p, check, wait);
+        }
+        if p.get("reportOffset").is_some() {
+            return Err("reportOffset requires a library.inspectLightroom checkId".into());
         }
         if status {
             if p.get("cancel").and_then(Value::as_bool).unwrap_or(false)
@@ -899,6 +946,30 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value, ctx: &egui::Context
         }
         Ok(result)
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_status(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, check: u64, wait: bool) -> Result<Value, String> {
+    let offset = match params.get("reportOffset") {
+        Some(value) => value.as_u64().and_then(|offset| usize::try_from(offset).ok()).ok_or("reportOffset must be a nonnegative byte offset")?,
+        None => 0,
+    };
+    if let Some(task) = app.lightroom.as_mut().filter(|task| task.check_id == Some(check)) {
+        if offset != 0 {
+            return Err("report pages are available after the check finishes".into());
+        }
+        if params["cancel"] == true {
+            task.cancel();
+        }
+        if wait {
+            return wait_for(app, ctx, std::time::Duration::from_secs(600));
+        }
+        let mut status = task.status();
+        status["checkId"] = json!(check);
+        return Ok(status);
+    }
+    let (_, result) = app.lightroom_checks.iter().find(|(id, _)| *id == check).ok_or_else(|| format!("unknown or expired check {check}"))?;
+    result.page(offset).ok_or_else(|| format!("invalid reportOffset for check {check}"))
 }
 
 /// A control request with `wait`: the command runs without waiting, and when its task is still running the answer goes to
@@ -1202,6 +1273,82 @@ mod tests {
         tx.send(Message::Inspected(Ok(json!({"migrationPreview": {}})))).unwrap();
         h.step();
         assert_eq!(result.get().unwrap()["cancelled"], true, "a result already on its way still ends as cancelled");
+    }
+
+    #[test]
+    fn shared_status_keeps_a_dialog_report_that_fits_the_transport() {
+        let mut h = demo();
+        let ctx = h.view.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let mut task = LightroomTask::new(&h.app.session, Kind::Inspect, "fixture.lrcat".into(), Arc::default(), Default::default(), rx);
+        let dialog = InspectionResult::default();
+        task.inspection_result = Some(Arc::downgrade(&dialog));
+        h.app.lightroom = Some(task);
+        let (reply, waiting) = mpsc::channel();
+        assert!(matches!(ask(&mut h.app, "library.inspectLightroom", &json!({"status": true, "wait": true}), reply), crate::control::Outcome::Later));
+
+        let warning = "a missing original".repeat(CHECK_PAGE_BYTES / "a missing original".len() + 1);
+        let report = json!({"path": "fixture.lrcat", "migrationPreview": {"warnings": [warning]}});
+        assert!(report.to_string().len() > CHECK_PAGE_BYTES);
+        assert!(crate::control::success(report.clone()).to_string().len() < 64 * 1024 * 1024);
+        tx.send(Message::Inspected(Ok(report.clone()))).unwrap();
+        tick(&mut h.app, &ctx);
+
+        let waited = waiting.try_recv().unwrap();
+        let polled = command(&mut h.app, "library.inspectLightroom", &json!({"status": true}), &ctx).unwrap();
+        assert!(waited["result"] == report, "a waiter receives the full report when it fits the transport");
+        assert!(polled == report, "shared status receives the full report when it fits the transport");
+        assert!(dialog.get() == Some(&report), "the dialog retains its result");
+        assert!(h.app.lightroom_checks.is_empty(), "a dialog check has no control check ID");
+    }
+
+    #[test]
+    fn connected_checks_page_a_report_larger_than_the_transport_limit() {
+        const TRANSPORT_LIMIT: usize = 64 * 1024 * 1024;
+        let mut h = demo();
+        let ctx = h.view.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let mut task = LightroomTask::new(&h.app.session, Kind::Inspect, "fixture.lrcat".into(), Arc::default(), Default::default(), rx);
+        task.check_id = Some(91);
+        h.app.lightroom = Some(task);
+        let (reply, waiting) = mpsc::channel();
+        assert!(matches!(
+            ask(&mut h.app, "library.inspectLightroom", &json!({"status": true, "checkId": 91, "wait": true}), reply),
+            crate::control::Outcome::Later
+        ));
+
+        let component = "é".repeat(166);
+        let paths: Vec<_> = (0..100_000).map(|i| format!("/offline/{component}/{i}.arw")).collect();
+        let warnings: Vec<_> = paths.iter().enumerate().map(|(i, path)| format!("image {i}: original is missing ({path})")).collect();
+        let mut report = json!({"path": "fixture.lrcat", "photos": paths.len(), "collections": 2,
+            "fileTypes": {"arw": paths.len()}, "warnings": ["a source warning"], "skipped": [], "missing": paths,
+            "migrationPreview": {"additions": paths.len(), "existing": 0, "warnings": warnings, "blockingErrors": ["a blocking error"]}});
+        report["checkId"] = json!(91);
+        let original = report.to_string();
+        assert!(original.len() > TRANSPORT_LIMIT);
+        tx.send(Message::Inspected(Ok(report))).unwrap();
+        tick(&mut h.app, &ctx);
+        let first = waiting.try_recv().unwrap();
+        let poll = |app: &mut LightcraftApp, check, offset| {
+            command(app, "library.inspectLightroom", &json!({"status": true, "checkId": check, "reportOffset": offset}), &ctx)
+        };
+        let mut page = poll(&mut h.app, 91, 0).unwrap();
+        assert_eq!(first["result"], page);
+        assert_eq!(page["migrationPreview"]["warningCount"], paths.len());
+        assert_eq!(page["migrationPreview"]["blockingErrorCount"], 1);
+        assert_eq!(page["missingCount"], paths.len());
+        assert_eq!(page["collections"], 2);
+        assert!(poll(&mut h.app, 92, 0).is_err());
+        assert!(poll(&mut h.app, 91, original.len()).is_err());
+        let mut restored = String::new();
+        loop {
+            assert!(crate::control::success(page.clone()).to_string().len() < TRANSPORT_LIMIT);
+            assert_eq!(page["reportPage"]["offset"], restored.len());
+            restored.push_str(page["reportPage"]["text"].as_str().unwrap());
+            let Some(next) = page["reportPage"]["nextOffset"].as_u64() else { break };
+            page = poll(&mut h.app, 91, next as usize).unwrap();
+        }
+        assert!(restored == original, "the pages reconstruct the original report byte for byte");
     }
 
     /// Index writes after batches of virtual copies run one at a time, in order; a newer one

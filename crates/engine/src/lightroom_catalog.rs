@@ -2403,6 +2403,10 @@ impl LightroomApply {
         Ok(())
     }
 
+    pub(crate) fn photos_keeping_own_profile(&self) -> impl Iterator<Item = PhotoId> + '_ {
+        self.rows.kept_own_profile.iter().filter_map(|(&id, &kept)| kept.then_some(id))
+    }
+
     pub(crate) fn finish(
         &mut self,
         s: &mut crate::Session,
@@ -2427,7 +2431,7 @@ impl LightroomApply {
             self.index.collection_owners = index.collection_owners;
             self.data.warnings.extend(warnings);
         }
-        let kept_own_profile = self.rows.kept_own_profile.values().filter(|k| **k).count();
+        let kept_own_profile = self.photos_keeping_own_profile().count();
         let mut report = json!({
             "source": self.data.source,
             "photos": self.rows.ids.len(),
