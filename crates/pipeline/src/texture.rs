@@ -68,7 +68,8 @@ fn counted(d: f32) -> f32 {
 /// taps: the reach `sigma` px less what adding up into cells and reading between them already spread.
 ///
 /// A crop a hair wide shown to fit asks for a reach of millions of pixels, infinite for a crop of no size. It is held to
-/// twice the picture's long side, as the other blurs' are (`lightcraft_raster::blur::radii_for`).
+/// twice the picture's long side, as the other blurs' are (`lightcraft_raster::blur::radii_for`), and [`gauss_taps`] holds
+/// it to 64 of the widest cells, 4096 px. Only a part of the photo under 14 px wide, shown over 4096 px wide, asks for more.
 pub fn cells(sigma: f32, w: usize, h: usize) -> (usize, Vec<f32>) {
     let sigma = sigma.min(2.0 * w.max(h) as f32);
     let s = ((sigma / 2.0) as usize).clamp(1, WIDEST);

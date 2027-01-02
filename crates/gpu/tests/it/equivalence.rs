@@ -1912,6 +1912,9 @@ fn texture_matches_cpu() {
             s.effects.texture = amount;
             check(&format!("{process:?} Texture {amount}"), &src, &raw, &s, &req);
             check(&format!("{process:?} Texture {amount}, preview"), &src, &preview, &s, &req);
+            // a device that holds the picture's RGB and not four levels of it
+            inject_fault(Fault::Limit(4 << 20));
+            check(&format!("{process:?} Texture {amount}, preview on a small device"), &src, &preview, &s, &req);
             s.detail.sharpen_amount = 60.0;
             check(&format!("{process:?} Texture {amount}, sharpened"), &src, &preview, &s, &req);
             s.masks = vec![mask(lightcraft_develop::LocalAdjustments { texture: 70.0, noise: 40.0, defringe: 50.0, ..Default::default() })];

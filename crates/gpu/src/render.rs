@@ -555,8 +555,13 @@ pub(crate) fn gaussian_fir(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, sigma
 fn texture_own(cx: &mut Cx<'_>, log_l: &Buf, w: usize, h: usize, sigma: f32) -> Buf {
     let (s, taps) = texture::cells(sigma, w, h);
     let (cw, ch) = (w.div_ceil(s), h.div_ceil(s));
-    // levels in a pass: fewer where a cell is a pixel, for buffers no bigger than a render already has
-    let n = if s == 1 { 4 } else { 8 };
+    // levels in a pass: fewer where a cell is a pixel. Two of those take less than the picture's RGB, which the caller
+    // has checked the device can hold; four may not fit
+    let n = match s {
+        1 if cx.gpu.fits(4 * w * h) => 4,
+        1 => 2,
+        _ => 8,
+    };
     let r = (taps.len() / 2) as u32;
     let taps = cx.gpu.upload(&taps);
     let (a, b, own) = (cx.gpu.buffer(cw * ch * n), cx.gpu.buffer(cw * ch * n), cx.gpu.buffer(w * h));

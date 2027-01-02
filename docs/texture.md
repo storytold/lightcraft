@@ -38,8 +38,8 @@ the other local tone in the same place as the earlier Texture.
   difference, and one 4 stops away for less than a tenth. So a strong edge changes what is beside it by a quarter of a
   stop at most, and a clipped black area by next to nothing.
 - **The reach.** A render `n` px along the photo's long edge, of a photo shot with `N` px, takes `13.8 · n / N` px. A
-  preview, a zoomed view and an export of any size therefore treat the same detail alike, as far as it can still be seen
-  at that size. A photo opened at a reduced size counts with the size it was shot at (`SourceInfo::native_long`).
+  preview, a zoomed view and an export of any size therefore treat a photo's detail alike, as far as it can still be
+  seen at that size. A photo opened at a reduced size counts with the size it was shot at (`SourceInfo::native_long`).
 - **Local Noise and Defringe** still read the earlier, finer band, and render as on V53.
 
 ## How it is worked out
@@ -51,7 +51,8 @@ added up into cells of up to σ / 2 px a side, 64 px at most, and blurred there.
 nearest levels and four nearest cells. The result is within 0.012 stops of the full sum (the test
 `the_quick_sum_is_the_sum_over_every_neighbour`). It does not depend on the slider, so it is kept while the slider
 moves. A crop a hair wide, shown to fit, would ask for a reach of millions of pixels: it is held to twice the picture's
-long side. The processor works out only the levels a picture has; the graphics card works out all of them.
+long side, and to 4096 px. A crop that asks for more, such as one under 14 px wide exported 4096 px wide, therefore gets
+a shorter reach than the rule's. The processor works out only the levels a picture has; the graphics card works out all of them.
 
 ## Where the numbers come from
 
