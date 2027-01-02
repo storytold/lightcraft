@@ -10,6 +10,8 @@ use super::{
 };
 use egui::{Align2, pos2};
 
+use crate::panels::detail::host;
+
 // ------------------------------------------------------------------------------ colour mixer
 
 /// The Color Mixer's tabs (Mixer | Point Color), the Mixer's Adjust choice (HSL | Color) and the
@@ -323,32 +325,42 @@ fn point_color_srgb(color: Color32) -> craft::theme::Srgba {
     craft::theme::Srgba::rgb(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0)
 }
 
-/// The samples, one choice out of the set: a radio group of swatches (one Tab stop, the arrows move, Space or Enter or
-/// a click picks), each a member standing for its index. Picking selects a sample only: no colour picker or
-/// ColorRequest key. `prefix`: of the widget ids ([`PointTarget::prefix`]). Returns the sample picked this pass.
-fn point_color_swatches(ui: &mut egui::Ui, prefix: &str, colors: &[Color32], selected: usize) -> Option<usize> {
+enum PointSwatchAction {
+    Select(usize),
+    Delete(usize),
+}
+
+/// One radio choice per sample (arrows move the focus, Space, Enter or a click selects it).
+/// Each swatch also has a context menu that acts on its own sample.
+fn point_color_swatches(ui: &mut egui::Ui, prefix: &str, colors: &[Color32], selected: usize, salt: egui::Id) -> Option<PointSwatchAction> {
     use craft::behavior::NavShape;
     use craft::ui::choice::RadioGroup;
     use craft::ui::contract::ShowContainer as _;
-    let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+    let live = host::live(ui);
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
         ui.horizontal(|ui| {
+            let mut deleted = None;
             ui.spacing_mut().item_spacing.x = gap.inline;
             for (index, color) in colors.iter().enumerate() {
                 let id = format!("{prefix}:{index}");
                 let label = format!("{} {}", crate::i18n::tr("Point Color"), index + 1);
-                let shown = Swatch::new(label, point_color_srgb(*color)).member(index as u8).id_salt(id.as_str()).show(ui);
-                if !(ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())) {
-                    crate::widgets::register_response(id, shown.response.rect, &shown.response);
+                let shown = Swatch::new(label.clone(), point_color_srgb(*color)).member(index as u8).id_salt((salt, id.as_str())).show(ui);
+                if host::live(ui) {
+                    crate::widgets::register_response(&id, shown.response.rect, &shown.response);
+                    if point_swatch_delete(ui, &shown.response, &id, &label) {
+                        deleted = Some(PointSwatchAction::Delete(index));
+                    }
                 }
             }
-        });
+            deleted
+        })
+        .inner
     };
     let group_enabled = ui.is_enabled();
     let group = || {
         RadioGroup::new(crate::i18n::tr("Point Color").to_owned(), Bind::given(selected.min(usize::from(u8::MAX)) as u8))
-            .id_salt(format!("{prefix}Samples"))
+            .id_salt((salt, prefix))
             .nav(NavShape::Flat)
             .enabled(group_enabled)
     };
@@ -359,14 +371,29 @@ fn point_color_swatches(ui: &mut egui::Ui, prefix: &str, colors: &[Color32], sel
         .new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(ui.cursor().min, vec2(width, f32::INFINITY))).sizing_pass().invisible());
     let size = group().measure_in(&child, craft::behavior::Proposal::Ideal, body);
     let (rect, _) = ui.allocate_exact_size(vec2(size.x.min(width), size.y.max(24.0)), Sense::hover());
-    if measuring {
+    if !live {
         return None;
     }
     let shown = group().show_at(ui, rect, body);
     if !ui.is_enabled() {
         return None;
     }
-    shown.output.events.committed().copied().map(usize::from)
+    shown.inner.flatten().or_else(|| shown.output.events.committed().copied().map(|index| PointSwatchAction::Select(usize::from(index))))
+}
+
+fn point_swatch_delete(ui: &mut egui::Ui, response: &egui::Response, id: &str, label: &str) -> bool {
+    if !response.enabled() {
+        return false;
+    }
+    let mut delete = false;
+    host::context_menu(ui, response, label, |ui| {
+        let item = craft::ui::menu::MenuItem::new(crate::i18n::tr("Delete")).show(ui);
+        if host::live(ui) {
+            crate::widgets::register_response(format!("{id}:delete"), item.response.rect, &item.response);
+            delete |= item.ran;
+        }
+    });
+    delete
 }
 
 /// Bind a local copy so speculative SDK/egui sizing never changes application UI state.
@@ -429,11 +456,19 @@ impl PointTarget {
         }
     }
 
-    fn delete(self, app: &mut LightcraftApp, sel: usize) {
-        let _ = match self {
-            Self::Develop => app.run("pointColor.delete", json!({"index": sel})),
-            Self::Mask(id) => app.run("mask.pointColor.delete", json!({"id": id, "index": sel})),
+    fn delete(self, app: &mut LightcraftApp, index: usize) -> bool {
+        let result = match self {
+            Self::Develop => app.run("pointColor.delete", json!({"index": index})),
+            Self::Mask(id) => app.run("mask.pointColor.delete", json!({"id": id, "index": index})),
         };
+        if result.is_err() {
+            return false;
+        }
+        let selected = self.selected(app);
+        if index < selected {
+            self.select(app, selected - 1);
+        }
+        true
     }
 }
 
@@ -469,10 +504,15 @@ fn point_color_block(app: &mut LightcraftApp, ui: &mut egui::Ui, target: PointTa
     // The last sample may have just been deleted. Lay out a valid sample even in
     // a measuring pass, but leave selection recovery to the next real frame.
     let sel = if n == 0 { target.selected(app) } else { target.selected(app).min(n - 1) };
-    if n > 0 && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+    if n > 0 && host::live(ui) {
         target.select(app, sel);
     }
+    let salt = match target {
+        PointTarget::Develop => egui::Id::unique(app.session.active()),
+        PointTarget::Mask(id) => egui::Id::unique((app.session.active(), id)),
+    };
     let prefix = target.prefix();
+    let mut action = None;
     egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap.inline;
@@ -493,12 +533,23 @@ fn point_color_block(app: &mut LightcraftApp, ui: &mut egui::Ui, target: PointTa
             }
             if !samples.is_empty() {
                 let colors: Vec<Color32> = samples.iter().map(|p| oklch_color(p.lum, p.chroma, p.hue)).collect();
-                if let Some(i) = point_color_swatches(ui, prefix, &colors, sel) {
-                    target.select(app, i);
-                }
+                // The menu belongs to this photo or mask and this set of sample slots.
+                let swatch_salt = salt.with((app.session.library_generation(), &colors));
+                action = point_color_swatches(ui, prefix, &colors, sel, swatch_salt);
             }
         });
     });
+    match action {
+        Some(PointSwatchAction::Select(index)) => target.select(app, index),
+        Some(PointSwatchAction::Delete(index)) => {
+            if target.delete(app, index) {
+                app.toast(ui.ctx(), crate::i18n::tr("Point Color sample deleted."));
+            }
+            // The remaining controls use the sample slice from before the deletion.
+            return;
+        }
+        None => {}
+    }
     let Some(sample) = samples.get(sel) else {
         egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
             ui.label(
@@ -510,10 +561,6 @@ fn point_color_block(app: &mut LightcraftApp, ui: &mut egui::Ui, target: PointTa
         return;
     };
     // a typed draft or a gesture belongs to the photo (and mask) it began on
-    let salt = match target {
-        PointTarget::Develop => egui::Id::unique(app.session.active()),
-        PointTarget::Mask(id) => egui::Id::unique((app.session.active(), id)),
-    };
     super::point_color_field::show(app, ui, target, sel, sample, salt);
     let field = |app: &mut LightcraftApp, ui: &mut egui::Ui, k: &str| {
         let Some(spec) = controls::find(&format!("pointColor.{sel}.{k}")) else { return };

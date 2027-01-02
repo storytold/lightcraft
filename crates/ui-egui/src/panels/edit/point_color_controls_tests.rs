@@ -362,7 +362,7 @@ fn point_controls_both_sizing_modes_publish_no_targets_or_actions_even_with_focu
     let mut reg = (Vec::new(), Vec::new());
     for _ in 0..4 {
         reg = frame(&ctx, Vec::new(), |ui| {
-            clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0).is_some();
+            clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0, egui::Id::NULL).is_some();
             point_color_visualize(ui, &mut visualize);
         });
     }
@@ -373,7 +373,7 @@ fn point_controls_both_sizing_modes_publish_no_targets_or_actions_even_with_focu
                 frame(&ctx, vec![key(pressed, Key::Space)], |ui| {
                     take_registries(&ctx);
                     let mut body = |ui: &mut egui::Ui| {
-                        clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0).is_some();
+                        clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0, egui::Id::NULL).is_some();
                         point_color_visualize(ui, &mut visualize);
                     };
                     if native {
@@ -398,7 +398,7 @@ fn point_controls_disabled_components_ignore_pointer_and_keys() {
     let (mut visualize, mut clicked) = (false, false);
     let mut draw = |ui: &mut egui::Ui| {
         ui.add_enabled_ui(false, |ui| {
-            clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0).is_some();
+            clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0, egui::Id::NULL).is_some();
             point_color_visualize(ui, &mut visualize);
         });
     };
@@ -558,6 +558,84 @@ fn point_color_select_equal_swatch_preview_delete_target_and_undo_on_one_panel()
     assert!(app.ui.point_color_visualize);
     assert_eq!(app.renderer.in_flight(), 0);
     assert_eq!(app.renderer.live_workers(), 0);
+}
+
+#[test]
+fn point_color_context_delete_targets_the_right_clicked_swatch() {
+    let first = PointColor::default();
+    let second = PointColor { hue_shift: 19.0, ..first };
+    let (ctx, mut app) = fixture(vec![first, second]);
+    app.ui.point_color = 1;
+    let before = model(&app);
+    let journal = app.session.journal.len();
+    let reg = settle(&ctx, &mut app);
+    let at = hit(&reg, "pointColor:0").interact_rect.center();
+    panel(&ctx, &mut app, vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        panel(&ctx, &mut app, vec![Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    let menu = settle(&ctx, &mut app);
+    assert_eq!(app.ui.point_color, 1);
+    assert_eq!(model(&app), before);
+    assert_eq!(app.session.journal.len(), journal);
+
+    click(&ctx, &mut app, &menu, "pointColor:0:delete");
+    assert_eq!(settings(&app).point_colors, vec![second]);
+    assert_eq!(app.ui.point_color, 0, "the previously selected sample survives at its new index");
+    assert_eq!(&app.session.journal[journal..], &[("pointColor.delete".into(), json!({"index": 0}))]);
+    assert_eq!(app.session.undo.len(), before.1 + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(settings(&app).point_colors, vec![first, second]);
+}
+
+#[test]
+fn mask_point_color_context_delete_targets_the_keyboard_focused_swatch() {
+    let first = PointColor::default();
+    let second = PointColor { hue_shift: 19.0, ..first };
+    let (ctx, mut app) = fixture(vec![first, second]);
+    let photo = app.session.active().unwrap();
+    let mut d = (*settings(&app)).clone();
+    for id in [1, 2] {
+        d.masks.push(lightcraft_develop::Mask { id, point_colors: d.point_colors.clone(), ..Default::default() });
+    }
+    app.session.set_develop(photo, d, "Mask samples").unwrap();
+    app.run("mask.select", json!({"id": 2})).unwrap();
+    let draw = |app: &mut LightcraftApp, events| {
+        frame(&ctx, events, |ui| {
+            let d = settings(app);
+            mask_point_color(app, ui, 2, &d.masks[1].point_colors);
+        })
+    };
+    let mut reg = draw(&mut app, vec![]);
+    for _ in 0..3 {
+        reg = draw(&mut app, vec![]);
+    }
+    let swatch = hit(&reg, "maskPointColor:1").id;
+    request_focus(&ctx, swatch);
+    draw(&mut app, vec![]);
+    assert_eq!(focus(&ctx), Some(swatch));
+    let before = model(&app);
+    let journal = app.session.journal.len();
+    for pressed in [true, false] {
+        draw(&mut app, vec![Event::Key { key: Key::F10, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT }]);
+    }
+    let menu = draw(&mut app, vec![]);
+    assert_eq!(app.ui.mask_point_color, 0);
+    assert_eq!(model(&app), before);
+    let delete = hit(&menu, "maskPointColor:1:delete").id;
+    if focus(&ctx) != Some(delete) {
+        for pressed in [true, false] {
+            draw(&mut app, vec![key(pressed, Key::ArrowDown)]);
+        }
+    }
+    assert_eq!(focus(&ctx), Some(delete));
+    for pressed in [true, false] {
+        draw(&mut app, vec![key(pressed, Key::Enter)]);
+    }
+    assert_eq!(settings(&app).masks[1].point_colors, vec![first]);
+    assert_eq!(settings(&app).masks[0].point_colors, vec![first, second]);
+    assert_eq!(settings(&app).point_colors, vec![first, second]);
+    assert_eq!(&app.session.journal[journal..], &[("mask.pointColor.delete".into(), json!({"id": 2, "index": 1}))]);
 }
 
 fn point_measured_release(native: bool, visual: bool) {
