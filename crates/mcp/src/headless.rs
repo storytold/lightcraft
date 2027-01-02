@@ -115,7 +115,9 @@ impl Headless {
         let beside = p.get("destinationMode").and_then(Value::as_str).and_then(DestinationMode::parse) == Some(DestinationMode::SameAsOriginal);
         let exact_path = p.get("path").and_then(Value::as_str).is_some();
         let mut judged = p.clone();
-        if (beside || exact_path) && let Some(o) = judged.as_object_mut() {
+        if (beside || exact_path)
+            && let Some(o) = judged.as_object_mut()
+        {
             o.remove("dir");
         }
         lightcraft_engine::file_access::check_command("app.export", &judged)?;
