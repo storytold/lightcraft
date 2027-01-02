@@ -390,10 +390,11 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
 }
 
 /// The edge a merge held to a size `agreed` to decodes its photos at, `planned` ([`plan_memory`]) in
-/// today's `memory`: the forecast's own while it still makes that size ([`Agreed::least`]), else `planned` when it does, else
-/// the largest that does ([`smaller_edge`]), else whichever of the first two makes more. The plan takes
-/// photos at full size as soon as they fit by the sizes the catalog has, which leaves the stitch less room
-/// than smaller ones did, and a photo whose header needs more is refused ([`holds`]); and it takes smaller
+/// today's `memory`. One shown at full size takes a larger edge than its forecast's when the panorama at its photos'
+/// own resolution fits beside it. Else it is the forecast's own while it still makes that size ([`Agreed::least`]),
+/// else `planned` when it does, else the largest that does ([`smaller_edge`]), else whichever of the first two makes
+/// more. The plan takes photos at full size as soon as they fit by the sizes the catalog has, which leaves the stitch
+/// less room than smaller ones did, and a photo whose header needs more is refused ([`holds`]); and it takes smaller
 /// ones as soon as memory shrinks a little. Any of these could miss a size this memory allows, where the
 /// forecast went through the headers at its own edge.
 pub(super) fn agreed_edge(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, planned: Option<usize>, agreed: Agreed) -> Option<usize> {
@@ -403,6 +404,11 @@ pub(super) fn agreed_edge(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
     // the floor no higher than the size shown, which the forecast found enough: with the memory it had, its edge stays
     let least = agreed.least(kind, size, agreed.megapixels);
     let makes = |edge, mp: f64| holds(kind, sizes, memory, edge, None).is_ok() && fits(edge) >= mp;
+    // shown at full size, larger photos that leave room for all of it keep the merge's own canvas at its full size too
+    let larger = agreed.full().is_some() && planned.unwrap_or(usize::MAX) > forecast.unwrap_or(usize::MAX);
+    if larger && agreed.native.is_some_and(|native| makes(planned, native.min(asked(kind)))) {
+        return planned;
+    }
     if let Some(edge) = [forecast, planned].into_iter().find(|&edge| makes(edge, least)) {
         return edge;
     }

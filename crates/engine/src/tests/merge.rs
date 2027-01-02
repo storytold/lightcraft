@@ -1628,6 +1628,29 @@ fn a_panorama_shown_at_the_size_its_limit_allows_is_not_made_smaller_unasked() {
     }
 }
 
+/// The longest edge can hold the preview's canvas to less than the merge's, whose photos overlap a little
+/// differently. Photos decoded smaller that made the preview's full size then make less than the merge's own: memory
+/// does that, and nobody was asked.
+#[test]
+fn a_panorama_its_longest_edge_lets_be_larger_than_its_preview_is_not_made_smaller_unasked() {
+    use crate::merge::{Laid, Photos, forecast};
+    let photos = photos_24mp(40);
+    let photos = Photos { planned: &photos, headers: &photos, group: 1 };
+    let used: Vec<usize> = (0..40).collect();
+    let room = 12e9;
+    let laid = Laid { size: &scaled(&photos, 320.0), largest: 156.0, used: &used };
+    let f = forecast(&panorama(), &photos, &laid, known(room)).unwrap().unwrap();
+    assert!(f.limit == Some("size") && f.megapixels == f.full && f.photo_edge.is_some(), "shown at full size: {f:?}");
+    let made = |largest: f64, room| agreed_size(&panorama(), &photos, f, &|edge| scaled(&photos, 324.0)(edge).min(largest), room);
+    let smaller = scaled(&photos, 324.0)(f.photo_edge);
+    assert!(smaller < 0.98 * 168.0, "{smaller} MP of 168");
+    let e = made(168.0, room).unwrap_err();
+    assert!(e.contains("at about 168 MP, its full size, more than the 156 MP its preview showed"), "{e}");
+    assert!(e.contains("it would be about 158.8 MP now"), "{e}");
+    assert!(made(168.0, 4.0 * room).is_ok(), "memory to spare");
+    assert!(made(160.0, room).is_ok(), "less than 2% under its full size");
+}
+
 /// A merge with the memory its preview had is never refused for the size that was shown, however little memory
 /// that is: refused, it would show the same size, and be refused, each time it is opened again. Neither is one
 /// whose full-size photos overlap a little more than the preview's.

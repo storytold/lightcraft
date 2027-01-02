@@ -928,15 +928,19 @@ pub(crate) fn check_agreed(
         Some(_) => (laid.size)(None),
         None => agreed.size().min((laid.size)(agreed.photo_edge)),
     });
-    // photos decoded as the forecast had them make the canvas they make: that isn't memory that has dropped
-    let least = agreed.least_canvas(expected).min((laid.size)(agreed.photo_edge));
+    // photos decoded as the forecast had them make the canvas they make: that isn't memory that has dropped. Not so
+    // where this canvas's full size is larger than the one shown: what they fall short of that, nobody was asked
+    let as_shown = (laid.size)(agreed.photo_edge);
+    let least = agreed.least_canvas(expected);
+    let least = if full.is_some_and(|full| expected > full) { least } else { least.min(as_shown) };
     // its own size as the forecast and a merge without one estimate it ([`check_decoded`])
     let own = (laid.size)(edge) * shrunk(laid.used, &photos.areas(edge));
     if (laid.size)(edge) >= least && fit >= agreed.least(kind, expected, own) {
         return Ok(());
     }
-    let stitch = photos.stitched(agreed.photo_edge).iter().sum();
-    let need = plan::need(kind, photos.headers, agreed.photo_edge).0.max(stitch_bytes(stitch, expected));
+    // the forecast's photos, unless they can't make that size
+    let from = agreed.photo_edge.filter(|_| as_shown >= least);
+    let need = plan::need(kind, photos.headers, from).0.max(stitch_bytes(photos.stitched(from).iter().sum(), expected));
     let (now, remedy) = match forecast(kind, photos, laid, memory) {
         Ok(Some(f)) => {
             // a preview that would show its full size again asks for no smaller one: there is nothing to accept there
