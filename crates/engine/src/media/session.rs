@@ -55,6 +55,41 @@ fn fold_salt(salt: u128) -> u64 {
     salt as u64 ^ (salt >> 64) as u64
 }
 
+/// What the thumbnail keys of a photo have in common, whatever their size ([`Self::key`]). Photos with the same content and
+/// settings share them.
+struct ThumbKeys<'a> {
+    content: &'a str,
+    settings: &'a DevelopSettings,
+    settings_hash: u64,
+    /// The denoised picture's and AI Defringe's.
+    salt: u64,
+    profile_salt: u128,
+    lens: u64,
+}
+
+impl ThumbKeys<'_> {
+    /// The key at size `b` ([`THUMB_SIZES`]) of a picture made by `decoder` ([`render_interpretation`]).
+    fn key(&self, b: usize, decoder: u64) -> Hash128 {
+        let mut k = Hasher128::new();
+        k.str(self.content).u64(self.settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
+        with_process(&mut k, self.settings).u64(crate::camera_profiles::cache_key());
+        // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
+        if self.salt != 0 {
+            k.u64(self.salt);
+        }
+        // (likewise an imported camera profile's file: deleted or replaced, the thumbnail renders afresh)
+        salt_profile(&mut k, self.profile_salt);
+        // (likewise a database lens profile: thumbnails of every other photo keep their keys)
+        if self.lens != 0 {
+            k.u64(self.lens);
+        }
+        if decoder != 0 {
+            k.str("decoder").u64(decoder);
+        }
+        k.finish()
+    }
+}
+
 /// What the photo and its file add to an in-memory request key: two photos with the same settings and size must not
 /// share a result (a view slot showing photo A would otherwise look current for photo B), and a file changed on disk
 /// (Reload) renders afresh.
@@ -246,25 +281,8 @@ impl crate::Session {
             ^ decoder.rotate_left(43)
             ^ smart_wb.rotate_left(47)
             ^ profiles_on_screen(&p);
-        let thumb_key = |b: usize, decoder: u64| {
-            let mut k = Hasher128::new();
-            k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
-            with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
-            // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
-            if salt != 0 {
-                k.u64(salt);
-            }
-            // (likewise an imported camera profile's file: deleted or replaced, the thumbnail renders afresh)
-            salt_profile(&mut k, profile_salt);
-            // (likewise a database lens profile: thumbnails of every other photo keep their keys)
-            if lens != 0 {
-                k.u64(lens);
-            }
-            if decoder != 0 {
-                k.str("decoder").u64(decoder);
-            }
-            k.finish()
-        };
+        let keys = ThumbKeys { content: &content_key, settings: &settings, settings_hash, salt, profile_salt, lens };
+        let thumb_key = |b: usize, decoder: u64| keys.key(b, decoder);
         let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), Self::with_smart_wb(thumb_key(b, decoder), smart_wb)));
         // (the camera JPEG standing for an unedited raw's thumbnail never went through the sensor render: it keeps its
         // key from before the local tone mapping's, #7278)
@@ -272,6 +290,7 @@ impl crate::Session {
         let original_keys = OriginalKeys {
             cache: thumb_bucket.filter(|_| smart_wb != 0).map(|b| thumb_key(b, decoder)),
             embedded: thumb_bucket.filter(|_| camera_decoder != decoder).map(|b| thumb_key(b, camera_decoder)),
+            views_outdated: self.media.decoded_shape_differs(&p),
             ..OriginalKeys::default()
         };
         // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
@@ -424,7 +443,8 @@ impl crate::Session {
             if denoise_salt == 0 { ck } else { Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish() }
         };
         let ck = denoised(Self::with_smart_wb(base, smart_wb));
-        let original_keys = OriginalKeys { cache: (smart_wb != 0).then(|| denoised(base)), ..OriginalKeys::default() };
+        let views_outdated = self.media.decoded_shape_differs(&p);
+        let original_keys = OriginalKeys { cache: (smart_wb != 0).then(|| denoised(base)), views_outdated, ..OriginalKeys::default() };
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
@@ -500,7 +520,8 @@ impl crate::Session {
         );
         let smart_wb = self.source_wb_key(&p, Some(&source));
         let ck = Self::with_smart_wb(base, smart_wb);
-        let original_keys = OriginalKeys { cache: (smart_wb != 0).then_some(base), ..OriginalKeys::default() };
+        let views_outdated = self.media.decoded_shape_differs(&p);
+        let original_keys = OriginalKeys { cache: (smart_wb != 0).then_some(base), views_outdated, ..OriginalKeys::default() };
         // (a raw's embedded preview has no correction: a corrected tile is rendered)
         let preview_cut = if ai_defringe.is_some() { None } else { self.face_preview_cut(&p, rect, edge, needed as usize) };
         Some(RenderJob {
@@ -633,7 +654,6 @@ impl crate::Session {
         let (key, original) = self.view_keys_for(p, apply_crop, Some(&job.source));
         job.view_cache = Some((self.media.rendered.clone(), key));
         job.original_keys.view = original;
-        job.original_keys.views_outdated = self.media.decoded_shape_differs(p);
         Some(job)
     }
 
@@ -959,10 +979,31 @@ impl crate::Session {
         self.of_same_content(p).any(|o| o.source != p.source && !self.media.decoded_shape_differs(o))
     }
 
-    /// Drop the views kept of photo `id` as it is edited now when its file turned out to be another than they were made
-    /// from: a thumbnail may be what finds it, and a later session would show them until it decodes the file. While
-    /// another photo needs them ([`Self::views_shared`]) they stay, and only photo `id` doesn't show them; once the last
-    /// of those photos turns out to have another file too, the views of all of them go.
+    /// Every key that a grid thumbnail of `p` as it is edited now, or the camera's own preview in its place, is kept under
+    /// for the file the catalog has.
+    fn thumb_keys(&self, p: &Photo) -> Vec<Hash128> {
+        let keys = ThumbKeys {
+            content: &content_key(p),
+            settings: &p.develop,
+            settings_hash: p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop),
+            salt: self.media.denoise_salt(p.id, &p.develop) ^ self.aidefringe_salt(p).rotate_left(11),
+            profile_salt: self.media.camera_profile_salt(p, &p.develop.profile.id),
+            lens: super::quick::lens_key(p),
+        };
+        let (decoder, camera_decoder) = (render_interpretation(p, &p.develop), camera_interpretation(p, &p.develop));
+        let smart_wb = self.source_wb_key(p, None);
+        let of_size = |b: usize| {
+            let original = keys.key(b, decoder);
+            [original, Self::with_smart_wb(original, smart_wb), embedded_thumb_key(keys.key(b, camera_decoder))]
+        };
+        THUMB_SIZES.into_iter().flat_map(of_size).collect()
+    }
+
+    /// Drop the views and thumbnails kept of photo `id` as it is edited now when its file turned out to be another than
+    /// they were made from: a thumbnail may be what finds it, and a later session would show them until it decodes the
+    /// file. (What was made of the file there now is kept apart: [`super::quick::replaced_file_key`].) While another photo
+    /// needs them ([`Self::views_shared`]) they stay, and only photo `id` doesn't show them; once the last of those photos
+    /// turns out to have another file too, those of all of them go.
     fn drop_outdated_views(&self, id: PhotoId) {
         let Some(p) = self.catalog.photo(id).filter(|p| self.media.decoded_shape_differs(p) && !self.views_shared(p)) else { return };
         let cache = &self.media.rendered;
@@ -971,6 +1012,7 @@ impl crate::Session {
             for (own, original) in [true, false].map(|apply_crop| self.view_keys(outdated, apply_crop)) {
                 original.into_iter().chain([own]).for_each(|key| cache.remove_at(cache.generation(), key));
             }
+            self.thumb_keys(outdated).into_iter().for_each(|key| cache.remove_at(cache.generation(), key));
         }
     }
 

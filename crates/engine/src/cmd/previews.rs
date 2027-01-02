@@ -628,7 +628,8 @@ pub(crate) fn run_photo_cancellable(mut jobs: Vec<RenderJob>, build: Option<&Pre
         let keep = j.view_cache.take().map(|v| (v, j.cache_generation, j.photo, j.request.max_w.max(j.request.max_h)));
         // forced: the thumbnail job's cache is only written to, after the render (a job reads its cache first;
         // CodeRabbit on #3577)
-        let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
+        let rewrite =
+            if force { j.cache.take().map(|(c, key)| (c, [true, false].map(|fits| j.kept_under(fits, key)), j.cache_generation)) } else { None };
         let reads_denoised = j.reads_denoised();
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
         let (header, shapes) = (j.info.clone(), j.shapes.clone());
@@ -654,8 +655,9 @@ pub(crate) fn run_photo_cancellable(mut jobs: Vec<RenderJob>, build: Option<&Pre
             break;
         }
         let fits = held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header));
-        // (one of the earlier file is not kept over the new one's: that is no failure)
-        if let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
+        // (one of the earlier file is not kept once the file is known to be another: that is no failure)
+        if let (Some((cache, [stored, replaced], generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
+            && let key = if fits { stored } else { replaced }
             && shapes.keep(fits, &cache, generation, key, |since| cache.put_since(since, generation, key, Arc::new(img.image.clone()))) == Some(false)
         {
             log::warn!("building previews: the grid thumbnail could not be kept");

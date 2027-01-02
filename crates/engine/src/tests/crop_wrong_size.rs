@@ -753,8 +753,10 @@ fn a_relink_before_a_thumbnail_is_written_again_keeps_only_a_newer_one() {
         std::fs::write(&file, if same_shape { plain_png(400, 600, false) } else { plain_png(600, 400, false) }).unwrap();
         let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
         let (cache, key) = jobs[0].cache.clone().unwrap();
+        // (one of another shape is kept for that file alone)
+        let first = jobs[0].kept_under(same_shape, key);
         assert!(!crate::cmd::previews::run_photo(jobs, false), "{what}: the disk takes no write");
-        assert!(cache.get_memory(key).is_some() && cache.disk().unwrap().get(key).is_none(), "{what}: only in memory");
+        assert!(cache.get_memory(first).is_some() && cache.disk().unwrap().get(first).is_none(), "{what}: only in memory");
         writable.store(true, Ordering::SeqCst);
 
         let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
@@ -772,7 +774,7 @@ fn a_relink_before_a_thumbnail_is_written_again_keeps_only_a_newer_one() {
         let found = dir.join(format!("{what} found.png"));
         std::fs::write(&found, &own).unwrap();
         s.execute("photo.relink", &json!({"id": id.0, "path": found.to_string_lossy()})).unwrap();
-        assert!(same_shape || cache.get(key).is_none(), "{what}");
+        assert!(same_shape || [first, key].into_iter().all(|k| cache.get(k).is_none()), "{what}");
         if newer {
             let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
             assert!(crate::cmd::previews::run_photo(jobs, true), "{what}");
@@ -915,8 +917,7 @@ fn a_view_that_another_photo_shares_stays_for_that_photo() {
 
         std::fs::write(&files[1], png(1800, 1200)).unwrap();
         s.media.forget(offline);
-        // (the thumbnail made of the other photo's new file is kept for this one too, and says nothing about its file)
-        find(&mut s, offline.0, if found_by == "thumbnail" { "loupe" } else { found_by });
+        find(&mut s, offline.0, found_by);
         assert!(shared.iter().chain([&copied]).all(|(cache, key)| cache.get(*key).is_none()), "{found_by}: both replaced");
     }
 }

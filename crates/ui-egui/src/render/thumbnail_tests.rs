@@ -2077,6 +2077,10 @@ fn missing_or_failed_larger_embedded_preview_does_not_cover_a_smaller_cell() {
 #[test]
 fn explicit_clear_repairs_same_key_bad_pixels_and_rejects_old_same_key_job() {
     let (mut app, work, ctx) = fixture();
+    // (the catalog photo's 3:2 shape: a thumbnail of another shape is kept under a key of the file's own)
+    let (width, height) = (12, 8);
+    app.session.media.file_loader =
+        Some(Arc::new(move |_, _, _| Ok((lightcraft_raster::Rgb32f::filled(width, height, [0.3, 0.2, 0.1]), Default::default()))));
     let job = app.session.thumb_job(PhotoId(1), 256).unwrap();
     let expected = job.clone().run().rendered.unwrap().image;
     let (cache, key) = job.cache.clone().unwrap();
@@ -2090,7 +2094,7 @@ fn explicit_clear_repairs_same_key_bad_pixels_and_rejects_old_same_key_job() {
     // An old job can have the SAME render key and stale decoded pixels.
     let mut old = job.clone();
     old.source = lightcraft_engine::media::SourceRef::Loaded(Box::new(lightcraft_engine::media::DecodedSource::new(
-        Arc::new(lightcraft_raster::Rgb32f::new(8, 8)),
+        Arc::new(lightcraft_raster::Rgb32f::new(width, height)),
         None,
     )));
     app.renderer.textures.clear();

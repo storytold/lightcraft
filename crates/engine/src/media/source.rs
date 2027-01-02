@@ -355,17 +355,10 @@ impl ShapeWatch {
         })
     }
 
-    /// Keep the camera's own preview `image` of the photo in `cache` under `key` with `put` ([`Self::keep`]), unless
-    /// the file was read again ([`Self::read_again`]) before or while it is written. A preview of another shape than the
-    /// photo's may be trimmed or of another file: it is kept, and goes when the file is read again.
-    pub(super) fn keep_camera_preview(&self, image: &super::Rgba8, cache: &super::PreviewCache, key: super::Hash128, put: impl FnOnce(u64)) {
-        cache.announced(|since| {
-            if self.read.keeps(key) {
-                put(since);
-                let shape = DecodedShape { width: image.width, height: image.height, embedded_preview: true };
-                self.read.kept(key, !shape.fits(self.stored, false), || ());
-            }
-        });
+    /// Whether the camera's own preview `image` has the photo's stored shape. One of another shape may be trimmed or of
+    /// another file: it is kept for this file alone ([`super::quick::replaced_file_key`]), and goes when that is read again.
+    pub(super) fn fits_camera_preview(&self, image: &super::Rgba8) -> bool {
+        DecodedShape { width: image.width, height: image.height, embedded_preview: true }.fits(self.stored, false)
     }
 }
 

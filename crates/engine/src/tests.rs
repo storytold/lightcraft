@@ -90,6 +90,7 @@ mod relocate;
 mod saved_locations;
 mod segment;
 mod settings_files;
+mod shared_thumbnail;
 mod shelved_folder;
 mod slide;
 mod slideshow_export;
