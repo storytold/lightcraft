@@ -634,6 +634,30 @@ mod tests {
         assert!(!d.options_skip_browsed(), "copying doesn't offer it");
     }
 
+    /// Given a raw copied as DNG, the example and backup lines name the DNG; files that are not converted keep their
+    /// name (#7783).
+    #[test]
+    fn the_example_names_the_dng_a_raw_is_copied_as() {
+        use lightcraft_catalog::MediaKind;
+        let app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        let names = |name: &str, format: &str, kind: MediaKind, set: &dyn Fn(&mut ImportDialog)| {
+            let c = ImportCandidate { path: format!("/card/{name}"), name: name.into(), format: format.into(), kind, ..Default::default() };
+            let mut d = ImportDialog::new(vec![c]);
+            (d.copy, d.dng, d.destination, d.backup) = (true, true, "/photos".into(), "/backup".into());
+            set(&mut d);
+            [body::example_destination(&app, &d), body::example_backup(&app, &d)].map(|line| {
+                let line = line.expect("an example");
+                line.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
+            })
+        };
+        let nothing = |_: &mut ImportDialog| {};
+        assert_eq!(names("DSC_0001.NEF", "NEF", MediaKind::Raw, &nothing), ["DSC_0001.dng"; 2]);
+        assert_eq!(names("DSC_0001.NEF", "NEF", MediaKind::Raw, &|d| d.rename = "card-{name}".into()), ["card-DSC_0001.dng"; 2]);
+        assert_eq!(names("DSC_0001.NEF", "NEF", MediaKind::Raw, &|d| d.dng = false), ["DSC_0001.NEF"; 2]);
+        assert_eq!(names("DSC_0001.JPG", "JPEG", MediaKind::Image, &nothing), ["DSC_0001.JPG"; 2]);
+        assert_eq!(names("DSC_0001.DNG", "DNG", MediaKind::Raw, &nothing), ["DSC_0001.DNG"; 2]);
+    }
+
     /// Identical copies inside the source folder are not "already in the library" (a fresh library
     /// said "8 already in the library").
     #[test]

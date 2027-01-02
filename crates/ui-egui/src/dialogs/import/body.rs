@@ -1025,7 +1025,11 @@ fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<
     if let Some(info) = probe {
         q.meta = info.meta.clone();
     }
-    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::import::file_name(d.rename.trim(), &q, 1, event) };
+    let mut name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::import::file_name(d.rename.trim(), &q, 1, event) };
+    // Copy as DNG: a raw that can be converted
+    if d.dng && !d.move_files && c.kind == lightcraft_catalog::MediaKind::Raw && !c.format.eq_ignore_ascii_case("DNG") && c.preview_only.is_none() {
+        name = std::path::Path::new(&name).with_extension("dng").to_string_lossy().into_owned();
+    }
     let sep = std::path::MAIN_SEPARATOR_STR;
     let mut parts = vec![root];
     parts.extend(organize.import_folders(&q, event, has_capture, d.missing_date));
