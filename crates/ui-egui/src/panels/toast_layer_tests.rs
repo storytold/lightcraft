@@ -99,12 +99,21 @@ fn a_refusal_shown_with_no_dialog_open_stays_below_a_dialog_opened_after() {
     assert!(!painted.last().is_some_and(|t| t.starts_with("What you chose")), "but below the dialog");
 }
 
-/// An answer drawn over the dialog whose button asked is no answer to the dialog that takes its place, nor is a toast
-/// that replaces it with the same words at the same instant.
+/// An answer stays over its dialog when the menu that asked closes. A different dialog or a toast with the same
+/// words and duration cannot inherit that placement.
 #[test]
 fn an_answer_is_drawn_over_its_own_dialog_only() {
     let (refused, pick_refused) = std::sync::mpsc::channel();
-    let services = crate::Services { png: None, pick_refused: Some(pick_refused), ..Default::default() };
+    let refuse_profile = refused.clone();
+    let services = crate::Services {
+        png: None,
+        pick_refused: Some(pick_refused),
+        pick_display_profile: Some(Box::new(move || {
+            refuse_profile.send(crate::pick::Unusable::NoPath).unwrap();
+            Vec::new()
+        })),
+        ..Default::default()
+    };
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
     h.settle(Duration::from_secs(120));
@@ -136,4 +145,23 @@ fn an_answer_is_drawn_over_its_own_dialog_only() {
         h.step();
     }
     assert!(!on_top(&h), "not over the dialog that took its place");
+
+    h.app.ui.toast = None;
+    h.app.run("dialog.print", json!({})).unwrap();
+    h.settle(T);
+    let r = h.request("ui.hoverWidget", json!({"id": "button:printStyle-0"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.scroll", json!({"dy": -2000.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    let r = h.request("ui.clickWidget", json!({"id": "combo:printProfile"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(crate::dialogs::popup_open(&ctx), "the Profile menu is open");
+    let r = h.request("ui.clickWidget", json!({"id": "item:printProfile-other"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(!crate::dialogs::popup_open(&ctx), "Other… closed the menu");
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Print)));
+    assert!(on_top(&h), "the refusal stays over Print after its Profile menu closes");
 }

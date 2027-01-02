@@ -209,7 +209,22 @@ pub fn say_refused(app: &mut LightcraftApp, ctx: &egui::Context, command: &str) 
     }
 }
 
-/// Show `why`, over the dialog whose button asked for `command`'s file or folder if one is open.
+/// The dialog that owns the top layer, even when a menu inside it takes the keys. Outside a dialog, use the top
+/// layer itself.
+pub(crate) fn toast_owner(ctx: &egui::Context) -> Option<egui::Id> {
+    use craft::ui::runtime::overlay;
+    let top = overlay::top(ctx);
+    let mut layer = top;
+    while let Some(entry) = layer.and_then(|id| overlay::entry(ctx, id)).filter(|entry| !entry.exiting) {
+        if entry.rank.is_modal() {
+            return Some(entry.id);
+        }
+        layer = entry.parent;
+    }
+    top
+}
+
+/// Show `why`, over the dialog whose control asked for `command`'s file or folder if one is open.
 fn tell(app: &mut LightcraftApp, ctx: &egui::Context, command: &str, why: &Unusable) {
     app.toast_error(ctx, why.message(command));
     // one step past what an ordinary toast set at this instant ends at: the expiry tells this toast from one that
@@ -217,8 +232,8 @@ fn tell(app: &mut LightcraftApp, ctx: &egui::Context, command: &str, why: &Unusa
     if let Some((_, until, _)) = app.ui.toast.as_mut() {
         *until = until.next_up();
     }
-    let dialog = craft::ui::runtime::overlay::top(ctx);
-    app.ui.toast_over_dialogs = app.ui.toast.as_ref().map(|(text, until, _)| (*until, text.clone(), dialog));
+    let owner = toast_owner(ctx);
+    app.ui.toast_over_dialogs = app.ui.toast.as_ref().map(|(text, until, _)| (*until, text.clone(), owner));
 }
 
 /// Each frame: run the commands whose dialogs have closed with something chosen; forget the
