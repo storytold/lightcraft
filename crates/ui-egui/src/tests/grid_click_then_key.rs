@@ -108,6 +108,23 @@ fn a_shift_pressed_after_the_click_leaves_it_a_plain_click() {
     assert_eq!(ratings(&h, ids), [0, 0, 0, 5]);
 }
 
+/// Find (Cmd+F) held behind the click opens the search field in the pass after, and the text typed behind it arrives there.
+#[test]
+fn text_typed_behind_a_held_find_reaches_the_search_field() {
+    let (mut h, _, at) = over_the_fourth(1);
+    let cmd = egui::Modifiers { command: true, mac_cmd: cfg!(target_os = "macos"), ..egui::Modifiers::NONE };
+    h.events.push(button(at, true));
+    h.step();
+    h.events.push(button(at, false));
+    h.events.push(egui::Event::ModifiersChanged(cmd));
+    h.events.extend([true, false].map(|pressed| key_event(egui::Key::F, pressed, cmd)));
+    h.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.events.push(egui::Event::Text("abc".into()));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"), "Find opened the search field");
+    assert_eq!(h.app.ui.search, "abc");
+}
+
 /// Alt+1 reaches the app by another road than other keys, and keeps its place too.
 #[test]
 fn a_keyword_set_key_acts_on_the_selection_of_its_place_in_the_batch() {

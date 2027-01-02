@@ -994,6 +994,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // returns early. A stash of an earlier pass that never ran has lost its moment.
     let (held, nudged) = crate::panels::edit::take_horizontal(ctx);
     ctx.data_mut(|data| data.remove::<Deferred>(deferred_key()));
+    // The text typed behind a held key of the last pass (see `finish_deferred`) comes now, with the field that key
+    // opened taking focus as this pass draws, as it does for a key that ran at once.
+    if let Some(CarriedText(text)) = ctx.data_mut(|data| data.remove_temp::<CarriedText>(carried_text_key())) {
+        ctx.input_mut(|i| i.events.extend(text));
+    }
     // Alt+digit presses the runtime held back for the app come back as ordinary key events, so the bindings below
     // read them like any other key.
     take_alt_digits(ctx);
@@ -1092,14 +1097,14 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     // The keys that wait until the panels drew: those after a click in the grid, and the horizontal arrows held back
     // from the sliders when a slider edit is in the same batch, so the click or the edit lands first.
-    let mut later = take_keys_after_grid_click(app, ctx);
+    let (mut later, text) = take_keys_after_grid_click(app, ctx);
     if nudged {
         later.extend(held);
     } else {
         ctx.input_mut(|i| i.events.extend(held));
     }
     if nudged || !later.is_empty() {
-        ctx.data_mut(|data| data.insert_temp(deferred_key(), Deferred(later)));
+        ctx.data_mut(|data| data.insert_temp(deferred_key(), Deferred { keys: later, text }));
     }
     let (fire, aliased, h_press) = pressed_commands(app, ctx, clips);
     dispatch(app, ctx, fire, aliased, h_press);
@@ -1108,25 +1113,37 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// Takes from the input the key presses that follow a click's release on the grid's photos in the same batch. The grid
 /// acts on the click as it draws, so a key run before that would leave the grid, or act on the photos selected earlier
 /// (#7446). A pass has at most one primary press, so at most one click. Escape stays: the runtime already routed it to
-/// the window as Cancel, and held here it would run twice.
-fn take_keys_after_grid_click(app: &LightcraftApp, ctx: &egui::Context) -> Vec<egui::Event> {
+/// the window as Cancel, and held here it would run twice. The typed text that follows the first of those presses goes
+/// with them, as the second list: a held key may open a field (Cmd+F), which takes focus only after the panels drew, so
+/// the text is handed to the next pass (see [`finish_deferred`]).
+fn take_keys_after_grid_click(app: &LightcraftApp, ctx: &egui::Context) -> (Vec<egui::Event>, Vec<egui::Event>) {
     if !library_grid(app) || app.ui.fullscreen || popup_open(app, ctx) {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     // (where the last pass drew the photos)
-    let Some(photos) = app.canvas_rect else { return Vec::new() };
+    let Some(photos) = app.canvas_rect else { return (Vec::new(), Vec::new()) };
     let release = ctx.input(|i| {
         i.events.iter().position(
             |e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } if photos.contains(*pos)),
         )
     });
-    let Some(release) = release else { return Vec::new() };
+    let Some(release) = release else { return (Vec::new(), Vec::new()) };
+    let held_key = |e: &egui::Event| matches!(e, egui::Event::Key { key, pressed: true, .. } if *key != Key::Escape);
     ctx.input_mut(|i| {
         let after = i.events.split_off(release + 1);
-        let (keys, rest): (Vec<_>, Vec<_>) =
-            after.into_iter().partition(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if *key != Key::Escape));
+        let first = after.iter().position(held_key);
+        let (mut keys, mut text, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+        for (at, event) in after.into_iter().enumerate() {
+            if held_key(&event) {
+                keys.push(event);
+            } else if matches!(event, egui::Event::Text(_)) && first.is_some_and(|first| at > first) {
+                text.push(event);
+            } else {
+                rest.push(event);
+            }
+        }
         i.events.extend(rest);
-        keys
+        (keys, text)
     })
 }
 
@@ -1153,9 +1170,21 @@ fn dispatch(app: &mut LightcraftApp, ctx: &egui::Context, mut fire: Vec<String>,
 }
 
 /// Key presses held until the panels drew (see [`finish_deferred`]): those after a click in the grid, and Left/Right
-/// with a slider edit in the same input batch.
+/// with a slider edit in the same input batch. `text` is the typed text that followed the first of the grid's held
+/// keys.
 #[derive(Clone, Default)]
-struct Deferred(Vec<egui::Event>);
+struct Deferred {
+    keys: Vec<egui::Event>,
+    text: Vec<egui::Event>,
+}
+
+/// The typed text [`finish_deferred`] keeps for the next pass, where [`handle`] puts it back into the input.
+#[derive(Clone, Default)]
+struct CarriedText(Vec<egui::Event>);
+
+fn carried_text_key() -> egui::Id {
+    egui::Id::unique("lc-carried-text-after-deferred-keys")
+}
 
 fn deferred_branch_key() -> egui::Id {
     egui::Id::unique("lc-deferred-folder-branch-keys")
@@ -1167,7 +1196,8 @@ fn deferred_key() -> egui::Id {
 
 /// Runs the keys [`handle`] held back, now that the panels drew: the grid selected the photo clicked, or a slider edit
 /// landed on the photo on screen. A discarded pass gets another chance to draw. After the final pass,
-/// a nudge that no row took is dropped before the held keys run.
+/// a nudge that no row took is dropped before the held keys run. The text typed behind them goes to the next pass: a
+/// key that opens a field (Cmd+F) has it take focus there, and the text reaches it as it does when the key ran at once.
 pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     if ctx.will_discard() {
         return;
@@ -1180,7 +1210,7 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
             fire_command(app, ctx, id, false);
         }
     }
-    let Some(Deferred(held)) = ctx.data_mut(|data| data.remove_temp::<Deferred>(deferred_key())) else { return };
+    let Some(Deferred { keys: held, text }) = ctx.data_mut(|data| data.remove_temp::<Deferred>(deferred_key())) else { return };
     // The dialogs and prompts of `handle` own the keys still.
     if app.ui.dialog.is_some()
         || crate::panels::notices::blocks_input(app)
@@ -1197,6 +1227,9 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     let scope = KeyScope { box_focus: None, side_buttons_ignored: side_buttons_ignored(app, ctx) };
     let (fire, aliased, h_press) = pressed_in(app, &input, &[], false, popup_open, false, scope);
     dispatch(app, ctx, fire, aliased, h_press);
+    if !text.is_empty() {
+        ctx.data_mut(|data| data.insert_temp(carried_text_key(), CarriedText(text)));
+    }
     ctx.request_repaint();
 }
 
