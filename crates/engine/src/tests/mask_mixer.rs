@@ -3,6 +3,7 @@
 use lightcraft_develop::Mixer;
 use serde_json::{Value, json};
 
+use crate::cmd::mask_effects::FIELDS;
 use crate::{EngineError, Session};
 
 const SET: &str = "mask.setColorSection";
@@ -123,4 +124,22 @@ fn effect_presets_round_trip_a_mixer_only_edit_in_all_and_changed_modes() {
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.develop_of(photo).unwrap().masks[1].mixer, mixer);
     }
+}
+
+#[test]
+fn matching_effect_prefers_full_presets_over_mixer_only_presets() {
+    let mut s = Session::with_demo();
+    let source = s.execute("mask.add", &json!({"kind": "radial"})).unwrap()["activeMask"].clone();
+    s.execute("mask.saveEffect", &json!({"name": "Neutral mixer", "fields": ["mixer"]})).unwrap();
+
+    s.execute("mask.adjust", &json!({"id": source, "values": {"exposure": 1.0}})).unwrap();
+    s.execute("mask.saveEffect", &json!({"name": "Full legacy", "fields": FIELDS})).unwrap();
+    assert!(s.mask_effects[1].fields.is_empty() && s.mask_effects[1].mixer.is_none());
+
+    let target = s.execute("mask.add", &json!({"kind": "linear"})).unwrap()["activeMask"].clone();
+    s.execute("mask.applyEffect", &json!({"name": "Full legacy", "id": target})).unwrap();
+    assert_eq!(s.execute("mask.effects", &json!({})).unwrap()["current"], "Full legacy");
+
+    s.execute("mask.saveEffect", &json!({"name": "Full with mixer", "fields": "all"})).unwrap();
+    assert_eq!(s.execute("mask.effects", &json!({})).unwrap()["current"], "Full with mixer");
 }
