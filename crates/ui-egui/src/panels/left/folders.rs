@@ -349,15 +349,24 @@ pub(crate) fn folder_moved_message(r: &serde_json::Value) -> Option<String> {
 }
 
 /// Move Folder To…, from the Folders tree and from Local: move the folder `path` into `into`
-/// on disk (photos follow, one undo step) and say in a toast where it went.
+/// on disk (photos follow, one undo step) and say in a toast where it went. To another drive it is copied in the
+/// background ([`crate::folder_copy`]).
 pub(crate) fn move_folder_to(app: &mut LightcraftApp, ctx: &egui::Context, path: &str, into: &str) {
+    if crate::folder_copy::start(app, ctx, path, into) {
+        return;
+    }
     match app.run("folder.move", json!({"path": path, "into": into})) {
-        Ok(r) => {
-            if let Some(text) = folder_moved_message(&r) {
-                app.toast(ctx, text);
-            }
-        }
+        Ok(r) => toast_folder_moved(app, ctx, &r),
         Err(e) => app.toast(ctx, e),
+    }
+}
+
+/// Says where a finished `folder.move` (its result `r`) put the folder, and what of the original had to stay.
+pub(crate) fn toast_folder_moved(app: &mut LightcraftApp, ctx: &egui::Context, r: &serde_json::Value) {
+    let Some(text) = folder_moved_message(r) else { return };
+    match r["originalKept"].as_str() {
+        Some(why) => app.toast_error(ctx, format!("{text} {}", crate::i18n::tr_format!("Some of the original folder was kept: {why}", why = why))),
+        None => app.toast(ctx, text),
     }
 }
 

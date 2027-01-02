@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lightcraft_catalog::{Flag, MemStore, SnapshotPolicy, Store};
+use lightcraft_catalog::{Flag, MemStore, Op, Photo, SnapshotPolicy, Source, Store};
 use serde_json::json;
 
 use crate::library::{LibraryStores, LibraryWarningKind};
@@ -1294,6 +1294,89 @@ fn failed_append_of_undo_is_reported_and_retried() {
     assert_eq!(open(&store, true).catalog.photo(id).unwrap().rating, before);
 }
 
+/// A folder moved to another drive when the library can't be saved: on disk it still names the originals, so they stay
+/// beside the copy, and Undo points the photos back at them and removes the copy.
+#[test]
+fn a_folder_moved_to_another_drive_unsaved_keeps_its_originals_for_undo() {
+    let dir = super::TestDir::new("unsaved-folder-move");
+    let Some(other) = super::move_to_share::other_device(&dir) else { return };
+    let share = other.join(format!("lc-share-unsaved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let original = dir.join("trip/a.jpg");
+    std::fs::write(&original, b"A").unwrap();
+    let id = s.catalog.alloc_photo_id();
+    let source = Source::File { path: original.to_string_lossy().into() };
+    s.commit("Add", Op::AddPhoto { photo: Box::new(Photo::new(id, source.clone(), "a.jpg", "JPEG", 60, 40, "")) }).unwrap();
+    let p = json!({"path": dir.join("trip").to_string_lossy(), "into": share.to_string_lossy()});
+    let copy = crate::cmd::FolderCopy::plan(&mut s, &p).unwrap().expect("another drive");
+    let mut copied = copy.run(&AtomicBool::new(false), &|_, _, _| {}).unwrap();
+    store.set_failing(true);
+    let mut left = None;
+    let moved = s.execute_fn("folder.move", |s| {
+        let (answer, originals) = copied.apply(s)?;
+        left = Some(originals);
+        Ok(answer)
+    });
+    left.expect("applied in memory").keep(&mut s);
+    store.set_failing(false);
+    let both = original.exists() && share.join("trip/a.jpg").exists();
+    let undone = s.execute("edit.undo", &json!({}));
+    let (back, copy_gone) = (s.catalog.photo(id).unwrap().source == source, !share.join("trip").exists());
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(matches!(moved, Err(EngineError::NotSaved(_))), "{moved:?}");
+    assert!(both, "the originals stay while the library on disk names them");
+    assert!(undone.is_ok(), "{undone:?}");
+    assert!(back && copy_gone && original.exists());
+}
+
+/// `folder.move` to another drive, its Undo and the Undo after that, each while the log takes the change but can't get it
+/// onto the disk: a stop then leaves a library that names the old place, so the files stay in both, and the answer says
+/// so. Saved again, the step back removes the copy.
+#[test]
+fn a_folder_on_another_drive_keeps_both_sides_until_the_library_is_on_disk() {
+    let dir = super::TestDir::new("unflushed-folder-move");
+    let Some(other) = super::move_to_share::other_device(&dir) else { return };
+    let share = other.join(format!("lc-share-unflushed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let (original, copy) = (dir.join("trip/a.jpg"), share.join("trip/a.jpg"));
+    std::fs::write(&original, b"A").unwrap();
+    let id = s.catalog.alloc_photo_id();
+    let source = Source::File { path: original.to_string_lossy().into() };
+    s.commit("Add", Op::AddPhoto { photo: Box::new(Photo::new(id, source, "a.jpg", "JPEG", 60, 40, "")) }).unwrap();
+    let there = || (original.exists(), copy.exists());
+    let p = json!({"path": dir.join("trip").to_string_lossy(), "into": share.to_string_lossy()});
+    let stuck = |on| store.flush_times_out.store(on, Ordering::SeqCst);
+    stuck(true);
+    let moved = s.execute("folder.move", &p);
+    let after_move = there();
+    stuck(false);
+    let taken_back = s.execute("edit.undo", &json!({}));
+    let after_undo = there();
+    let again = s.execute("edit.redo", &json!({}));
+    let after_redo = there();
+    stuck(true);
+    let undone = s.execute("edit.undo", &json!({}));
+    let after_stuck_undo = there();
+    stuck(false);
+    let last = s.execute("edit.redo", &json!({}));
+    let and_back = s.execute("edit.undo", &json!({}));
+    let at_the_end = there();
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(moved.unwrap()["originalKept"].is_string());
+    assert!(taken_back.is_ok() && again.is_ok() && last.is_ok() && and_back.is_ok(), "{taken_back:?} {again:?} {last:?} {and_back:?}");
+    assert_eq!((after_move, after_undo, after_redo), ((true, true), (true, false), (false, true)));
+    assert!(undone.unwrap()["undone"].as_str().is_some_and(|said| said.contains("kept")));
+    assert_eq!((after_stuck_undo, at_the_end), ((true, true), (true, false)));
+}
+
 /// A failed compaction is not a failed command: the command's own records were appended.
 #[test]
 fn failed_snapshot_does_not_fail_the_command() {
@@ -1824,6 +1907,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         folder: None,
         retry_inverse: Vec::new(),
         retry_sidecars: Vec::new(),
+        copies: None,
         stem_shares: Default::default(),
         album_selection: None,
         trash: None,
@@ -1896,6 +1980,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         folder: None,
         retry_inverse: vec![fix.clone()],
         retry_sidecars: Vec::new(),
+        copies: None,
         stem_shares: Default::default(),
         album_selection: None,
         trash: None,

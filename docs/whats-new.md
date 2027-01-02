@@ -22,6 +22,22 @@
   at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
   scan, and slides. Check the crop: some scans still get a wrong one or none (#6104).
 
+### Move Folder To… works to another drive or a network share
+- Moving a folder to another drive (a NAS share, an external disk) failed with "Cross-device link (os error 18)" or, on
+  Windows, os error 17. The folder is now copied and every file compared with its original; the photos then point
+  at the copy, and only after that are the originals removed. The copy runs in the background, with its progress and a ✕
+  in the activity stack; stopping it leaves the folder where it was. Dates and Finder tags go along where the drive can
+  keep them (on Windows, the files' dates but not the folders'). If a file changes after it was copied, or one is added,
+  before the copy is complete, nothing is moved and a message says what changed. An original that changes later, or whose
+  copy is missing, is not removed. Undo moves the folder back the same way, but holds the window until it is done.
+  A share can store `ä` or `é` in another way than your disk: the library then uses the share's spelling, so photos
+  with such names, or in such folders, are found there.
+
+### Photos and folders with accents in their names are found on a network share
+- On some shares, a photo moved to a folder (Move to Folder) or renamed, or a folder made or renamed there, showed as
+  missing on macOS when its name had an accent such as `ä` or `é`, and Undo failed. The library now uses the share's
+  spelling.
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.

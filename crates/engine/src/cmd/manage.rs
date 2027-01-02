@@ -176,7 +176,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 s.refuse_while_trashing("photo.rename")?;
                 let (ids, template, start) = rename_args(s, p, "photo.rename")?;
-                let plans = s.plan_rename(&ids, &template, start);
+                let plans = s.plan_rename_as_listed(&ids, &template, start)?;
                 let n = s.apply_rename(&plans)?;
                 Ok(json!({"renamed": n, "plans": plans}))
             }

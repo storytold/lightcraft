@@ -1,4 +1,4 @@
-use super::fs::{ListedSources, MoveFs, RealFs, folded_path};
+use super::fs::{DriveNames, ListedSources, MoveFs, RealFs, folded_path};
 use super::moves::{
     BatchMoveError, OccupiedPackets, SidecarDestinations, StemShare, StemShares, completed_destinations, has_stem_packet, move_all_guarded,
     other_file_of_stem, rest_after_move_back, reverse_completed, set_file_ops_to, share_key,
@@ -67,15 +67,16 @@ pub fn rename_photos(cat: &lightcraft_catalog::Catalog, ids: &[PhotoId]) -> Vec<
 /// supplied: the Rename dialog plans its preview on a worker thread (a check can block on a slow
 /// drive). Whether a case-only change names this very file is decided on the disk.
 pub fn plan_rename_photos(photos: &[std::sync::Arc<Photo>], template: &str, start: usize, exists: &dyn Fn(&str) -> bool) -> Vec<RenamePlan> {
-    plan_rename_core(photos, template, start, &|p| exists(&p.to_string_lossy()), &|a, b| RealFs.same_file(a, b))
+    plan_rename_core(photos, template, start, &|_, name| name, &|p| exists(&p.to_string_lossy()), &|a, b| RealFs.same_file(a, b))
 }
 
-/// Plan renaming `photos`: `exists` says whether something answers to a path, `same_file` whether
-/// two spellings name one file (see [`MoveFs`]).
+/// Plan renaming `photos`: `listed` gives a name as the drive of a folder spells it, `exists` says whether something
+/// answers to a path, `same_file` whether two spellings name one file (see [`MoveFs`]).
 pub(super) fn plan_rename_core(
     photos: &[std::sync::Arc<Photo>],
     template: &str,
     start: usize,
+    listed: &dyn Fn(&Path, String) -> String,
     exists: &dyn Fn(&Path) -> bool,
     same_file: &dyn Fn(&Path, &Path) -> bool,
 ) -> Vec<RenamePlan> {
@@ -86,7 +87,15 @@ pub(super) fn plan_rename_core(
     let mut out = Vec::new();
     for (i, p) in photos.iter().enumerate() {
         let seq = start.saturating_add(i);
-        let want = expand(template, p, seq);
+        let dir = match &p.source {
+            Source::File { path } => Path::new(path).parent(),
+            Source::Demo { .. } => None,
+        };
+        let typed = expand(template, p, seq);
+        let want = match dir {
+            Some(dir) => listed(dir, typed),
+            None => typed,
+        };
         let (stem, ext) = split_ext(&want);
         let (stem, ext) = (stem.to_string(), ext.to_string());
         let candidate = |k: usize| {
@@ -100,7 +109,7 @@ pub(super) fn plan_rename_core(
         };
         let (to, to_path) = match &p.source {
             Source::File { path } => {
-                let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
+                let dir = dir.unwrap_or(Path::new(""));
                 let base = folded_path(&dir.join(&want).to_string_lossy());
                 let mut k = claimed_prefix.get(&base).copied().unwrap_or(0);
                 let mut all_taken = true;
@@ -156,7 +165,30 @@ impl Session {
 
     /// [`Session::plan_rename`] on the file system `fs`.
     pub(crate) fn plan_rename_with(&self, fs: &dyn MoveFs, ids: &[PhotoId], template: &str, start: usize) -> Vec<RenamePlan> {
-        plan_rename_core(&rename_photos(&self.catalog, ids), template, start, &|p| fs.exists(p), &|a, b| fs.same_file(a, b))
+        plan_rename_core(&rename_photos(&self.catalog, ids), template, start, &|_, name| name, &|p| fs.exists(p), &|a, b| fs.same_file(a, b))
+    }
+
+    /// [`Session::plan_rename`] to be carried out now: the new names are spelled as their drive lists them, which only
+    /// the drive can tell ([`DriveNames`] makes and removes a folder there), so a preview shows them as typed.
+    pub(crate) fn plan_rename_as_listed(&self, ids: &[PhotoId], template: &str, start: usize) -> Result<Vec<RenamePlan>> {
+        let photos = rename_photos(&self.catalog, ids);
+        let files = photos.iter().filter_map(|p| match &p.source {
+            Source::File { path } => Some(Path::new(path)),
+            Source::Demo { .. } => None,
+        });
+        let drives: HashMap<&Path, DriveNames<'_>> = files.filter_map(|p| Some((p.parent()?, DriveNames::beside(p)))).collect();
+        let refused = std::cell::RefCell::new(None);
+        // (a drive that refused once isn't asked again for every photo)
+        let listed = |dir: &Path, name: String| match drives.get(dir).filter(|_| refused.borrow().is_none()).map(|d| d.kept(name.as_ref())) {
+            Some(Ok(kept)) => kept.to_string_lossy().to_string(),
+            Some(Err(e)) => {
+                refused.borrow_mut().get_or_insert_with(|| format!("{}: {e}", dir.display()));
+                name
+            }
+            None => name,
+        };
+        let plans = plan_rename_core(&photos, template, start, &listed, &|p| RealFs.exists(p), &|a, b| RealFs.same_file(a, b));
+        refused.into_inner().map_or(Ok(plans), |e| Err(EngineError::Other(e)))
     }
 
     /// Carry out `plans`: move the files (rolled back on failure), then commit one undoable op
@@ -702,6 +734,15 @@ impl Session {
                 (Path::new(from) != Path::new(to) && seen.insert(from)).then(|| (from.clone(), to.clone()))
             })
             .collect()
+    }
+}
+
+/// The files `op` points photos at without moving them: a folder's move relinks the photos in it.
+pub(crate) fn relinked_files(op: &Op) -> Vec<String> {
+    match op {
+        Op::Batch { ops } => ops.iter().flat_map(relinked_files).collect(),
+        Op::Relink { source: Source::File { path }, .. } => vec![path.clone()],
+        _ => Vec::new(),
     }
 }
 

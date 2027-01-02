@@ -1477,6 +1477,7 @@ fn photos_sharing_a_target_name_do_not_rescan_the_suffixes_already_claimed() {
         &photos,
         "same",
         1,
+        &|_, name| name,
         &|_| {
             checks.set(checks.get() + 1);
             false

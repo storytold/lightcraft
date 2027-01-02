@@ -519,7 +519,7 @@ pub(crate) fn rollback_claimed(p: &Placed, claim: &mut dyn FnMut(&mut dyn FnMut(
         let same = |original: &mut File| {
             // (a hard link [`place`] made: one file, nothing to compare)
             lightcraft_catalog::safe_file::names_handle(dst, original)
-                || open_input(dst).is_ok_and(|(mut copy, _)| same_open_bytes(original, &mut copy, None).unwrap_or(false))
+                || open_input(dst).is_ok_and(|(mut copy, _)| same_open_bytes(original, &mut copy, None, &|| Ok(())).unwrap_or(false))
         };
         let spare = find_ours(dst, made.as_ref(), src, same);
         if !spare.map_or_else(|| is_gone(dst), |spare| claim(&mut || spare.remove())) {
@@ -860,7 +860,7 @@ pub(crate) fn finish_unidentified_copy(dst: &Path, mut out: File, verified: io::
         let mut current = open_regular(dst, OpenOptions::new().read(true))?
             .ok_or_else(|| io::Error::other("the destination disappeared during copy verification"))?;
         out.rewind()?;
-        if out.metadata()?.len() != current.metadata()?.len() || !same_open_bytes(&mut out, &mut current, None)? {
+        if out.metadata()?.len() != current.metadata()?.len() || !same_open_bytes(&mut out, &mut current, None, &|| Ok(()))? {
             return Err(io::Error::other("the destination changed during copy verification"));
         }
         Ok(())
@@ -917,7 +917,7 @@ pub(crate) fn hash_open_file_with(f: &mut File, mut after_chunk: impl FnMut() ->
 
 /// A nonblocking open alone can give immediate EOF on a FIFO. Never accept
 /// that as a verified empty copy when deciding whether to remove a source.
-fn open_input(path: &Path) -> io::Result<(File, u64)> {
+pub(crate) fn open_input(path: &Path) -> io::Result<(File, u64)> {
     let file = crate::read_file::open_for_read(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -931,6 +931,15 @@ pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     same_probed_bytes(a, b, None)
 }
 
+/// [`same_bytes`], asking `go_on` before each chunk: its error ends the comparison.
+pub(crate) fn same_bytes_while(a: &Path, b: &Path, go_on: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
+    let ((mut fa, len_a), (mut fb, len_b)) = (open_input(a)?, open_input(b)?);
+    if len_a != len_b {
+        return Ok(false);
+    }
+    same_open_bytes(&mut fa, &mut fb, None, go_on)
+}
+
 /// When the probe supplied a hash, verify it in the same pass. Two matching
 /// files alone cannot prove that the probe saw those bytes.
 pub(crate) fn same_probed_bytes(a: &Path, b: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<bool> {
@@ -939,13 +948,19 @@ pub(crate) fn same_probed_bytes(a: &Path, b: &Path, expect: Option<lightcraft_pr
     if len_a != len_b {
         return Ok(false);
     }
-    same_open_bytes(&mut fa, &mut fb, expect)
+    same_open_bytes(&mut fa, &mut fb, expect, &|| Ok(()))
 }
 
-fn same_open_bytes(fa: &mut File, fb: &mut File, expect: Option<lightcraft_preview::Hash128>) -> io::Result<bool> {
+fn same_open_bytes(
+    fa: &mut File,
+    fb: &mut File,
+    expect: Option<lightcraft_preview::Hash128>,
+    go_on: &dyn Fn() -> io::Result<()>,
+) -> io::Result<bool> {
     let mut digest = expect.map(|_| lightcraft_preview::Hasher128::new());
     let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
+        go_on()?;
         let (na, nb) = (fill(fa, &mut ba)?, fill(fb, &mut bb)?);
         if na != nb || ba.get(..na) != bb.get(..nb) {
             return Ok(false);
