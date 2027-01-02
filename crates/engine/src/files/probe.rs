@@ -184,7 +184,7 @@ fn ext_upper(name: &str) -> String {
 /// compressed data that is all there: such a file imports and shows as unreadable when rendered).
 pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     let content_hash = Some(lightcraft_preview::hash_bytes(bytes).to_string());
-    let m = lightcraft_meta::extract(bytes);
+    let (m, drawn) = lightcraft_meta::extract_with_regions(bytes);
     let (meta, captured) = meta_of(&m);
     let xmp = embedded_or_exif_xmp(bytes, &m);
     if let Some(detected) = lightcraft_raw::probe(bytes) {
@@ -274,25 +274,22 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     // Always replaced: `extract` may have turned them by an Exif size the pixels don't have. No orientation at all is
     // told from Normal: an iPhone photo saved upright drops it, and its boxes can be upside down.
     let mut meta = meta;
-    if !meta.regions.is_empty()
-        && let Some(xmp) = lightcraft_meta::embedded(bytes).xmp.and_then(|x| lightcraft_meta::parse_xmp(&x).ok())
-        && let Some(drawn_on) = xmp.regions_drawn_on()
-        && !xmp.metadata.regions.is_empty()
-    {
-        let turn = xmp.regions_turn();
+    let stated_orientation = lightcraft_meta::exif_orientation(bytes);
+    if let Some(drawn) = drawn {
         // a HEIC's, AVIF's or JPEG XL's header is upright whatever its Exif says: a turn stated there was made in the
         // pixels. So boxes drawn before a quarter turn are turned by it, from the size it was made on; a half turn
         // leaves the shape, so the faces have to say it too
         let size = (header.width, header.height);
-        let (shown_by, stored) = match lightcraft_meta::exif_orientation(bytes) {
+        let (shown_by, stored) = match stated_orientation {
             Some(made) if o == Orientation::Normal && made.swaps_axes() => (Some(made), (size.1, size.0)),
             Some(Orientation::Rotate180) if o == Orientation::Normal => (Some(Orientation::Rotate180), size),
             // (an XMP saying the photo is upright is as good as an Exif that does)
-            None if o == Orientation::Normal => (xmp.metadata.orientation.filter(|o| *o == Orientation::Normal), size),
+            None if o == Orientation::Normal => (drawn.orientation.filter(|o| *o == Orientation::Normal), size),
             _ => (Some(o), size),
         };
-        meta.regions = xmp.metadata.regions;
-        lightcraft_meta::place_regions(&mut meta.regions, lightcraft_meta::RegionFrame::Detect, Some(drawn_on), shown_by, Some(stored), turn);
+        meta.regions = drawn.regions;
+        let frame = lightcraft_meta::RegionFrame::Detect;
+        lightcraft_meta::place_regions(&mut meta.regions, frame, Some(drawn.drawn_on), shown_by, Some(stored), drawn.turn);
     }
     let format = match ext_upper(name).as_str() {
         "JPG" | "JPEG" => "JPEG".to_string(),
@@ -316,7 +313,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         camera_detail: None,
         xmp,
         orientation: m.orientation,
-        stated_orientation: lightcraft_meta::exif_orientation(bytes),
+        stated_orientation,
         preview_only: None,
     })
 }

@@ -3966,9 +3966,9 @@ fn faces_on_a_photo_its_container_turns_go_the_way_its_exif_says() {
 
 /// wanikhawar on #4378: a photo stretched to the other shape, not turned, keeps the size its boxes were drawn on, and
 /// the boxes stay where they are when it states that it is upright (Exif orientation 1, or only its XMP does). Apple's roll
-/// near 270 says the pixels were turned after all, one near 0 that they weren't. A photo that states no orientation
-/// gives nothing to tell a stretch by: its boxes go the way of an iPhone photo saved upright, whose app dropped it.
-/// The same under both `regionFrame` settings.
+/// near 270 says the pixels were turned after all, one near 0 that they weren't. On a photo that states no orientation,
+/// only boxes with Apple's face data go the way of an iPhone photo saved upright, whose app dropped it; any other
+/// application's stay. The same under both `regionFrame` settings.
 #[test]
 fn faces_on_an_upright_photo_stretched_to_the_other_shape_stay() {
     let src = temp_dir("regions-stretched");
@@ -3978,12 +3978,16 @@ fn faces_on_an_upright_photo_stretched_to_the_other_shape_stay() {
     assert!(!silent.contains("AngleInfoRoll"));
     let says_upright = silent.replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="1""#);
     assert_ne!(says_upright, silent);
+    let (a, b) = (silent.find("<mwg-rs:Extensions").unwrap(), silent.find("</rdf:Description></rdf:li>").unwrap());
+    let generic = format!("{}{}", &silent[..a], &silent[b..]);
+    assert!(!generic.contains("apple-fi:C"));
     let cases = [
         ("no-roll", &silent, Some(1), written),
         ("roll-0", &turned_face_packet(0), Some(1), written),
         ("roll-270", &turned_face_packet(261), Some(1), turned),
         ("only-xmp-says", &says_upright, None, written),
-        ("unstated", &silent, None, turned),
+        ("unstated-apple", &silent, None, turned),
+        ("unstated-generic", &generic, None, written),
     ];
     for frame in ["detect", "stored"] {
         for (name, xmp, orientation, want) in cases {
@@ -4008,6 +4012,65 @@ fn faces_on_an_upright_photo_stretched_to_the_other_shape_stay() {
                 let r = s.catalog.photo(id).unwrap().meta.regions[0].rect;
                 let got = [r.x0, r.y0, r.x1, r.y1];
                 assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{frame}, {name}, {when}: {got:?}");
+            };
+            check(&s, "imported");
+            let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(read["failed"], json!([]), "{read}");
+            check(&s, "read again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// wanikhawar on #4378: only faces say which way the phone was held, in whatever order the packet lists its regions. A
+/// focus area's roll doesn't count, and neither does one face lying down among others, on a photo that states its
+/// orientation or not.
+#[test]
+fn faces_alone_say_which_way_the_pixels_were_turned_in_any_order() {
+    let src = temp_dir("regions-turn-order");
+    let img = lightcraft_raster::Rgba8::from_fn(24, 32, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let (written, usual, other) = ([0.2, 0.325, 0.3, 0.475], [0.525, 0.2, 0.675, 0.3], [0.325, 0.7, 0.475, 0.8]);
+    let entry = |kind: &str, roll: u32| {
+        let packet = turned_face_packet(roll).replace(r#"mwg-rs:Type="Face""#, &format!(r#"mwg-rs:Type="{kind}""#));
+        let (a, b) = (packet.find("<rdf:li>").unwrap(), packet.find("</rdf:li>").unwrap() + "</rdf:li>".len());
+        packet[a..b].to_string()
+    };
+    let cases = [
+        (vec![("Focus", 270), ("Face", 88)], None, other),
+        (vec![("Focus", 270), ("Face", 2)], Some(1), written),
+        (vec![("Face", 92), ("Face", 268), ("Face", 274)], None, usual),
+        (vec![("Face", 268), ("Face", 2), ("Face", 4)], Some(1), written),
+    ];
+    for (i, (regions, orientation, want)) in cases.iter().enumerate() {
+        for reversed in [false, true] {
+            let mut entries: Vec<String> = regions.iter().map(|(kind, roll)| entry(kind, *roll)).collect();
+            if reversed {
+                entries.reverse();
+            }
+            let xmp = turned_face_packet(0).replace(&entry("Face", 0), &entries.concat());
+            let exif = orientation.map(|o| {
+                use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+                let mut ifd0 = IfdBuilder::new();
+                ifd0.set(t::ORIENTATION, Value::Short(vec![o]));
+                TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
+            });
+            let file = src.join(format!("{i}-{reversed}.jpg"));
+            let meta = lightcraft_codecs::EncodeMeta { exif: exif.as_deref(), xmp: Some(&xmp), ..Default::default() };
+            std::fs::write(
+                &file,
+                lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap(),
+            )
+            .unwrap();
+            let mut s = Session::new().with_fs();
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            let id = only(&s);
+            let check = |s: &Session, when: &str| {
+                let found = &s.catalog.photo(id).unwrap().meta.regions;
+                assert_eq!(found.len(), regions.len(), "{when}");
+                for r in found.iter().map(|r| r.rect) {
+                    let got = [r.x0, r.y0, r.x1, r.y1];
+                    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{regions:?}, reversed {reversed}, {when}: {got:?}");
+                }
             };
             check(&s, "imported");
             let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();

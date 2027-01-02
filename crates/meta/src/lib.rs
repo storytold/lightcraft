@@ -60,7 +60,7 @@ pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_
 pub use focus::FocusPoint;
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
-pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
+pub use xmp::{CRS_NS, LC_NS, RegionFrame, RegionsTurn, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
 
 /// Which properties [`merge_xmp`] takes from the fresh packet.
 #[derive(Clone, Copy, Debug, Default)]
@@ -379,6 +379,37 @@ pub fn extract_with(bytes: &[u8], frame: RegionFrame) -> Metadata {
     extract_embedded(e, exif, xmp, frame)
 }
 
+/// [`extract`], also keeping the XMP's regions as they were written, from the same read.
+pub fn extract_with_regions(bytes: &[u8]) -> (Metadata, Option<RegionsAsDrawn>) {
+    let e = embedded(bytes);
+    let exif = e.exif.as_deref().map(read_exif).unwrap_or_default();
+    let xmp = e.xmp.as_deref().and_then(|xmp| parse_xmp(xmp).ok());
+    let drawn = xmp.as_ref().and_then(RegionsAsDrawn::of);
+    (extract_embedded(e, exif, xmp, RegionFrame::Detect), drawn)
+}
+
+/// The regions of an XMP packet that states the size they were drawn on, before [`extract`] turned any by the size the
+/// Exif states: a caller that knows the size the pixels are stored at (from the image header) places them by that
+/// instead ([`place_regions`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionsAsDrawn {
+    /// The boxes as written.
+    pub regions: Vec<Region>,
+    /// [`XmpData::regions_drawn_on`].
+    pub drawn_on: (f64, f64),
+    /// [`XmpData::regions_turn`].
+    pub turn: RegionsTurn,
+    /// The orientation the packet states.
+    pub orientation: Option<Orientation>,
+}
+
+impl RegionsAsDrawn {
+    fn of(xmp: &XmpData) -> Option<Self> {
+        let (drawn_on, m) = (xmp.regions_drawn_on()?, &xmp.metadata);
+        (!m.regions.is_empty()).then(|| Self { regions: m.regions.clone(), drawn_on, turn: xmp.regions_turn(), orientation: m.orientation })
+    }
+}
+
 /// Read metadata while reporting malformed PSD/PSB containers, embedded EXIF, or embedded XMP instead of treating
 /// them as empty. Other container formats retain [`extract`]'s best-effort behavior.
 pub fn try_extract(bytes: &[u8]) -> Result<Metadata, ExtractError> {
@@ -464,11 +495,11 @@ pub fn upright_regions(
 /// left of `orientation` (a half turn or a mirror). `stored` is the photo's size before `orientation` turns it.
 ///
 /// The other shape alone doesn't say the pixels were turned: a photo stretched to it has its boxes where they were. So
-/// when the photo states an `orientation`, `turn` has to tell a quarter turn too. When it states none, the app that
-/// turned the pixels is taken to have dropped it, and with no quarter turn in `turn` the boxes go the usual way, by
-/// [`Orientation::Rotate90`].
+/// when the photo states an `orientation`, most of its faces have to tell a quarter turn too ([`RegionsTurn::told`]).
+/// When it states none, the boxes have to be an Apple camera's ([`RegionsTurn::sideways`]): the app that turned the
+/// pixels is then taken to have dropped the orientation.
 ///
-/// A half turn leaves the shape as it was, so only `turn` can tell it: boxes whose faces are upside down
+/// A half turn leaves the shape as it was, so only the faces can tell it: boxes whose faces are upside down
 /// ([`Orientation::Rotate180`]) are turned half round when `orientation` is the same half turn, or is `None` (the app
 /// that turned the pixels dropped it). A photo that states another orientation is shown as it says, its faces upside
 /// down in the picture itself. Returns whether the boxes were moved.
@@ -478,10 +509,10 @@ pub fn place_regions(
     drawn_on: Option<(f64, f64)>,
     orientation: Option<Orientation>,
     stored: Option<(u32, u32)>,
-    turn: Option<Orientation>,
+    turn: RegionsTurn,
 ) -> bool {
     let quarter = orientation.is_some_and(Orientation::swaps_axes);
-    let quarter_turn = turn.filter(|t| t.swaps_axes()).or(orientation.is_none().then_some(Orientation::Rotate90));
+    let quarter_turn = if orientation.is_some() { turn.told.filter(|t| t.swaps_axes()) } else { turn.sideways };
     if !quarter
         && let (Some(drawn_on), Some(stored), Some(quarter_turn)) = (drawn_on, stored, quarter_turn)
         && regions_onto_turned_pixels(regions, drawn_on, stored, quarter_turn)
@@ -493,7 +524,7 @@ pub fn place_regions(
         return true;
     }
     let half_turn = Orientation::Rotate180;
-    if turn == Some(half_turn) && drawn_on.is_some() && orientation.is_none_or(|o| o == half_turn) {
+    if turn.told == Some(half_turn) && drawn_on.is_some() && orientation.is_none_or(|o| o == half_turn) {
         for r in regions.iter_mut() {
             r.rect = half_turn.map_norm_rect(r.rect);
         }

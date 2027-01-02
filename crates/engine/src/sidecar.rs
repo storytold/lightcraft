@@ -202,9 +202,9 @@ pub struct SidecarData {
     /// ([`XmpPrefs::region_frame`]): then they turn with the orientation whether or not a size is stated.
     pub stored_regions: bool,
     pub orientation: Option<lightcraft_meta::Orientation>,
-    /// Which way regions drawn before the photo's pixels were turned go onto them, when they tell it:
+    /// Which way regions drawn before the photo's pixels were turned go onto them:
     /// [`lightcraft_meta::XmpData::regions_turn`].
-    pub regions_turn: Option<lightcraft_meta::Orientation>,
+    pub regions_turn: lightcraft_meta::RegionsTurn,
     /// Capture time (ISO 8601) from `exif:DateTimeOriginal`, `photoshop:DateCreated` or
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
     pub captured: Option<String>,
@@ -270,7 +270,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         // photo's are kept.
         regions: d.values.contains_key("mwg-rs:Regions").then(|| m.regions.clone()),
         regions_drawn_on: hint.flatten(),
-        regions_turn: hint.flatten().and_then(|_| d.regions_turn()),
+        regions_turn: hint.flatten().map(|_| d.regions_turn()).unwrap_or_default(),
         stored_regions,
         // (only what the regions need: a packet that says nothing else still says nothing)
         orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
