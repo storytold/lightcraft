@@ -365,7 +365,7 @@ fn cache_key_with_lens(profile_key: u64, lens_key: u64) -> u64 {
 
 fn cache_key_for(directory: Option<&Path>) -> u64 {
     let entries = directory.and_then(|d| std::fs::read_dir(d).ok());
-    let mut files: Vec<(String, u64, std::time::Duration)> = entries
+    let mut files: Vec<(String, u64, std::time::Duration, u128)> = entries
         .into_iter()
         .flatten()
         .flatten()
@@ -373,13 +373,17 @@ fn cache_key_for(directory: Option<&Path>) -> u64 {
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-            Some((e.file_name().to_string_lossy().into_owned(), meta.len(), modified))
+            // The modified time only moves on a tick of the file system's clock (up to ~16 ms on Windows), so two saves
+            // of the same length inside one tick look alike by size and time: their contents tell them apart. A file
+            // that can't be read as a profile (too large, not a regular file) counts by size and time only.
+            let contents = lightcraft_catalog::safe_file::read_regular(e.path(), MAX_FILE).map_or(0, |b| lightcraft_preview::hash_bytes(&b).0);
+            Some((e.file_name().to_string_lossy().into_owned(), meta.len(), modified, contents))
         })
         .collect();
     files.sort();
     let mut h = lightcraft_preview::Hasher128::new();
-    for (name, len, modified) in &files {
-        h.str(name).u64(*len).u64(modified.as_secs()).u64(u64::from(modified.subsec_nanos()));
+    for (name, len, modified, contents) in &files {
+        h.str(name).u64(*len).u64(modified.as_secs()).u64(u64::from(modified.subsec_nanos())).update(&contents.to_le_bytes());
     }
     h.u64(bundled_key());
     h.finish().0 as u64
@@ -975,6 +979,31 @@ mod tests {
         let after_key = cache_key_for(Some(&dir));
         let _ = std::fs::remove_dir_all(dir);
 
+        assert_ne!(before_key, after_key, "a changed profile must not reuse the previous render cache");
+    }
+
+    /// Two saves inside one tick of the file clock (issue #7753): the same name, length and modified time, other contents.
+    #[test]
+    fn a_replacement_with_the_same_length_and_time_changes_render_cache_key() {
+        let dir = std::env::temp_dir().join(format!("lc-camera-profile-same-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut first = profile();
+        first.model = "ILCE-7RM5".into();
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let saved_at = |profile: &CameraProfile| {
+            let path = save(profile, &dir).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(time)).unwrap();
+            let meta = file.metadata().unwrap();
+            (meta.len(), meta.modified().unwrap(), cache_key_for(Some(&dir)))
+        };
+        let (before_len, before_time, before_key) = saved_at(&first);
+        let mut second = first;
+        second.matrix[0][0] = 1.7;
+        let (after_len, after_time, after_key) = saved_at(&second);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!((before_len, before_time), (after_len, after_time), "the file looks the same by size and time");
         assert_ne!(before_key, after_key, "a changed profile must not reuse the previous render cache");
     }
 
