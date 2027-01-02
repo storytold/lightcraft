@@ -807,25 +807,6 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
     let mut origin = (0, 0);
     let mut glow_proxy = downsized_glow;
     let haze = (measure && haze::wanted(s)).then(|| haze::for_frame(source, info, s, &frame));
-    // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
-    let measured = |frame| {
-        let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
-        local::Measured { frame, size: (pw.max(1), ph.max(1)), whole: true, shown: true, straight: req.alpha, haze: None }
-    };
-    // Shadows follows the light of the whole photo. It is measured on the picture that comes with the source for it, and otherwise
-    // on the source. Then one measure is enough when the render shows the whole photo (no crop, or the crop tool).
-    let photo_source = info.metering.as_ref().map_or(source, |m| Src::Shared(&m.image));
-    let photo = (measure && hs_range::shadows_relative(s, lr_tone))
-        .then(|| geometry::Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..photo_frame(photo_source.image(), info, s) })
-        .filter(|photo| info.metering.is_some() || *photo != frame);
-    let mut hs_range = (measure && hs_range::wanted_for_source(s, lr_tone))
-        .then(|| local::Measured { whole: photo.is_none(), haze: haze.as_ref(), ..measured(&frame) })
-        .and_then(|of| local::frame_range(source, info, s, of));
-    if let (Some(range), Some(photo)) = (&mut hs_range, &photo)
-        && let Some(light) = local::frame_range(photo_source, info, s, local::Measured { shown: false, ..measured(photo) })
-    {
-        range.measured_on(&light);
-    }
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {
@@ -948,7 +929,7 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         eyes,
         fixed_air: None,
         haze,
-        hs_range,
+        hs_range: None,
         keep,
         mattes: info.mattes.clone(),
         full,
@@ -963,14 +944,37 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
             _ => None,
         },
     };
-    if downsized_glow && req.window.is_none() && plan.settings.spots.iter().any(spots::uses_auto_source) {
-        // Resolve on exactly the scene the spots read at output size. Both renderers and
-        // the native Glow extraction then use those same source locations.
+    let retouched_apart = downsized_glow || measure && hs_range::shadows_relative(&plan.settings, lr_tone);
+    if retouched_apart && req.window.is_none() && plan.settings.spots.iter().any(spots::uses_auto_source) {
+        // Resolve on exactly the scene the spots read at output size. Both renderers, the
+        // native Glow extraction and the small render that Shadows reads then use those same
+        // source locations.
         let (mut scene, _) = sample_scene(src, render_alpha(src, info, alpha), &plan);
         prepare_spot_input(&mut scene, info, &plan);
         let method = spots::HealMethod::of(&plan.settings);
         spots::resolve_auto_sources(&scene, &mut plan.settings.to_mut().spots, &plan.frame, plan.px_per_long, method);
     }
+    let (s, frame) = (&*plan.settings, &plan.full.0);
+    // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
+    let measured = |frame| {
+        let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
+        local::Measured { frame, size: (pw.max(1), ph.max(1)), whole: true, shown: true, straight: req.alpha, haze: None }
+    };
+    // Shadows follows the light of the whole photo. It is measured on the picture that comes with the source for it, and otherwise
+    // on the source. Then one measure is enough when the render shows the whole photo (no crop, or the crop tool).
+    let photo_source = info.metering.as_ref().map_or(source, |m| Src::Shared(&m.image));
+    let photo = (measure && hs_range::shadows_relative(s, lr_tone))
+        .then(|| geometry::Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..photo_frame(photo_source.image(), info, s) })
+        .filter(|photo| info.metering.is_some() || photo != frame);
+    let mut hs_range = (measure && hs_range::wanted_for_source(s, lr_tone))
+        .then(|| local::Measured { whole: photo.is_none(), haze: plan.haze.as_ref(), ..measured(frame) })
+        .and_then(|of| local::frame_range(source, info, s, of));
+    if let (Some(range), Some(photo)) = (&mut hs_range, &photo)
+        && let Some(light) = local::frame_range(photo_source, info, s, local::Measured { shown: false, ..measured(photo) })
+    {
+        range.measured_on(&light);
+    }
+    plan.hs_range = hs_range;
     if air_proxy.is_some() || context_proxy.is_some() {
         // (Glow brightens what Dehaze and the neighbourhood see: the proxies take the whole frame's light)
         let field = glow_field(src, info, &plan);

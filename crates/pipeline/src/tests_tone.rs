@@ -387,6 +387,32 @@ fn what_a_retouch_removed_leaves_no_mark_in_shadows() {
     }
 }
 
+/// A spot without a source picks one at the size of the output. Shadows reads that one, not the one that its small render would pick.
+#[test]
+fn shadows_reads_the_source_that_a_spot_picks() {
+    use lightcraft_develop::{Spot, SpotMode};
+    use lightcraft_geom::Point;
+    // stripes that the small render is too small for: a spot on the grey ones matches the blue ones on the left best, and without
+    // them the even grey on the right
+    let src = Rgb32f::from_fn(1536, 384, |x, y| {
+        let line = if y / 2 % 2 == 0 { 0.002 } else { 0.05 };
+        match (x, y) {
+            (_, 0..100) => [0.5; 3],
+            (_, 284..) => [0.002; 3],
+            (0..683, _) => [line, line, line + 0.02],
+            (683..853, _) => [line; 3],
+            _ => [0.026; 3],
+        }
+    });
+    let shot = |source_offset| {
+        let mut s = with_on(Process::V58, "light.shadows", 100.0);
+        let points = vec![Point::new(0.5, 0.5)];
+        s.spots = vec![Spot { points, size: 50.0 / 1536.0, source_offset, mode: SpotMode::Clone, ..Default::default() }];
+        render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1536, 384)).image
+    };
+    assert!(shot(None) == shot(Some(Point::new(-120.0 / 1536.0, 0.0))));
+}
+
 /// Nor does it take the halo that Glow puts around a blue light for grey: it lifts that as one in the photo itself.
 #[test]
 fn shadows_reads_the_colour_of_a_glow() {

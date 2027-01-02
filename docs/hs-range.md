@@ -47,8 +47,8 @@ Region size barely matters: the response follows the frame's range, not how much
    and the easing on top of it left Shadows too weak (see Results).
 
 It applies to global Highlights and to Highlights in masks, except global Highlights on Apple ProRAW, which V17's
-Lightroom chain applies (`crate::proraw`); Highlights in masks on ProRAW still uses the range. With Highlights at 0 (globally and in every mask) the range
-is not measured and Highlights adds nothing.
+Lightroom chain applies (`crate::proraw`); Highlights in masks on ProRAW still uses the range. With Highlights at 0 (globally and in every mask) it adds
+nothing, and the range is measured only where V58's Shadows needs it.
 
 ## How it was fitted
 
@@ -212,8 +212,9 @@ Positive and negative amounts mirror each other and act linearly.
 Shadows in a mask keeps the fixed weight of the luminance base layer on all of them. Where V58's rule moves global Shadows
 too, the mask's reads the tone that one left. On V53 the two add up, and with both at +100 some dark tones come out
 lighter than lighter ones. One after the other they keep the order of tones. (What masks add beyond +100, by an Amount
-above 100 or on top of each other, can still swap some, as it can alone.) This was not compared with Lightroom. HDR output
-follows the same table, but only SDR was compared with Lightroom. Offline smart previews and the web version leave
+above 100 or on top of each other, can still swap some, as it can alone. So can a mask at +100 where Highlights and Shadows
+are both at −100, in a photo with tones more than 4 stops above middle grey.) This was not compared with Lightroom. HDR
+output follows the same table, but only SDR was compared with Lightroom. Offline smart previews and the web version leave
 imported profiles out, so there a photo counts as one without.
 
 ### How V58 was fitted
