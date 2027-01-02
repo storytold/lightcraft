@@ -292,6 +292,28 @@ fn a_model_removal_that_fails_can_be_tried_again() {
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+/// A removal that stopped before its last step leaves an empty folder. Finishing it takes only that one: another folder
+/// that has the model's name by now is not a model.
+#[test]
+fn finishing_a_removal_leaves_another_folder_of_that_name() {
+    let mut x = setup("remove-leftover", true);
+    let home = x.dir.join("denoise-models/stand-in");
+    let leaving = home.with_file_name(".removing-stand-in");
+    std::fs::create_dir(&leaving).unwrap();
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["pendingRemovals"][0]["id"], "stand-in");
+
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("keep.txt"), b"do not delete").unwrap();
+    x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).unwrap();
+    assert!(!leaving.exists());
+    assert_eq!(std::fs::read(home.join("keep.txt")).unwrap(), b"do not delete");
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err(), "nothing is left to remove");
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 #[test]
 fn removing_a_model_refuses_an_unrecognized_removing_folder() {
     let mut x = setup("remove-collision", true);

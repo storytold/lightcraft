@@ -609,7 +609,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         st.model = installed_models(&dir).into_iter().map(|i| i.manifest.id).find(|m| m != id);
         write_settings(&dir, &st).map_err(EngineError::Other)?;
     }
-    let removed = super::remove_model_folder(&home);
+    let removed = super::remove_model_folder(&home, "denoise-model.json");
     // (also when the folder stays: another model may have been chosen)
     s.denoise.touch();
     s.denoise_refresh_active(true);

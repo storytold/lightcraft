@@ -464,6 +464,31 @@ fn a_model_removal_that_fails_can_be_tried_again() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A removal that stopped before its last step leaves an empty folder. Finishing it takes only that one: another folder
+/// that has the model's name by now is not a model.
+#[test]
+fn finishing_a_face_model_removal_leaves_another_folder_of_that_name() {
+    let d = temp("remove-leftover");
+    let mut s = session(&d);
+    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let home = d.join("models").join(&id);
+    let leaving = home.with_file_name(format!(".removing-{id}"));
+    std::fs::create_dir(&leaving).unwrap();
+    assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["pendingRemovals"][0]["id"], id.as_str());
+
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("keep.txt"), b"do not delete").unwrap();
+    s.execute("faces.models.remove", &json!({"id": id})).unwrap();
+    assert!(!leaving.exists());
+    assert_eq!(std::fs::read(home.join("keep.txt")).unwrap(), b"do not delete");
+    assert!(s.execute("faces.models.remove", &json!({"id": id})).is_err(), "nothing is left to remove");
+
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn removing_a_face_model_refuses_an_unrecognized_removing_folder() {
     let d = temp("remove-collision");

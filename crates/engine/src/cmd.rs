@@ -329,7 +329,11 @@ fn inspect_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::Resul
     let marker = leaving.join(MODEL_REMOVAL_MARKER);
     let marker_meta = match std::fs::symlink_metadata(&marker) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LeavingFolder::Unrecognized),
+        // (an empty folder is what a removal leaves that stopped between deleting the marker and the folder)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let empty = std::fs::read_dir(leaving)?.next().is_none();
+            return Ok(if empty { LeavingFolder::Owned } else { LeavingFolder::Unrecognized });
+        }
         Err(e) => return Err(e),
     };
     if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
@@ -476,14 +480,18 @@ pub(crate) fn remove_pending_model_folder(home: &std::path::Path) -> std::io::Re
 /// the folder before it is set aside under `.removing-<id>`, and an unrecognized existing `.removing-<id>` is refused
 /// untouched. Windows refuses the rename while a program has any of its files open, and the folder comes back when its
 /// weights can't go: the model then stays installed and removing it can be tried again. Of a folder that is a link only
-/// the link goes: what it points to can be used elsewhere.
-pub(crate) fn remove_model_folder(home: &std::path::Path) -> std::io::Result<()> {
+/// the link goes: what it points to can be used elsewhere. A folder at `home` without the model's `manifest` is not a
+/// model, and stays.
+pub(crate) fn remove_model_folder(home: &std::path::Path, manifest: &str) -> std::io::Result<()> {
     let id = home.file_name().and_then(|n| n.to_str()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid model path"))?;
     let leaving = leaving_model_folder(home);
     match inspect_leaving_folder(&leaving, id)? {
         LeavingFolder::Missing => {}
         LeavingFolder::Owned => remove_owned_leaving_folder(&leaving, id)?,
         LeavingFolder::Unrecognized => return Err(unrecognized_leaving_error(&leaving)),
+    }
+    if !home.join(manifest).is_file() {
+        return Ok(());
     }
     let home_meta = match std::fs::symlink_metadata(home) {
         Ok(m) => m,

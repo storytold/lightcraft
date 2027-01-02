@@ -625,7 +625,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         #[cfg(not(target_arch = "wasm32"))]
         s.faces.model_changed();
     }
-    super::remove_model_folder(&home).map_err(|e| fail("could not remove the model", e))?;
+    super::remove_model_folder(&home, "face-model.json").map_err(|e| fail("could not remove the model", e))?;
     Ok(json!({"removed": id, "embedder": st.embedder}))
 }
 
