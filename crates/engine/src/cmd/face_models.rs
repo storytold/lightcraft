@@ -123,32 +123,125 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     lightcraft_catalog::safe_file::write_atomic(path, bytes).map_err(|e| fail(&format!("could not write {}", path.display()), e))
 }
 
+/// Exclusive OS lock on `settings.json.lock`, held across a read-modify-write of `settings.json`.
+/// The lock file stays in place (unlinking it would let another writer lock a different inode); the OS
+/// also releases the lock when the handle closes or the process exits.
+#[cfg(not(target_arch = "wasm32"))]
+struct SettingsLock {
+    file: std::fs::File,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// Told each time this thread finds the settings lock held and is about to wait for it.
+    pub(crate) static LOCK_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SettingsLock {
+    fn acquire(dir: &Path) -> Result<Option<Self>> {
+        std::fs::create_dir_all(dir).map_err(|e| fail("could not create the face models folder", e))?;
+        let path = dir.join("settings.json.lock");
+        let (file, _) = lightcraft_catalog::safe_file::open_or_create_regular(&path, std::fs::OpenOptions::new().read(true).write(true))
+            .map_err(|e| fail(&format!("could not open {}", path.display()), e))?;
+        let locked = match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                LOCK_WAIT.with_borrow(|tx| {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                });
+                file.lock()
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        };
+        match locked {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                log::warn!("{}: file locking unsupported ({e}); updating settings without a lock", path.display());
+                Ok(None)
+            }
+            Err(e) => Err(fail(&format!("could not lock {}", path.display()), e)),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_settings_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _lock = SettingsLock::acquire(dir)?;
+    f()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn with_settings_lock<T>(_dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    f()
+}
+
+/// Read `settings.json`, apply `edit`, and write it back atomically while holding the settings lock.
+/// When `edit` returns `Ok(false)`, the file is left untouched.
+fn update_settings(dir: &Path, edit: impl FnOnce(&mut FaceSettings) -> Result<bool>) -> Result<(FaceSettings, bool)> {
+    with_settings_lock(dir, || {
+        let mut st = read_settings(dir);
+        let changed = edit(&mut st)?;
+        if changed {
+            write_settings(dir, &st)?;
+        }
+        Ok((st, changed))
+    })
+}
+
+fn notify_model_changed(s: &mut Session, changed: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if changed {
+        s.faces.model_changed();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (s, changed);
+}
+
 /// Keep the face models on the CPU (or let them use the GPU again).
 pub(super) fn set_cpu_only(dir: &Path, on: bool) -> Result<()> {
-    let mut st = read_settings(dir);
-    st.cpu_only = on;
-    write_settings(dir, &st)
+    update_settings(dir, |st| {
+        st.cpu_only = on;
+        Ok(true)
+    })?;
+    Ok(())
 }
 
 /// `faces.matching`: the number of best faces per match and whether More ignores odd faces (Settings ▸ Faces).
 fn matching(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.matching";
     let dir = models_dir(s, C)?;
-    let mut st = read_settings(&dir);
-    if let Some(v) = p.get("topFaces") {
-        st.top_faces = top_faces_value(C, v, "the default")?;
-    }
-    if let Some(v) = p.get("skipOdd") {
-        st.skip_odd = v.as_bool().ok_or_else(|| bad(C, "`skipOdd` is true or false"))?;
-    }
-    if p.get("topFaces").is_some() || p.get("skipOdd").is_some() {
-        write_settings(&dir, &st)?;
+    let top_faces = p.get("topFaces").map(|v| top_faces_value(C, v, "the default")).transpose()?;
+    let skip_odd = p.get("skipOdd").map(|v| v.as_bool().ok_or_else(|| bad(C, "`skipOdd` is true or false"))).transpose()?;
+    let st = if top_faces.is_some() || skip_odd.is_some() {
+        let (st, _) = update_settings(&dir, |st| {
+            if let Some(v) = top_faces {
+                st.top_faces = v;
+            }
+            if let Some(v) = skip_odd {
+                st.skip_odd = v;
+            }
+            Ok(true)
+        })?;
         // The next match reads the settings written by this command.
         #[cfg(not(target_arch = "wasm32"))]
         {
             s.faces.top_seen = None;
         }
-    }
+        st
+    } else {
+        read_settings(&dir)
+    };
     Ok(json!({
         "topFaces": st.top_faces(),
         "topFacesDefault": lightcraft_faces::matching::TOP_FACES,
@@ -419,18 +512,18 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
         s.face_downloads.staged_file_used(src);
     }
     // the newest model is the one in use (the earlier one stays installed, and `faces.models.select` switches back)
-    if activate && m.role == Role::Embedder {
-        let mut st = read_settings(&dir);
-        st.embedder = Some(m.id.clone());
-        st.enabled = true;
-        write_settings(&dir, &st)?;
-    }
-    let now = read_settings(&dir);
+    let now = if activate && m.role == Role::Embedder {
+        let (st, _) = update_settings(&dir, |st| {
+            st.embedder = Some(m.id.clone());
+            st.enabled = true;
+            Ok(true)
+        })?;
+        st
+    } else {
+        read_settings(&dir)
+    };
     let selected = now.embedder.as_deref() == Some(m.id.as_str());
-    #[cfg(not(target_arch = "wasm32"))]
-    if selected {
-        s.faces.model_changed();
-    }
+    notify_model_changed(s, selected);
     Ok(json!({"installed": row(s, &m, true, selected, &accepted), "active": {"embedder": now.embedder, "enabled": now.enabled}}))
 }
 
@@ -584,17 +677,20 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     if !home.join("face-model.json").is_file() {
         return Err(bad(C, "that model is not installed"));
     }
-    std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
-    let mut st = read_settings(&dir);
-    if st.embedder.as_deref() == Some(id) {
-        #[cfg(not(target_arch = "wasm32"))]
-        s.faces.model_changed();
+    // deleted under the lock, so that a lock that can't be had leaves the model installed
+    let (st, _) = update_settings(&dir, |st| {
+        std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
+        if st.embedder.as_deref() != Some(id) {
+            return Ok(false);
+        }
+        // before the settings are saved: the model is gone even when that fails
+        notify_model_changed(s, true);
         // another installed recogniser takes over, so recognition keeps working; with none left nothing is chosen
         st.embedder = installed_models(&dir).into_iter().find(|i| i.manifest.id != id && i.manifest.role == Role::Embedder).map(|i| i.manifest.id);
         // on with nothing to run is not a state (issue #678)
         st.enabled &= st.embedder.is_some();
-        write_settings(&dir, &st)?;
-    }
+        Ok(true)
+    })?;
     Ok(json!({"removed": id, "embedder": st.embedder}))
 }
 
@@ -605,40 +701,44 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().ok_or_else(|| bad(C, "`id` must be a model id or null"))?.to_string()),
     };
-    if let Some(id) = &id
-        && !installed_models(&dir).iter().any(|i| &i.manifest.id == id && i.manifest.role == Role::Embedder)
-    {
-        return Err(bad(C, "that recognition model is not installed"));
-    }
-    let mut st = read_settings(&dir);
-    if st.embedder != id {
+    let (st, changed) = update_settings(&dir, |st| {
+        // checked under the lock: the model may be removed while this waits for it
+        if let Some(id) = &id
+            && !installed_models(&dir).iter().any(|i| &i.manifest.id == id && i.manifest.role == Role::Embedder)
+        {
+            return Err(bad(C, "that recognition model is not installed"));
+        }
+        if st.embedder == id {
+            return Ok(false);
+        }
         st.embedder = id;
-        write_settings(&dir, &st)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        s.faces.model_changed();
-    }
+        Ok(true)
+    })?;
+    notify_model_changed(s, changed);
     Ok(json!({"embedder": st.embedder}))
 }
 
 fn enable(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.enable";
     let dir = models_dir(s, C)?;
-    let mut st = read_settings(&dir);
-    let on = p.get("enabled").and_then(Value::as_bool).unwrap_or(!st.enabled);
-    // on means something only with a model to run (issue #678): a toggle that is on with nothing
-    // chosen would sit there doing nothing, with no word about why
-    let usable =
-        st.embedder.as_deref().is_some_and(|id| installed_models(&dir).iter().any(|i| i.manifest.id == id && i.manifest.role == Role::Embedder));
-    if on && !usable {
-        return Err(bad(C, "choose a recognition model first (Settings → Faces → Use)"));
-    }
-    st.enabled = on;
-    write_settings(&dir, &st)?;
+    let requested = p.get("enabled").and_then(Value::as_bool);
+    let (st, _) = update_settings(&dir, |st| {
+        let on = requested.unwrap_or(!st.enabled);
+        // on means something only with a model to run (issue #678): a toggle that is on with nothing
+        // chosen would sit there doing nothing, with no word about why
+        let usable =
+            st.embedder.as_deref().is_some_and(|id| installed_models(&dir).iter().any(|i| i.manifest.id == id && i.manifest.role == Role::Embedder));
+        if on && !usable {
+            return Err(bad(C, "choose a recognition model first (Settings → Faces → Use)"));
+        }
+        st.enabled = on;
+        Ok(true)
+    })?;
     // the background scan notices at once, not within the second it trusts its last look
     #[cfg(not(target_arch = "wasm32"))]
     {
         s.faces.enabled_seen = None;
-        if !on {
+        if !st.enabled {
             s.faces.reset_scan();
         }
     }
