@@ -1356,7 +1356,8 @@ fn the_profile_at_a_sidecar_read_survives_a_restart() {
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
         let ours = s.develop_of(photo).unwrap().profile.id.clone();
-        assert_eq!(s.catalog.photo(photo).unwrap().sidecar_read_profile.as_deref(), Some(ours.as_str()), "kept in the library");
+        let read = crate::sidecar::SidecarEnding::of(std::path::Path::new("a.xmp"), "a.dng");
+        assert_eq!(crate::sidecar::sidecar_read(s.catalog.photo(photo).unwrap()), Some((ours.as_str(), read)), "kept in the library");
         s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
         if change {
             s.execute("develop.profile", &json!({"id": imported_with, "amount": 100})).unwrap();
@@ -1370,7 +1371,8 @@ fn the_profile_at_a_sidecar_read_survives_a_restart() {
         } else {
             assert_eq!(look.as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "kept: {look:?}");
         }
-        assert_eq!(s.catalog.photo(photo).unwrap().sidecar_read_profile, None, "the save wrote our settings beside it");
+        let read = crate::sidecar::sidecar_read(s.catalog.photo(photo).unwrap());
+        assert_eq!(read, Some((crate::sidecar::NONE_READ, None)), "the save wrote our settings beside it");
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&lib);
     }

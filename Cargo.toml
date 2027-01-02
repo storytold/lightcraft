@@ -64,6 +64,7 @@ lightcraft-faces = { path = "crates/faces" }
 lightcraft-sysmem = { path = "crates/sysmem" }
 lightcraft-cameras = { path = "crates/cameras" }
 lightcraft-wincolor = { path = "crates/wincolor" }
+lightcraft-recycle = { path = "crates/recycle" }
 lightcraft-color = { path = "crates/color" }
 lightcraft-raster = { path = "crates/raster" }
 # TIFF/IFD: the shared reader and writer (moved from crates/tiff; craft-libs#783).

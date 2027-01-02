@@ -1,6 +1,6 @@
 //! A failed save is an error, not a silent success: a command whose journal append fails returns
 //! [`EngineError::NotSaved`], its change stays applied and queued, and the next save writes it.
-//! (Edit In, and a command that erased files, say so in the result instead, as `notSaved`.)
+//! (Edit In, and a Trash command reporting erased or lost files, say so in the result instead, as `notSaved`.)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -339,7 +339,8 @@ fn a_re_export_does_not_report_an_unsaved_history_boundary_as_saved() {
     let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32, "conflict": "overwrite"}));
     let export = |s: &mut Session| {
         let items = prepare_batch(s, &[id], &options).unwrap();
-        let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+        let PublishedBatch { files, history, .. } =
+            run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
         files.unwrap();
         s.record_history_exports(history)
     };
@@ -369,7 +370,7 @@ fn an_export_saves_the_drag_it_committed_even_without_a_history_look() {
     store.set_failing(true);
     let items = prepare_batch(&mut s, &[id], &options).unwrap();
     assert!(s.interaction.is_none(), "preparing committed the drag");
-    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    let PublishedBatch { files, history, .. } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
     files.unwrap();
     assert!(history.is_empty(), "a drag of several controls reserves no look");
     assert!(matches!(s.record_history_exports(history), Err(EngineError::NotSaved(_))), "the committed drag is not saved yet");
@@ -393,7 +394,7 @@ fn an_export_without_a_history_boundary_does_not_report_an_older_unsaved_change(
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
     store.set_failing(true);
     let items = prepare_batch(&mut s, &[id], &options).unwrap();
-    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    let PublishedBatch { files, history, .. } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
     files.unwrap();
     assert!(s.record_history_exports(history).is_err());
     store.set_failing(false);
@@ -403,7 +404,7 @@ fn an_export_without_a_history_boundary_does_not_report_an_older_unsaved_change(
     store.set_failing(true);
     assert!(s.execute("photo.rate", &json!({"rating": 4})).is_err());
     let items = prepare_batch(&mut s, &[other], &options).unwrap();
-    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    let PublishedBatch { files, history, .. } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
     files.unwrap();
     assert!(history.is_empty(), "an unedited photo reserves no look");
     s.record_history_exports(history).unwrap();
@@ -585,6 +586,100 @@ fn erased_files_are_told_even_when_the_catalog_cannot_be_saved() {
     assert!(!std::path::Path::new(&src).exists());
     assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
     assert!(s.unsaved().is_some(), "queued");
+}
+
+/// The system can take a file without returning a verified location for it.
+struct LosingTrashBin(&'static str);
+
+impl crate::trash::Bin for LosingTrashBin {
+    fn trash(&self, path: &std::path::Path) -> Result<Option<std::path::PathBuf>, crate::trash::BinError> {
+        use crate::trash::BinError;
+        if path.file_name().is_some_and(|name| name == self.0) {
+            std::fs::remove_file(path).map_err(|e| BinError::Failed(e.to_string()))?;
+            return Err(BinError::Lost("Look for it in the Recycle Bin".into()));
+        }
+        let at = path.parent().unwrap().join("bin").join(path.file_name().unwrap());
+        std::fs::rename(path, &at).map_err(|e| BinError::Failed(e.to_string()))?;
+        Ok(Some(at))
+    }
+}
+
+#[test]
+fn a_lost_original_or_sidecar_is_reported_when_the_catalog_cannot_be_saved() {
+    for lost_sidecar in [false, true] {
+        let dir = super::TestDir::new("lost-trash-unsaved");
+        let root = dir.canonicalize().unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let path = root.join("goes.png");
+        let lost_name = if lost_sidecar { "goes.xmp" } else { "lost.png" };
+        let lost = root.join(lost_name);
+        super::import_move::write_png(&path, 1);
+        let store = Flaky::default();
+        let mut s = open(&store, true).with_fs();
+        s.trash = Arc::new(LosingTrashBin(lost_name));
+        let id = s.execute("library.import", &json!({"paths": [path]})).unwrap()["imported"][0].as_u64().unwrap();
+        let lost_id = if lost_sidecar {
+            std::fs::write(&lost, "<xmp/>").unwrap();
+            None
+        } else {
+            super::import_move::write_png(&lost, 2);
+            let other = s.execute("library.import", &json!({"paths": [lost]})).unwrap()["imported"][0].as_u64().unwrap();
+            s.execute("photo.delete", &json!({"ids": [id, other]})).unwrap();
+            Some(other)
+        };
+        store.set_failing(true);
+
+        let result = match lost_id {
+            Some(_) => s.execute("library.emptyRecentlyDeleted", &json!({"files": "trash"})),
+            None => s.execute("photo.trashFiles", &json!({"id": id})),
+        }
+        .expect("the lost file and save error are both reported");
+        assert_eq!(result["removed"], 1, "{result}");
+        assert_eq!(result["erased"], 0, "{result}");
+        let warning = if let Some(other) = lost_id {
+            assert_eq!(result["deleted"], 1, "{result}");
+            assert_eq!(result["failed"][0]["id"], other, "{result}");
+            assert!(s.catalog.photo(lightcraft_catalog::PhotoId(other)).unwrap().deleted);
+            &result["failed"][0]
+        } else {
+            &result["sidecarsLost"][0]
+        };
+        assert_eq!(warning["path"], json!(lost), "{result}");
+        assert_eq!(warning["why"], "Look for it in the Recycle Bin", "{result}");
+        assert!(result["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{result}");
+        assert!(!lost.exists() && bin.join("goes.png").is_file());
+        assert!(s.unsaved().is_some(), "queued");
+
+        store.set_failing(false);
+        s.execute("library.info", &json!({})).unwrap();
+        assert!(s.unsaved().is_none());
+    }
+}
+
+#[test]
+fn undo_and_redo_report_a_lost_file_when_the_catalog_cannot_be_saved() {
+    let dir = super::TestDir::new("trash-replay-unsaved");
+    let root = dir.canonicalize().unwrap();
+    std::fs::create_dir(root.join("bin")).unwrap();
+    let path = root.join("photo.png");
+    super::import_move::write_png(&path, 1);
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    s.trash = Arc::new(LosingTrashBin("other.png"));
+    let id = s.execute("library.import", &json!({"paths": [path]})).unwrap()["imported"][0].as_u64().unwrap();
+    s.execute("photo.trashFiles", &json!({"id": id})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(path.is_file());
+
+    s.trash = Arc::new(LosingTrashBin("photo.png"));
+    store.set_failing(true);
+    for (command, field) in [("edit.redo", "redone"), ("edit.undo", "undone")] {
+        let result = s.execute(command, &json!({})).unwrap();
+        assert!(result[field].as_str().is_some_and(|note| note.contains("Look for it in the Recycle Bin")), "{result}");
+        assert!(result["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{result}");
+        assert!(!path.exists());
+    }
 }
 
 /// Takes every file but one named `stays`, as on a disk that has no Trash.
@@ -1942,4 +2037,135 @@ fn ownership_due_at_close_is_written_after_the_closing_snapshot() {
     let prefs = files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
     let v: serde_json::Value = serde_json::from_slice(&prefs).unwrap();
     assert_eq!(v["gpsOwned"], json!([id.0]), "written after the snapshot");
+}
+
+#[test]
+fn background_compaction_installs_deferred_copy_repair_before_the_next_command() {
+    use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source, journal::VERSION};
+
+    let mut store = Flaky { snapshots_only: true, ..Default::default() };
+    store.files.background = true;
+    let mut initial = Catalog::new();
+    let original = initial.alloc_photo_id();
+    let orphan = initial.alloc_photo_id();
+    let mut photo = Photo::new(orphan, Source::File { path: "orphan.jpg".into() }, "orphan.jpg", "JPEG", 4, 3, "");
+    photo.copy_of = Some(original);
+    photo.copy_name = Some("Old copy".into());
+    initial.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let version = VERSION - 1;
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{}}}\n", initial.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    assert_eq!(s.catalog.photo(orphan).unwrap().copy_of, Some(original));
+
+    store.set_failing(false);
+    s.compact_soon();
+    s.selection.ids = vec![orphan];
+    s.selection.active = Some(orphan);
+    let copy = s.execute("photo.virtualCopy", &json!({"ids": [orphan], "name": "After compaction"})).unwrap();
+    let named = PhotoId(copy["ids"][0].as_u64().unwrap());
+    s.flush_log().unwrap();
+    let reopened = open(&store.crash_copy(), false);
+    for session in [&s, &reopened] {
+        let promoted = session.catalog.photo(orphan).unwrap();
+        assert_eq!((promoted.copy_of, promoted.copy_name.as_deref()), (None, None));
+        let named = session.catalog.photo(named).unwrap();
+        assert_eq!((named.copy_of, named.copy_name.as_deref()), (Some(orphan), Some("After compaction")));
+    }
+}
+
+#[test]
+fn undo_and_redo_restore_named_copies_after_deferred_repair() {
+    use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source, journal::VERSION};
+
+    for background in [false, true] {
+        let mut store = Flaky { snapshots_only: true, ..Default::default() };
+        store.files.background = background;
+        let mut initial = Catalog::new();
+        let missing = initial.alloc_photo_id();
+        let older = initial.alloc_photo_id();
+        let younger = initial.alloc_photo_id();
+        for (id, name) in [(older, "Older copy"), (younger, "Younger copy")] {
+            let mut photo = Photo::new(id, Source::File { path: "orphan.jpg".into() }, "orphan.jpg", "JPEG", 4, 3, "");
+            photo.copy_of = Some(missing);
+            photo.copy_name = Some(name.into());
+            initial.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let version = VERSION - 1;
+        let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{}}}\n", initial.to_snapshot());
+        store.files.set("catalog.snap", snapshot.into_bytes());
+        store.set_failing(true);
+        let mut s = open(&store, false);
+        assert_eq!(s.catalog.photo(younger).unwrap().copy_of, Some(missing));
+        s.execute("photo.deletePermanently", &json!({"ids": [younger]})).unwrap();
+        let add = s.execute("photo.virtualCopy", &json!({"ids": [older], "name": "Redo copy"})).unwrap();
+        let redone = PhotoId(add["ids"][0].as_u64().unwrap());
+        assert_eq!(s.catalog.photo(redone).unwrap().copy_of, Some(missing));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(younger).is_none() && s.catalog.photo(redone).is_none());
+        assert_eq!(s.catalog.photo(older).unwrap().copy_of, Some(missing));
+
+        store.set_failing(false);
+        if background {
+            s.compact_soon();
+        } else {
+            s.compact_library().unwrap();
+        }
+
+        let assert_family = |s: &Session, id, name| {
+            let original = s.catalog.photo(older).unwrap();
+            assert_eq!((original.copy_of, original.copy_name.as_deref()), (None, None));
+            let copy = s.catalog.photo(id).unwrap();
+            assert_eq!((copy.copy_of, copy.copy_name.as_deref()), (Some(older), Some(name)));
+            assert!(s.catalog.photo(missing).is_none());
+        };
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.flush_log().unwrap();
+        assert_family(&s, redone, "Redo copy");
+        assert_family(&open(&store.crash_copy(), false), redone, "Redo copy");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.flush_log().unwrap();
+        assert_family(&s, younger, "Younger copy");
+        assert_family(&open(&store.crash_copy(), false), younger, "Younger copy");
+    }
+}
+
+#[test]
+fn copy_sidecar_handoff_waits_for_ownership_to_reach_disk() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    let dir = super::TestDir::new("copy-sidecar-handoff");
+    let file = dir.join("shared.jpg");
+    std::fs::write(&file, b"original").unwrap();
+    let sidecar = file.with_extension("xmp");
+    let original = s.catalog.alloc_photo_id();
+    let mut photo = Photo::new(original, Source::File { path: file.to_string_lossy().into_owned() }, "shared.jpg", "JPEG", 10, 10, "");
+    photo.rating = 3;
+    s.commit("Add Photo", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("library.select", &json!({"ids": [original]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 5})).unwrap();
+    s.xmp.auto_write = true;
+    s.execute("photo.deletePermanently", &json!({"ids": [original]})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 4})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let packet = std::fs::read(&sidecar).unwrap();
+    store.flush_times_out.store(true, Ordering::SeqCst);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, Some(original));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), packet);
+    assert_eq!(s.unsaved_sidecars(), 1);
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert!(s.read_sidecar_op(original).unwrap_err().to_string().contains("ownership change"));
+
+    store.flush_times_out.store(false, Ordering::SeqCst);
+    assert_eq!(s.retry_unsaved_sidecars(), 1);
+    let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    assert_eq!(saved.metadata.rating, Some(3));
+    assert_eq!(s.unsaved_sidecars(), 0);
 }

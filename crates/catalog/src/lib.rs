@@ -194,6 +194,12 @@ pub enum Op {
         id: PhotoId,
         serials: Vec<u64>,
     },
+    /// Promote or repoint a virtual copy without replacing the rest of the photo record (#6868).
+    SetCopy {
+        id: PhotoId,
+        copy_of: Option<PhotoId>,
+        copy_name: Option<String>,
+    },
     AddAlbum {
         album: Album,
     },
@@ -308,8 +314,8 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         checked: String,
     },
-    /// The photo's profile when another app's XMP sidecar (one without LightCraft's develop settings) was last read into
-    /// it ([`Photo::sidecar_read_profile`]; `None` = none since, or a save wrote LightCraft's settings over it).
+    /// Which sidecars the photo has read or saved, and the profile at the last foreign XMP read
+    /// ([`Photo::sidecar_read_profile`]). An empty record means no sidecar is known.
     /// Bookkeeping: nothing a tally or a render depends on.
     SetSidecarReadProfile {
         id: PhotoId,
@@ -1212,12 +1218,14 @@ impl Catalog {
     }
 
     fn apply_inner(&mut self, op: Op) -> Result<Op> {
-        // a photo that comes, goes, is deleted or restored, is imported from Local or gets other content can change
+        // a photo that comes, goes, is deleted or restored, is imported from Local, changes copy ownership or gets other content can change
         // whether the photos with its content have the same content as another one (`index::content_key`), when
         // anything asks
         let photo = match &op {
             Op::AddPhoto { photo } => Some(photo.id),
-            Op::RemovePhoto { id } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::SetContent { id, .. } => Some(*id),
+            Op::RemovePhoto { id } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::SetContent { id, .. } | Op::SetCopy { id, .. } => {
+                Some(*id)
+            }
             _ => None,
         }
         .filter(|_| self.follows_contents());
@@ -1250,6 +1258,7 @@ impl Catalog {
                 self.touch(*id);
             }
             Op::SetDeleted { .. }
+            | Op::SetCopy { .. }
             | Op::SetLocal { .. }
             | Op::SetContent { .. }
             | Op::SetEmbeddedLens { .. }
@@ -1434,6 +1443,13 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 serials.drain(..serials.len().saturating_sub(HISTORY_LIMIT));
                 Op::SetHistoryExports { id, serials: std::mem::replace(&mut p.history_exports, serials) }
+            }
+            Op::SetCopy { id, copy_of, copy_name } => {
+                let p = self.photo_mut(id)?;
+                let old_of = std::mem::replace(&mut p.copy_of, copy_of);
+                let old_name = std::mem::replace(&mut p.copy_name, copy_name);
+                self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
+                Op::SetCopy { id, copy_of: old_of, copy_name: old_name }
             }
             Op::AddAlbum { album } => {
                 self.plans = PlansMemo::default();
@@ -1752,7 +1768,8 @@ impl Catalog {
     }
 
     /// Ops that remove a photo permanently including album and stack memberships (one undoable
-    /// batch).
+    /// batch). Its oldest surviving virtual copy becomes the original, and the remaining copies
+    /// are repointed at it.
     pub fn delete_permanently_ops(&self, id: PhotoId) -> Op {
         let mut ops: Vec<Op> = self
             .albums
@@ -1761,6 +1778,7 @@ impl Catalog {
             .map(|a| Op::SetAlbumPhotos { id: a.id, photos: a.photos.iter().copied().filter(|p| *p != id).collect() })
             .collect();
         ops.extend(self.remove_from_stacks_ops(&[id]));
+        ops.extend(self.promote_copies_ops(&std::collections::HashSet::from([id])));
         ops.push(Op::RemovePhoto { id });
         Op::Batch { ops }
     }
@@ -1782,6 +1800,22 @@ impl Catalog {
         Ok(())
     }
 
+    /// Ops that promote the oldest surviving virtual copy of each photo in `gone` to become the
+    /// photo, and point the other surviving copies at it.
+    fn promote_copies_ops(&self, gone: &std::collections::HashSet<PhotoId>) -> Vec<Op> {
+        let orphaned = orphaned_copies(&self.photos, |id| gone.contains(&id) && self.photos.contains_key(&id));
+        let mut ops = Vec::new();
+        for copies in orphaned.into_values() {
+            let Some(&first) = copies.first() else { continue };
+            for (rank, &id) in copies.iter().enumerate() {
+                let Some(orig_copy) = self.photos.get(&id) else { continue };
+                let (copy_of, copy_name) = if rank == 0 { (None, None) } else { (Some(first), orig_copy.copy_name.clone()) };
+                ops.push(Op::SetCopy { id, copy_of, copy_name });
+            }
+        }
+        ops
+    }
+
     /// [`Self::delete_permanently_ops`] for several photos at once. One op list built against the
     /// catalog as it is now: albums lose all of them in one write each, and stacks are shortened
     /// (or dissolved) once, however many of their photos go.
@@ -1794,6 +1828,7 @@ impl Catalog {
             .map(|a| Op::SetAlbumPhotos { id: a.id, photos: a.photos.iter().copied().filter(|p| !gone.contains(p)).collect() })
             .collect();
         ops.extend(self.remove_from_stacks_ops(ids));
+        ops.extend(self.promote_copies_ops(&gone));
         ops.extend(gone.iter().map(|id| Op::RemovePhoto { id: *id }));
         Op::Batch { ops }
     }
@@ -1805,10 +1840,24 @@ impl Catalog {
         serde_json::to_string(self).unwrap_or_default()
     }
 
+    /// Load and repair a standalone JSON snapshot.
     pub fn from_snapshot(s: &str) -> Result<Catalog> {
-        let mut c: Catalog = serde_json::from_str(s).map_err(|e| CatalogError::Corrupt(e.to_string()))?;
+        let mut c = Self::parse_snapshot(s)?;
         c.repair();
         Ok(c)
+    }
+
+    /// Load a plain JSON snapshot and its complete JSON-lines log, returning the catalog and
+    /// the number of replayed operations. Copy ownership is repaired after the log has replayed.
+    pub fn from_snapshot_and_log(snapshot: &str, log: &str) -> Result<(Catalog, usize)> {
+        let mut c = Self::parse_snapshot(snapshot)?;
+        c.repair_structural();
+        let replayed = c.replay(log)?;
+        Ok((c, replayed))
+    }
+
+    fn parse_snapshot(s: &str) -> Result<Catalog> {
+        serde_json::from_str(s).map_err(|e| CatalogError::Corrupt(e.to_string()))
     }
 
     /// Make a catalog read from a snapshot hold together where a damaged or hand-edited file left
@@ -1817,9 +1866,18 @@ impl Catalog {
     /// id it is filed under; the id counters lie past every id in use; a stack keeps only photos
     /// in the catalog, once each, and goes when fewer than two are left; an album whose parent is
     /// missing, not a folder or inside itself moves to the top level; a photo keeps its newest
-    /// [`HISTORY_LIMIT`] History steps. Returns what was changed (nothing, for a catalog this build
-    /// wrote).
+    /// [`HISTORY_LIMIT`] History steps; virtual copies whose original is missing are promoted and
+    /// repointed. Returns what was changed (nothing, for a catalog this build wrote).
     pub fn repair(&mut self) -> Vec<String> {
+        let mut changed = self.repair_structural();
+        changed.extend(self.repair_orphaned_copies());
+        changed
+    }
+
+    /// Structural snapshot repairs run before journal replay (leaving virtual-copy promotion for
+    /// [`Self::repair_orphaned_copies`] after replay so replayed `AddPhoto` / legacy `RemovePhoto`
+    /// records see the true surviving family).
+    pub(crate) fn repair_structural(&mut self) -> Vec<String> {
         let mut changed = Vec::new();
         // Photos others hold are copied below (`Arc::make_mut`), which moves them in memory and strands the text kept
         // for their address ([`index::Indexes`]), and stacks and albums change outside `apply`: nothing derived is
@@ -1941,7 +1999,57 @@ impl Catalog {
         changed
     }
 
-    /// Replay an op log (JSON lines) on top of `self`. A torn final line (crash mid-write) is ignored.
+    /// Whether any virtual copy points at a missing original (without mutating the catalog).
+    pub(crate) fn has_orphaned_copies(&self) -> bool {
+        self.photos.values().any(|p| p.copy_of.is_some_and(|orig| !self.photos.contains_key(&orig)))
+    }
+
+    /// Promote the oldest surviving virtual copy of any photo missing from the catalog, and
+    /// point the remaining copies at it.
+    /// Called after journal replay in [`Journal::open`] so replayed `AddPhoto` / legacy
+    /// `RemovePhoto` records see the true surviving family (#6868).
+    pub(crate) fn repair_orphaned_copies(&mut self) -> Vec<String> {
+        self.repair_orphaned_copies_recording(|_, _| {})
+    }
+
+    fn repair_orphaned_copies_recording(&mut self, mut promoted: impl FnMut(PhotoId, PhotoId)) -> Vec<String> {
+        let mut changed = Vec::new();
+        let orphaned = orphaned_copies(&self.photos, |id| !self.photos.contains_key(&id));
+        if !orphaned.is_empty() {
+            self.index = index::Indexes::default();
+            self.revision = self.revision.saturating_add(1);
+            self.changes = Changes { loaded: self.revision, seen: self.revision, ..Default::default() };
+        }
+        for (orig, copies) in orphaned {
+            let Some(&first) = copies.first() else { continue };
+            promoted(orig, first);
+            if let Some(p) = self.photos.get_mut(&first) {
+                let photo = Arc::make_mut(p);
+                photo.copy_of = None;
+                photo.copy_name = None;
+            }
+            for id in copies.iter().skip(1) {
+                if let Some(p) = self.photos.get_mut(id) {
+                    Arc::make_mut(p).copy_of = Some(first);
+                }
+            }
+            if copies.len() == 1 {
+                changed.push(format!("virtual copy {} pointed to missing photo {}: promoted", first.0, orig.0));
+            } else {
+                changed.push(format!(
+                    "{} virtual copies pointed to missing photo {}: promoted {} and repointed the rest",
+                    copies.len(),
+                    orig.0,
+                    first.0
+                ));
+            }
+        }
+        changed
+    }
+
+    /// Replay a complete op log (JSON lines) on top of `self`, then repair orphaned copies.
+    /// A torn final line is ignored. Use [`Self::from_snapshot_and_log`] when loading a snapshot
+    /// so the snapshot's copy relationships also survive until replay is complete.
     pub fn replay(&mut self, log: &str) -> Result<usize> {
         let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
         let mut n = 0;
@@ -1958,6 +2066,7 @@ impl Catalog {
                 Err(e) => return Err(CatalogError::Corrupt(format!("log line {}: {e}", i + 1))),
             }
         }
+        self.repair_orphaned_copies();
         Ok(n)
     }
 
@@ -1977,6 +2086,24 @@ impl Catalog {
         s.push('\n');
         s
     }
+}
+
+/// Surviving virtual copies whose `copy_of` target satisfies `is_missing`, grouped by that target
+/// and sorted oldest-first by `PhotoId`.
+fn orphaned_copies(photos: &photo_map::PhotoMap, is_missing: impl Fn(PhotoId) -> bool) -> BTreeMap<PhotoId, Vec<PhotoId>> {
+    let mut by_orig: BTreeMap<PhotoId, Vec<PhotoId>> = BTreeMap::new();
+    for p in photos.values() {
+        if let Some(orig) = p.copy_of
+            && is_missing(orig)
+            && !is_missing(p.id)
+        {
+            by_orig.entry(orig).or_default().push(p.id);
+        }
+    }
+    for copies in by_orig.values_mut() {
+        copies.sort_unstable();
+    }
+    by_orig
 }
 
 /// Whether `op` changes which albums a smart album tests: it adds, removes or moves an album, or
@@ -2012,6 +2139,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::PushHistory { .. }
         | Op::SetHistoryCursor { .. }
         | Op::SetHistoryExports { .. }
+        | Op::SetCopy { .. }
         | Op::RenameAlbum { .. }
         | Op::SetAlbumOrder { .. }
         | Op::SetAlbumPhotos { .. }

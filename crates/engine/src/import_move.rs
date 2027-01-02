@@ -842,7 +842,8 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
         if injected(Fault::Corrupt) {
             out.write_all(b"!")?;
         }
-        out.sync_all()?;
+        // (an SMB share mounted by macOS refuses the full flush, issue #7641)
+        lightcraft_catalog::safe_file::sync_file(&out)?;
         if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
             let _ = out.set_modified(m);
         }
@@ -921,7 +922,11 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> 
     hash_open_file(&mut f)
 }
 
-fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
+pub(crate) fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
+    hash_open_file_with(f, || Ok(()))
+}
+
+pub(crate) fn hash_open_file_with(f: &mut File, mut after_chunk: impl FnMut() -> io::Result<()>) -> io::Result<lightcraft_preview::Hash128> {
     let mut h = lightcraft_preview::Hasher128::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -930,6 +935,7 @@ fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
             return Ok(h.finish());
         }
         h.update(buf.get(..n).unwrap_or(&[]));
+        after_chunk()?;
     }
 }
 
