@@ -390,6 +390,32 @@ fn photos_moved_to_a_share_are_named_as_it_names_them() {
     assert_eq!(home, ["B\u{e4}r.jpg", "B\u{e4}r.xmp", "\u{e9}.jpg"]);
 }
 
+/// Photos renamed on such a share are known by the names it lists, one that is taken there gets a number, and Undo
+/// finds them.
+#[test]
+fn photos_renamed_on_a_share_are_named_as_it_names_them() {
+    let dir = Scratch::new("rename-spelling");
+    let share = dir.0.join("share");
+    let mut s = Session::new();
+    let ids = ["a.jpg", "b.jpg"].map(|n| add_file(&mut s, &dir.path(&format!("share/{n}")), n));
+    std::fs::write(share.join("Ba\u{308}r-1.jpg"), "another").unwrap();
+    s.selection = crate::Selection { ids: ids.to_vec(), active: Some(ids[0]) };
+    let before = ids.map(|id| file_of(&s, id));
+
+    on_a_decomposing_drive(|| s.execute("photo.rename", &json!({"ids": ids.map(|i| i.0), "template": "B\u{e4}r-{seq}"}))).unwrap();
+    let mut listed = names(&share);
+    listed.sort();
+    assert_eq!(listed, ["Ba\u{308}r-1-1.jpg", "Ba\u{308}r-1.jpg", "Ba\u{308}r-2.jpg"], "nothing else is left there");
+    let named = |n: &str| (share.join(n).to_string_lossy().to_string(), n.to_string());
+    let state = ids.map(|id| (file_of(&s, id), s.catalog.photo(id).unwrap().file_name.clone()));
+    assert_eq!(state, [named(&listed[0]), named(&listed[2])]);
+    assert_eq!(std::fs::read(share.join(&listed[1])).unwrap(), b"another");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(ids.map(|id| file_of(&s, id)), before);
+    assert!(before.iter().all(|p| std::path::Path::new(p).is_file()));
+}
+
 /// A folder made or renamed on such a share is known by the name the share lists, so Undo finds it too.
 #[test]
 fn a_folder_made_or_renamed_on_a_share_is_named_as_the_share_names_it() {
